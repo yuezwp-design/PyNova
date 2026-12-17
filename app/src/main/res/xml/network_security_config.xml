@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PyNova is a local-config tool: the user fills in their own AI
+     gateway / MCP server / proxy addresses, which are commonly
+     plain http on LAN IPs (e.g. http://192.168.1.10:8080/v1).
+     Android blocks cleartext by default, so permit it app-wide;
+     https endpoints still use TLS as configured. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

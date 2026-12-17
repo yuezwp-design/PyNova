@@ -1,0 +1,62 @@
+plugins {
+    id "com.android.application"
+    id "com.chaquo.python"
+}
+
+android {
+    namespace "com.yuez.yupy"
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.yuez.yupy"
+        minSdk 24
+        targetSdk 34
+        versionCode 53
+        versionName "1.9.8"
+        buildConfigField "boolean", "DEV_TOOLS", "false"
+        buildConfigField "String", "EDITION", "\"客户端\""
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+    buildFeatures {
+        buildConfig true
+    }
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        buildPython("python3.12")
+        pip {
+            install "requests"
+            install "tqdm"
+            install "colorama"
+            install "pyflakes"
+            install "black==24.10.0"
+            install "jedi==0.19.2"
+            install "dulwich==0.22.8"
+            install "numpy"
+            install "pillow"
+            install "pyparsing==3.1.2"
+            install "matplotlib==3.8.2"
+        }
+    }
+}

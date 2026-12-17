@@ -1,0 +1,182 @@
+package com.yuez.yupy;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Pure link detection for AI replies (no Android deps, JVM-testable):
+ * Markdown links [label](url), images ![alt](url), autolinks
+ * <https://...>, and bare http(s):// / www. URLs. Trailing sentence
+ * punctuation (ASCII + CJK) and unbalanced closers are not part of
+ * the URL, so "见 https://a.com/x。" links only the URL.
+ */
+public final class LinkParse {
+    private LinkParse() {}
+
+    /** One detected link: [start,end) in source, display label, URL. */
+    public static final class Link {
+        public final int start;
+        public final int end;
+        public final String label;
+        public final String url;
+
+        Link(int start, int end, String label, String url) {
+            this.start = start;
+            this.end = end;
+            this.label = label;
+            this.url = url;
+        }
+    }
+
+    private static boolean isUrlChar(char c) {
+        if (c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>'
+                || c == '`' || c == '|' || c == '^' || c == '\\') return false;
+        // CJK punctuation ends a bare URL in Chinese prose.
+        return "。，、；：！？·…—「」『』【】《》〈〉“”‘’".indexOf(c) < 0;
+    }
+
+    /** Trim trailing punctuation / unbalanced closers off a bare URL. */
+    static String trimUrl(String url) {
+        String u = url;
+        while (!u.isEmpty()) {
+            char last = u.charAt(u.length() - 1);
+            if (".,;:!?".indexOf(last) >= 0) {
+                u = u.substring(0, u.length() - 1);
+                continue;
+            }
+            if (last == ')' || last == ']' || last == '}') {
+                char open = last == ')' ? '(' : last == ']' ? '[' : '{';
+                int opens = 0;
+                int closes = 0;
+                for (int i = 0; i < u.length(); i++) {
+                    if (u.charAt(i) == open) opens++;
+                    else if (u.charAt(i) == last) closes++;
+                }
+                if (closes > opens) {
+                    u = u.substring(0, u.length() - 1);
+                    continue;
+                }
+            }
+            break;
+        }
+        return u;
+    }
+
+    private static boolean looksLikeUrl(String u) {
+        String lower = u.toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.startsWith("www.") || lower.startsWith("mailto:");
+    }
+
+    private static String normalize(String u) {
+        return u.toLowerCase(java.util.Locale.ROOT).startsWith("www.")
+                ? "https://" + u : u;
+    }
+
+    /**
+     * Try to match a link starting exactly at index i.
+     * Returns null when there is no link there.
+     */
+    public static Link matchAt(String s, int i) {
+        if (s == null || i < 0 || i >= s.length()) return null;
+        char c = s.charAt(i);
+
+        // Markdown link / image: [label](url) / ![alt](url)
+        int bracket = -1;
+        if (c == '[') bracket = i;
+        else if (c == '!' && i + 1 < s.length() && s.charAt(i + 1) == '[') {
+            bracket = i + 1;
+        }
+        if (bracket >= 0) {
+            int close = s.indexOf(']', bracket + 1);
+            if (close > bracket + 1 && close + 1 < s.length()
+                    && s.charAt(close + 1) == '(') {
+                int endParen = s.indexOf(')', close + 2);
+                if (endParen > close + 2) {
+                    String inside = s.substring(close + 2, endParen).trim();
+                    // Drop an optional "title" part.
+                    int space = inside.indexOf(' ');
+                    if (space > 0) inside = inside.substring(0, space);
+                    if (inside.startsWith("<") && inside.endsWith(">")
+                            && inside.length() > 2) {
+                        inside = inside.substring(1, inside.length() - 1);
+                    }
+                    String label = s.substring(bracket + 1, close).trim();
+                    if (!label.isEmpty() && looksLikeUrl(inside)) {
+                        return new Link(i, endParen + 1, label,
+                                normalize(inside));
+                    }
+                }
+            }
+            return null;
+        }
+
+        // Autolink: <https://...>
+        if (c == '<') {
+            int close = s.indexOf('>', i + 1);
+            if (close > i + 1) {
+                String inside = s.substring(i + 1, close).trim();
+                if (looksLikeUrl(inside) && inside.indexOf(' ') < 0) {
+                    return new Link(i, close + 1, inside, normalize(inside));
+                }
+            }
+            return null;
+        }
+
+        // Bare URL, only at a word boundary.
+        if (i > 0) {
+            char prev = s.charAt(i - 1);
+            if (Character.isLetterOrDigit(prev) || prev == '/' || prev == '.'
+                    || prev == '-' || prev == '_' || prev == '@') {
+                return null;
+            }
+        }
+        String rest = s.substring(i, Math.min(s.length(), i + 8))
+                .toLowerCase(java.util.Locale.ROOT);
+        if (rest.startsWith("http://") || rest.startsWith("https://")
+                || rest.startsWith("www.")) {
+            int end = i;
+            while (end < s.length() && isUrlChar(s.charAt(end))) end++;
+            String raw = trimUrl(s.substring(i, end));
+            // Require something after the scheme / www.
+            String after = raw.toLowerCase(java.util.Locale.ROOT)
+                    .replaceFirst("^https?://", "").replaceFirst("^www\\.", "");
+            if (after.length() >= 3 && after.contains(".")) {
+                return new Link(i, i + raw.length(), raw, normalize(raw));
+            }
+        }
+        return null;
+    }
+
+    /** All links in a text (for source cards / export), de-duplicated. */
+    public static List<Link> findAll(String s) {
+        List<Link> out = new ArrayList<>();
+        if (s == null) return out;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        int i = 0;
+        while (i < s.length()) {
+            Link link = matchAt(s, i);
+            if (link != null && link.end > i) {
+                if (seen.add(link.url)) out.add(link);
+                i = link.end;
+            } else {
+                i++;
+            }
+        }
+        return out;
+    }
+
+    /** Host part for source chips, e.g. docs.python.org. */
+    public static String hostOf(String url) {
+        if (url == null) return "";
+        String u = url.replaceFirst("(?i)^https?://", "")
+                .replaceFirst("(?i)^mailto:", "");
+        int slash = u.indexOf('/');
+        if (slash >= 0) u = u.substring(0, slash);
+        int at = u.lastIndexOf('@');
+        if (at >= 0) u = u.substring(at + 1);
+        int colon = u.indexOf(':');
+        if (colon >= 0) u = u.substring(0, colon);
+        return u;
+    }
+}

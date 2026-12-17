@@ -1,0 +1,3305 @@
+package com.yuez.yupy;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Real-time code analysis for the editor, PyCharm-style: syntax errors,
+ * unresolved names, unused imports and common logic warnings, each with
+ * an exact line/column span and, where it is safe, a one-tap quick fix.
+ *
+ * Pure Java on purpose: the Python interpreter only runs in the :run
+ * process (so user code can be hard-stopped), therefore the editor
+ * process cannot call ast.compile. Strings and comments are masked out
+ * in place (same length, offsets preserved) before every check, so
+ * keyword/name checks never fire inside literals. Levels mirror the
+ * five settings toggles: fatal / error / warning / convention / refactor.
+ */
+public final class Analyzer {
+    public static final String FATAL = "fatal";
+    public static final String ERROR = "error";
+    public static final String WARNING = "warning";
+    public static final String CONVENTION = "convention";
+    public static final String REFACTOR = "refactor";
+
+    public static final class Issue {
+        public final int line;      // 1-based
+        public final int col;       // 1-based, inclusive
+        public final int endCol;    // 1-based, exclusive
+        public final String level;
+        public final String code;
+        public final String message;
+        public final String suggestion;
+        // Quick fix: replace source[fixFrom, fixTo) with fixText.
+        // fixFrom < 0 means "advice only, no safe automatic fix".
+        public final String fixLabel;
+        public final int fixFrom;
+        public final int fixTo;
+        public final String fixText;
+
+        Issue(int line, String level, String message) {
+            this(line, 1, 2, level, "", message, "", null, -1, -1, null);
+        }
+
+        Issue(int line, int col, int endCol, String level, String code,
+              String message, String suggestion,
+              String fixLabel, int fixFrom, int fixTo, String fixText) {
+            this.line = line;
+            this.col = Math.max(1, col);
+            this.endCol = Math.max(this.col + 1, endCol);
+            this.level = level;
+            this.code = code;
+            this.message = message;
+            this.suggestion = suggestion == null ? "" : suggestion;
+            this.fixLabel = fixLabel;
+            this.fixFrom = fixFrom;
+            this.fixTo = fixTo;
+            this.fixText = fixText;
+        }
+
+        public boolean hasFix() {
+            return fixLabel != null && fixFrom >= 0 && fixTo >= fixFrom && fixText != null;
+        }
+
+        public boolean severe() {
+            return FATAL.equals(level) || ERROR.equals(level);
+        }
+    }
+
+    public static final class Pos {
+        public final int line;
+        public final int col;
+
+        Pos(int line, int col) {
+            this.line = line;
+            this.col = col;
+        }
+    }
+
+    private static final Set<String> KEYWORDS = new HashSet<>(Arrays.asList(
+            "False", "None", "True", "and", "as", "assert", "async", "await",
+            "break", "class", "continue", "def", "del", "elif", "else",
+            "except", "finally", "for", "from", "global", "if", "import",
+            "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+            "return", "try", "while", "with", "yield", "match", "case"));
+
+    private static final Set<String> BUILTINS = new HashSet<>(Arrays.asList(
+            "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool",
+            "breakpoint", "bytearray", "bytes", "callable", "chr",
+            "classmethod", "compile", "complex", "delattr", "dict", "dir",
+            "divmod", "enumerate", "eval", "exec", "filter", "float",
+            "format", "frozenset", "getattr", "globals", "hasattr", "hash",
+            "help", "hex", "id", "input", "int", "isinstance", "issubclass",
+            "iter", "len", "list", "locals", "map", "max", "memoryview",
+            "min", "next", "object", "oct", "open", "ord", "pow", "print",
+            "property", "range", "repr", "reversed", "round", "set",
+            "setattr", "slice", "sorted", "staticmethod", "str", "sum",
+            "super", "tuple", "type", "vars", "zip", "__import__",
+            "ArithmeticError", "AssertionError", "AttributeError",
+            "BaseException", "BlockingIOError", "BrokenPipeError",
+            "BufferError", "BytesWarning", "ChildProcessError",
+            "ConnectionAbortedError", "ConnectionError",
+            "ConnectionRefusedError", "ConnectionResetError",
+            "DeprecationWarning", "EOFError", "EnvironmentError", "Exception",
+            "FileExistsError", "FileNotFoundError", "FloatingPointError",
+            "FutureWarning", "GeneratorExit", "IOError", "ImportError",
+            "ImportWarning", "IndentationError", "IndexError",
+            "InterruptedError", "IsADirectoryError", "KeyError",
+            "KeyboardInterrupt", "LookupError", "MemoryError",
+            "ModuleNotFoundError", "NameError", "NotADirectoryError",
+            "NotImplemented", "NotImplementedError", "OSError",
+            "OverflowError", "PendingDeprecationWarning", "PermissionError",
+            "ProcessLookupError", "RecursionError", "ReferenceError",
+            "ResourceWarning", "RuntimeError", "RuntimeWarning",
+            "StopAsyncIteration", "StopIteration", "SyntaxError",
+            "SyntaxWarning", "SystemError", "SystemExit", "TabError",
+            "TimeoutError", "TypeError", "UnboundLocalError",
+            "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+            "UnicodeTranslateError", "UnicodeWarning", "UserWarning",
+            "ValueError", "Warning", "ZeroDivisionError",
+            "self", "cls", "__name__", "__file__", "__doc__", "__package__",
+            "__loader__", "__spec__", "__builtins__", "__cached__",
+            "__annotations__", "__all__", "__debug__"));
+
+    // Python identifiers are Unicode (XID): Chinese variable/function/
+    // class names are legal and must be scanned like ASCII ones.
+    // The old ASCII-only [A-Za-z_]\\w* never matched e.g. 条件, so an
+    // undefined Chinese name produced no issue, no 爆红, clean status bar.
+    private static final String IDENT_SRC =
+            "[\\p{L}_][\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}\\p{Pc}_]*";
+    private static final Pattern IDENT = Pattern.compile(IDENT_SRC);
+    // ASCII-only lines match IDENT_SRC exactly with this cheaper
+    // pattern (\p{L}/\p{Nd}/\p{Pc} restricted to ASCII are
+    // [A-Za-z]/[0-9]/_); most code lines are ASCII, and the Unicode
+    // classes are the expensive part of every identifier scan.
+    private static final Pattern IDENT_ASCII =
+            Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+
+    private static Pattern identPatternFor(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 127) return IDENT;
+        }
+        return IDENT_ASCII;
+    }
+    private static final Pattern DEF_HEAD = Pattern.compile(
+            "^(\\s*)(?:async\\s+)?def\\s+(" + IDENT_SRC + ")\\s*(?:\\[[^\\]]*\\])?\\s*\\(");
+    private static final Pattern CLASS_HEAD = Pattern.compile(
+            "^(\\s*)class\\s+(" + IDENT_SRC + ")");
+    private static final Pattern HEADER_WORD = Pattern.compile(
+            "^(async\\s+def|async\\s+for|async\\s+with|def|class|if|elif|else|"
+                    + "for|while|try|except|finally|with|match|case)\\b");
+    private static final Pattern EQ_NONE = Pattern.compile(
+            "(==|!=)\\s*(None|True|False)\\b|\\b(None|True|False)\\s*(==|!=)");
+    // Hoisted out of per-statement / per-line loops (v1.9.0 speed):
+    // analyze() runs on every edit, so compiling these per statement
+    // dominated typing latency on large files. Compile once here.
+    private static final Pattern SOFT_KW_VAR = Pattern.compile(
+            "^(match\\s*(?![\\w])\\s*(=|\\+=|-=|\\*=|/=|\\.|\\(|,|:)"
+                    + "|case\\s*(=|\\+=|-=|\\*=|/=|\\.|,|:))");
+    private static final Pattern WS_RUN = Pattern.compile("\\s+");
+    private static final Pattern STAR_PREFIX = Pattern.compile("^\\*{1,2}");
+    private static final Pattern AS_PAT = Pattern.compile(
+            "\\bas\\s+(" + IDENT_SRC + ")");
+    private static final Pattern FOR_PAT = Pattern.compile(
+            "\\bfor\\s+(" + IDENT_SRC
+                    + "(?:\\s*,\\s*" + IDENT_SRC + ")*)\\s+in\\b");
+    private static final Pattern LAMBDA_PAT =
+            Pattern.compile("\\blambda\\s*([^:\\n]*):");
+    private static final Pattern WALRUS_PAT =
+            Pattern.compile("(" + IDENT_SRC + ")\\s*:=");
+    private static final Pattern GLOBAL_PAT = Pattern.compile(
+            "^\\s*(?:global|nonlocal)\\s+([\\p{L}\\p{Nd}_\\s,]+)");
+    private static final Pattern ANNOTATED_PAT = Pattern.compile(
+            "^\\s*(" + IDENT_SRC + ")\\s*:[^=\\n]*(?:=(?!=)|$)");
+    private static final Pattern CASE_PAT = Pattern.compile(
+            "^\\s*case\\s+(" + IDENT_SRC + ")\\s*:");
+    private static final Pattern GENERIC_HEAD = Pattern.compile(
+            "^\\s*(?:async\\s+)?(?:def|class)\\s+" + IDENT_SRC
+                    + "\\s*\\[([^\\]]+)\\]");
+    private static final Pattern EXEC_EVAL =
+            Pattern.compile("\\b(?:exec|eval)\\s*\\(");
+    private static final Pattern IMPORT_AS = Pattern.compile(
+            "^([\\w.]+)\\s+as\\s+(" + IDENT_SRC + ")$");
+    private static final Pattern IDENT_FULL = Pattern.compile(IDENT_SRC);
+    private static final Pattern UNREACHABLE_HEAD =
+            Pattern.compile("^(return|raise|break|continue)\\b");
+    private static final Pattern EMPTY_CONDITION =
+            Pattern.compile("^(if|elif|while)\\s*:(?!:)");
+    private static final Pattern FOR_IN =
+            Pattern.compile("(?s)\\bfor\\b.+\\bin\\b");
+    private static final Pattern COND_ASSIGN =
+            Pattern.compile("(?<![=!<>+\\-*/%&|^:])=(?!=)");
+    private static final Pattern FROM_ONLY =
+            Pattern.compile("^from\\s+[\\w.]+$");
+    private static final Pattern BAD_ASSIGN =
+            Pattern.compile("^(True|False|None|\\d[\\w.]*)\\s*=(?!=)");
+    private static final Pattern PY2_PRINT =
+            Pattern.compile("^print\\s+[A-Za-z_\"'\u00a7]");
+    private static final Pattern RETURN_HEAD = Pattern.compile("^return\\b");
+    private static final Pattern YIELD_HEAD = Pattern.compile("^yield\\b");
+    private static final Pattern LOOP_HEAD =
+            Pattern.compile("^(break|continue)\\b");
+    private static final Pattern MUTABLE_DEFAULT = Pattern.compile(
+            "=\\s*(\\[\\s*\\]|\\{\\s*\\}|set\\(\\s*\\)"
+                    + "|list\\(\\s*\\)|dict\\(\\s*\\))");
+    private static final Pattern BARE_EXCEPT =
+            Pattern.compile("^\\s*except\\s*:");
+    private static final Pattern STAR_IMPORT = Pattern.compile(
+            "^\\s*from\\s+[\\w.]+\\s+import\\s+\\*");
+    private static final Pattern TYPE_CMP =
+            Pattern.compile("\\btype\\s*\\([^)]*\\)\\s*(==|!=)");
+    private static final Pattern SNAKE_NAME =
+            Pattern.compile("[a-z_][a-z0-9_]*");
+    private static final Pattern CAMEL_NAME =
+            Pattern.compile("_?[A-Z][A-Za-z0-9]*");
+    private static final Pattern LOCAL_ASSIGN = Pattern.compile(
+            "^(\\s+)(" + IDENT_SRC + ")\\s*(?::[^=]+)?=(?!=)");
+    private static final Pattern NUMBER_OK = Pattern.compile(
+            "(\\d[\\d_]*)?(\\.\\d[\\d_]*)?([eE][+-]?\\d[\\d_]*)?[jJ]?"
+                    + "|\\d[\\d_]*\\.([eE][+-]?\\d[\\d_]*)?[jJ]?");
+
+    private Analyzer() {}
+
+    private static boolean isAsciiName(String name) {
+        for (int i = 0; i < name.length(); i++) {
+            if (name.charAt(i) > 127) return false;
+        }
+        return true;
+    }
+
+    // ---------------- internal model ----------------
+
+    private static final class Stmt {
+        int startLine;      // 0-based
+        int endLine;        // 0-based inclusive
+        int indent;         // visual indent of first line
+        String text;        // masked text, lines joined with \n
+        String trimmed;
+        boolean header;     // compound statement header
+        boolean expectsBlock;
+        String headWord = "";
+    }
+
+    private static final class Frame {
+        final int indent;
+        final String kind;
+        final int line;     // 1-based header line
+        final String name;
+
+        Frame(int indent, String kind, int line, String name) {
+            this.indent = indent;
+            this.kind = kind;
+            this.line = line;
+            this.name = name;
+        }
+    }
+
+    private static final class ImportInfo {
+        String name;
+        int line;           // 1-based
+        int col;
+        int stmtStartLine;  // 0-based
+        int stmtEndLine;
+        boolean singleOnLine;
+    }
+
+    private static final class Ctx {
+        String source;
+        String[] rawLines;
+        String[] maskedLines;
+        boolean[] stringCont;
+        int[] lineStarts;
+        List<Issue> out = new ArrayList<>();
+        List<Stmt> stmts = new ArrayList<>();
+        Set<String> defined = new HashSet<>();
+        List<ImportInfo> imports = new ArrayList<>();
+        boolean starImport;
+        boolean dynamicNames;
+        Map<String, Integer> identCountsAll; // lazy, shared by checks
+        int maxLineLength;
+
+        int offset(int line0, int col0) {
+            return lineStarts[line0] + col0;
+        }
+
+        void add(int line, int col, int endCol, String level, String code,
+                 String message, String suggestion) {
+            out.add(new Issue(line, col, endCol, level, code, message,
+                    suggestion, null, -1, -1, null));
+        }
+
+        void addFix(int line, int col, int endCol, String level, String code,
+                    String message, String suggestion,
+                    String fixLabel, int fixFrom, int fixTo, String fixText) {
+            out.add(new Issue(line, col, endCol, level, code, message,
+                    suggestion, fixLabel, fixFrom, fixTo, fixText));
+        }
+    }
+
+    // ---------------- entry point ----------------
+
+    private static String cachedSource;
+    private static int cachedMaxLen;
+    private static List<Issue> cachedResult;
+
+    public static List<Issue> analyze(String source, int maxLineLength) {
+        synchronized (Analyzer.class) {
+            if (source != null && source.equals(cachedSource)
+                    && maxLineLength == cachedMaxLen && cachedResult != null) {
+                return new ArrayList<>(cachedResult);
+            }
+        }
+        List<Issue> result;
+        try {
+            result = analyzeUncached(source, maxLineLength);
+        } catch (Throwable t) {
+            // Analysis must never crash the editor (e.g. a regex the
+            // Android ICU engine rejects). Degrade to no issues.
+            return new ArrayList<>();
+        }
+        synchronized (Analyzer.class) {
+            cachedSource = source;
+            cachedMaxLen = maxLineLength;
+            cachedResult = result;
+        }
+        return new ArrayList<>(result);
+    }
+
+    private static List<Issue> analyzeUncached(String source, int maxLineLength) {
+        Ctx ctx = new Ctx();
+        ctx.source = source == null ? "" : source;
+        ctx.maxLineLength = maxLineLength <= 0 ? 100 : maxLineLength;
+        if (ctx.source.trim().isEmpty()) return ctx.out;
+        ctx.rawLines = ctx.source.split("\n", -1);
+        ctx.stringCont = new boolean[ctx.rawLines.length];
+        ctx.lineStarts = new int[ctx.rawLines.length];
+        int pos = 0;
+        for (int i = 0; i < ctx.rawLines.length; i++) {
+            ctx.lineStarts[i] = pos;
+            pos += ctx.rawLines[i].length() + 1;
+        }
+        String masked = mask(ctx);
+        ctx.maskedLines = masked.split("\n", -1);
+        checkIllegalChars(ctx, masked);
+        checkBrackets(ctx, masked);
+        buildStatements(ctx);
+        checkTokenSyntax(ctx, masked);
+        collectDefinitions(ctx);
+        checkStructure(ctx);
+        checkLines(ctx);
+        checkUnusedImports(ctx);
+        checkUndefinedNames(ctx);
+        ctx.out.sort((a, b) -> {
+            if (a.line != b.line) return Integer.compare(a.line, b.line);
+            int r = Integer.compare(rank(a.level), rank(b.level));
+            return r != 0 ? r : Integer.compare(a.col, b.col);
+        });
+        if (ctx.out.size() > 300) {
+            return new ArrayList<>(ctx.out.subList(0, 300));
+        }
+        return ctx.out;
+    }
+
+    /** Illegal characters outside strings/comments (masked text):
+     *  Chinese/full-width punctuation, $, backtick, stray backslash.
+     *  Chinese identifiers stay legal. This mirrors what CPython's
+     *  tokenizer rejects, with a concrete message and quick fix. */
+    private static void checkIllegalChars(Ctx ctx, String masked) {
+        int line = 1;
+        int lineStart = 0;
+        for (int i = 0; i < masked.length(); i++) {
+            char c = masked.charAt(i);
+            if (c == '\n') { line++; lineStart = i + 1; continue; }
+            if (c == '\u00a7' || c == '\u00ab' || c == '\u00bb') continue;
+            boolean illegal;
+            if (c < 128) {
+                illegal = c == '$' || c == '`'
+                        || (c == '\\' && !(i + 1 < masked.length()
+                                && masked.charAt(i + 1) == '\n'))
+                        || (c < 32 && c != '\t' && c != '\r');
+            } else {
+                illegal = !Character.isLetterOrDigit(c) && c != '_';
+            }
+            if (!illegal) continue;
+            int col = i - lineStart + 1;
+            String fix;
+            switch (c) {
+                case '。': case '·': fix = "."; break;
+                case '，': case '、': fix = ","; break;
+                case '；': fix = ";"; break;
+                case '：': fix = ":"; break;
+                case '？': fix = "?"; break;
+                case '！': fix = "!"; break;
+                case '（': fix = "("; break;
+                case '）': fix = ")"; break;
+                case '【': fix = "["; break;
+                case '】': fix = "]"; break;
+                case '“': case '”': fix = "\""; break;
+                case '‘': case '’': fix = "'"; break;
+                case '…': fix = "..."; break;
+                case '—': case '－': fix = "-"; break;
+                case '～': fix = "~"; break;
+                case '＠': fix = "@"; break;
+                case '％': fix = "%"; break;
+                case '＆': fix = "&"; break;
+                case '＊': fix = "*"; break;
+                case '＋': fix = "+"; break;
+                case '／': fix = "/"; break;
+                case '＜': fix = "<"; break;
+                case '＞': fix = ">"; break;
+                case '＝': fix = "="; break;
+                case '｜': fix = "|"; break;
+                default: fix = null; break;
+            }
+            String msg = "非法字符「" + c + "」"
+                    + (fix != null ? "，是不是想写「" + fix + "」" : "");
+            if (fix != null) {
+                ctx.addFix(line, col, col + 1, FATAL, "illegal-char", msg,
+                        "Python 代码里不能用这个字符，换成英文标点",
+                        "换成 " + fix, i, i + 1, fix);
+            } else {
+                ctx.add(line, col, col + 1, FATAL, "illegal-char", msg,
+                        "Python 代码里不能用这个字符");
+            }
+            if (ctx.out.size() > 50) return;
+        }
+    }
+
+    private static int rank(String level) {
+        switch (level) {
+            case FATAL: return 0;
+            case ERROR: return 1;
+            case WARNING: return 2;
+            case CONVENTION: return 3;
+            default: return 4;
+        }
+    }
+
+    // ---------------- masking strings / comments ----------------
+
+    /**
+     * Blank out string literals and comments, preserving length and
+     * newlines so every offset stays valid. An f-string becomes a
+     * string placeholder (§) followed by its replacement fields, each
+     * wrapped in neutral boundary markers («): field code stays real
+     * code for syntax/undefined checks, but literal text between two
+     * fields can never make the fields look like adjacent operands
+     * (f"{j}x{i}={i*j}" is not j i i*j). Nested f-strings, format-spec
+     * nested fields, conversions, debug '=' and escaped braces are
+     * handled by the same recursive scanner. Unclosed strings are
+     * reported here (fatal) with a closing-quote quick fix when safe.
+     */
+    private static String mask(Ctx ctx) {
+        String s = ctx.source;
+        char[] m = s.toCharArray();
+        int n = s.length();
+        int i = 0;
+        int[] state = {1, 0}; // line, lineStart
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == '\n') {
+                state[0]++;
+                i++;
+                state[1] = i;
+                continue;
+            }
+            if (c == '#') {
+                while (i < n && s.charAt(i) != '\n') m[i++] = ' ';
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                i = maskString(ctx, s, m, i, state);
+                continue;
+            }
+            i++;
+        }
+        return new String(m);
+    }
+
+    /** Mask one string literal starting at its opening quote; returns
+     *  the index just past it. state = {line, lineStart}, updated. */
+    private static int maskString(Ctx ctx, String s, char[] m, int start,
+            int[] state) {
+        int n = s.length();
+        char c = s.charAt(start);
+        boolean fString = false;
+        int p = start - 1;
+        int prefixLen = 0;
+        while (p >= 0 && prefixLen < 2
+                && "rRbBfFuU".indexOf(s.charAt(p)) >= 0) {
+            if (s.charAt(p) == 'f' || s.charAt(p) == 'F') fString = true;
+            p--;
+            prefixLen++;
+        }
+        if (p >= 0 && (Character.isLetterOrDigit(s.charAt(p))
+                || s.charAt(p) == '_')) {
+            fString = false; // quote right after a name, not a prefix
+        } else {
+            for (int k = p + 1; k < start; k++) m[k] = ' ';
+        }
+        boolean triple = start + 2 < n && s.charAt(start + 1) == c
+                && s.charAt(start + 2) == c;
+        int startLine = state[0];
+        int startCol = start - state[1] + 1;
+        int i = start + (triple ? 3 : 1);
+        for (int k = start; k < i; k++) m[k] = ' ';
+        m[start] = '§';
+        // Frame stack inside an f-string: 'F' replacement field,
+        // 'B' dict/set brace inside a field. Parallel lists track
+        // format-spec mode, ()/[] depth and whether the field saw
+        // any expression token (empty-field check).
+        List<Character> frames = new ArrayList<>();
+        List<Boolean> formatSpec = new ArrayList<>();
+        List<Integer> brackets = new ArrayList<>();
+        List<Boolean> sawExpr = new ArrayList<>();
+        boolean closed = false;
+        while (i < n) {
+            char d = s.charAt(i);
+            if (!frames.isEmpty()) {
+                int top = frames.size() - 1;
+                boolean inField = frames.get(top) == 'F';
+                boolean inSpec = inField && formatSpec.get(top);
+                if (inSpec) {
+                    if (d == '{') {
+                        m[i] = '«';
+                        frames.add('F');
+                        formatSpec.add(false);
+                        brackets.add(0);
+                        sawExpr.add(false);
+                        i++;
+                        continue;
+                    }
+                    if (d == '}') {
+                        m[i] = '»';
+                        frames.remove(top);
+                        formatSpec.remove(top);
+                        brackets.remove(top);
+                        sawExpr.remove(top);
+                        i++;
+                        continue;
+                    }
+                    if (d == '\n') {
+                        state[0]++;
+                        state[1] = i + 1;
+                        if (state[0] - 1 < ctx.stringCont.length)
+                            ctx.stringCont[state[0] - 1] = true;
+                    } else {
+                        m[i] = ' ';
+                    }
+                    i++;
+                    continue;
+                }
+                // Field / dict-brace expression: real code, keep it.
+                if (d == '"' || d == '\'') {
+                    sawExpr.set(top, true);
+                    i = maskString(ctx, s, m, i, state);
+                    continue;
+                }
+                if (d == '#') {
+                    while (i < n && s.charAt(i) != '\n') m[i++] = ' ';
+                    continue;
+                }
+                if (d == '\n') {
+                    state[0]++;
+                    state[1] = i + 1;
+                    if (state[0] - 1 < ctx.stringCont.length)
+                        ctx.stringCont[state[0] - 1] = true;
+                    i++;
+                    continue;
+                }
+                if (d == '(' || d == '[') {
+                    brackets.set(top, brackets.get(top) + 1);
+                    sawExpr.set(top, true);
+                    i++;
+                    continue;
+                }
+                if (d == ')' || d == ']') {
+                    if (brackets.get(top) > 0) {
+                        brackets.set(top, brackets.get(top) - 1);
+                    }
+                    sawExpr.set(top, true);
+                    i++;
+                    continue;
+                }
+                if (d == '{') {
+                    sawExpr.set(top, true);
+                    frames.add('B');
+                    formatSpec.add(false);
+                    brackets.add(0);
+                    sawExpr.add(true);
+                    i++;
+                    continue;
+                }
+                if (d == '}') {
+                    if (!inField) { // dict/set brace closes
+                        frames.remove(top);
+                        formatSpec.remove(top);
+                        brackets.remove(top);
+                        sawExpr.remove(top);
+                        i++;
+                        continue;
+                    }
+                    if (brackets.get(top) > 0) {
+                        i++; // mismatched; bracket checker reports it
+                        continue;
+                    }
+                    if (!sawExpr.get(top)) {
+                        ctx.add(state[0], i - state[1] + 1,
+                                i - state[1] + 2, FATAL, "fstring-empty",
+                                "f-string 花括号里少了表达式",
+                                "在 { } 里写变量或表达式");
+                    }
+                    m[i] = '»';
+                    frames.remove(top);
+                    formatSpec.remove(top);
+                    brackets.remove(top);
+                    sawExpr.remove(top);
+                    i++;
+                    continue;
+                }
+                if (inField && brackets.get(top) == 0 && d == ':'
+                        && !(i + 1 < n && s.charAt(i + 1) == '=')) {
+                    // Format-spec colon (slice/dict colons sit inside
+                    // brackets or a brace frame and never reach here).
+                    formatSpec.set(top, true);
+                    m[i] = ' ';
+                    i++;
+                    continue;
+                }
+                if (inField && brackets.get(top) == 0 && d == '!'
+                        && i + 1 < n
+                        && "rsa".indexOf(s.charAt(i + 1)) >= 0
+                        && nextSigIs(s, i + 2, ":}")) {
+                    m[i] = ' ';
+                    m[i + 1] = ' ';
+                    i += 2;
+                    continue;
+                }
+                if (inField && brackets.get(top) == 0 && d == '='
+                        && (i + 1 >= n || s.charAt(i + 1) != '=')
+                        && (i == 0 || "=<>!:".indexOf(s.charAt(i - 1)) < 0)
+                        && nextSigIs(s, i + 1, ":}!")) {
+                    m[i] = ' '; // debug specifier f"{x=}"
+                    i++;
+                    continue;
+                }
+                if (!Character.isWhitespace(d)) sawExpr.set(top, true);
+                i++;
+                continue;
+            }
+            // Literal text.
+            if (d == '\\') {
+                m[i] = ' ';
+                if (i + 1 < n && s.charAt(i + 1) == '\n') {
+                    state[0]++;
+                    state[1] = i + 2;
+                    if (state[0] - 1 < ctx.stringCont.length)
+                        ctx.stringCont[state[0] - 1] = true;
+                } else if (i + 1 < n) {
+                    m[i + 1] = ' ';
+                }
+                i += 2;
+                continue;
+            }
+            if (d == '\n') {
+                if (!triple) break;
+                state[0]++;
+                state[1] = i + 1;
+                if (state[0] - 1 < ctx.stringCont.length)
+                    ctx.stringCont[state[0] - 1] = true;
+                i++;
+                continue;
+            }
+            if (fString && d == '{') {
+                if (i + 1 < n && s.charAt(i + 1) == '{') {
+                    m[i] = ' ';
+                    m[i + 1] = ' ';
+                    i += 2;
+                    continue;
+                }
+                m[i] = '«';
+                frames.add('F');
+                formatSpec.add(false);
+                brackets.add(0);
+                sawExpr.add(false);
+                i++;
+                continue;
+            }
+            if (fString && d == '}') {
+                if (i + 1 < n && s.charAt(i + 1) == '}') {
+                    m[i] = ' ';
+                    m[i + 1] = ' ';
+                    i += 2;
+                    continue;
+                }
+                ctx.add(state[0], i - state[1] + 1, i - state[1] + 2,
+                        FATAL, "fstring-brace",
+                        "f-string 里单个 } 不合法",
+                        "字面花括号写成 }}");
+                m[i] = ' ';
+                i++;
+                continue;
+            }
+            if (triple && d == c && i + 2 < n
+                    && s.charAt(i + 1) == c && s.charAt(i + 2) == c) {
+                m[i] = ' ';
+                m[i + 1] = ' ';
+                m[i + 2] = ' ';
+                i += 3;
+                closed = true;
+                break;
+            }
+            if (!triple && d == c) {
+                m[i] = ' ';
+                i++;
+                closed = true;
+                break;
+            }
+            m[i] = ' ';
+            i++;
+        }
+        if (!closed) {
+            String quote = triple ? ("" + c + c + c) : ("" + c);
+            int fixAt = triple ? n : lineEndOffset(ctx, startLine - 1);
+            ctx.addFix(startLine, startCol, startCol + quote.length(),
+                    FATAL, "unclosed-string", "字符串没有闭合",
+                    "在字符串末尾补上 " + quote,
+                    "补上 " + quote, fixAt, fixAt, quote);
+        }
+        return i;
+    }
+
+    /** Next non-space char from i is one of chars (or EOF counts). */
+    private static boolean nextSigIs(String s, int i, String chars) {
+        while (i < s.length() && (s.charAt(i) == ' '
+                || s.charAt(i) == '\t')) i++;
+        return i >= s.length() || chars.indexOf(s.charAt(i)) >= 0;
+    }
+
+    private static int lineEndOffset(Ctx ctx, int line0) {
+        if (line0 < 0 || line0 >= ctx.rawLines.length) return ctx.source.length();
+        String raw = ctx.rawLines[line0];
+        int len = raw.length();
+        while (len > 0 && (raw.charAt(len - 1) == ' '
+                || raw.charAt(len - 1) == '\t')) len--;
+        return ctx.lineStarts[line0] + len;
+    }
+
+    // ---------------- brackets ----------------
+
+    private static void checkBrackets(Ctx ctx, String masked) {
+        java.util.Deque<Character> stack = new java.util.ArrayDeque<>();
+        java.util.Deque<int[]> where = new java.util.ArrayDeque<>();
+        int line = 1;
+        int lineStart = 0;
+        for (int i = 0; i < masked.length(); i++) {
+            char c = masked.charAt(i);
+            if (c == '\n') {
+                line++;
+                lineStart = i + 1;
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{') {
+                stack.push(c);
+                where.push(new int[]{line, i - lineStart + 1, i});
+            } else if (c == ')' || c == ']' || c == '}') {
+                char want = c == ')' ? '(' : c == ']' ? '[' : '{';
+                if (stack.isEmpty() || stack.peek() != want) {
+                    ctx.add(line, i - lineStart + 1, i - lineStart + 2,
+                            FATAL, "bracket-mismatch",
+                            "括号不匹配：多余的 " + c,
+                            stack.isEmpty() ? "删掉这个 " + c + "，或在前面补上 " + want
+                                    : "这里应该先闭合 " + stack.peek());
+                    return;
+                }
+                stack.pop();
+                where.pop();
+            }
+        }
+        if (!stack.isEmpty()) {
+            List<Character> open = new ArrayList<>(stack); // innermost first
+            List<int[]> spots = new ArrayList<>(where);
+            StringBuilder closers = new StringBuilder();
+            for (char c : open) {
+                closers.append(c == '(' ? ')' : c == '[' ? ']' : '}');
+            }
+            int lastNonEmpty = ctx.rawLines.length - 1;
+            while (lastNonEmpty > 0
+                    && ctx.maskedLines[lastNonEmpty].trim().isEmpty()) lastNonEmpty--;
+            for (int k = 0; k < Math.min(3, open.size()); k++) {
+                int[] spot = spots.get(k);
+                // Appending closers at EOF is only a safe fix when the
+                // unclosed bracket belongs to the last statement.
+                boolean fixable = k == 0 && spot[0] - 1 >= lastNonEmpty - 2;
+                if (fixable) {
+                    ctx.addFix(spot[0], spot[1], spot[1] + 1,
+                            FATAL, "unclosed-bracket",
+                            "括号没有闭合：" + open.get(k),
+                            "在文件末尾补上 " + closers,
+                            "补上 " + closers,
+                            ctx.source.length(), ctx.source.length(),
+                            closers.toString());
+                } else {
+                    ctx.add(spot[0], spot[1], spot[1] + 1,
+                            FATAL, "unclosed-bracket",
+                            "括号没有闭合：" + open.get(k),
+                            "补上对应的 " + (open.get(k) == '(' ? ")"
+                                    : open.get(k) == '[' ? "]" : "}"));
+                }
+            }
+        }
+    }
+
+    // ---------------- token-level syntax (true SyntaxError net) ----------------
+    //
+    // The editor process cannot run CPython compile() (the interpreter
+    // lives in the :run process), so this is the compile() safety net:
+    // a tokenizer over the masked source plus high-confidence grammar
+    // rules for the SyntaxErrors the structural checks cannot see --
+    // empty statements (;;), operator/operand adjacency, keyword
+    // misuse, bad assignment targets, malformed numbers, duplicate
+    // keyword arguments, positional-after-keyword, await/nonlocal
+    // scope, incomplete statements and more. Strings are masked to a
+    // single placeholder token, comments vanish, f-string fields stay
+    // visible as code. Every rule is chosen to not fire on legal code;
+    // the offline case set in tests/ pins both sides.
+
+    private static final Set<String> HARD_KW = new HashSet<>(Arrays.asList(
+            "False", "None", "True", "and", "as", "assert", "async",
+            "await", "break", "class", "continue", "def", "del", "elif",
+            "else", "except", "finally", "for", "from", "global", "if",
+            "import", "in", "is", "lambda", "nonlocal", "not", "or",
+            "pass", "raise", "return", "try", "while", "with", "yield"));
+    private static final Set<String> BIN_OPS = new HashSet<>(Arrays.asList(
+            "+", "-", "*", "/", "//", "%", "@", "**", "<<", ">>", "&",
+            "|", "^", "==", "!=", "<", ">", "<=", ">="));
+    private static final Set<String> ASSIGN_OPS = new HashSet<>(Arrays.asList(
+            "=", "+=", "-=", "*=", "/=", "//=", "%=", "@=", "&=", "|=",
+            "^=", "<<=", ">>=", "**="));
+    private static final Set<String> KW_OPS = new HashSet<>(Arrays.asList(
+            "and", "or", "in", "is"));
+
+    private static final class Tok {
+        String text;
+        int line;   // 1-based
+        int col;    // 1-based
+        int off;
+        int depth;  // bracket depth around this token
+        boolean name;
+        boolean number;
+        boolean str;
+        boolean fbound; // f-string field boundary (neutral separator)
+        boolean fclose; // closing boundary: operand end (string value)
+
+        Tok(String text, int line, int col, int off, int depth) {
+            this.text = text;
+            this.line = line;
+            this.col = col;
+            this.off = off;
+            this.depth = depth;
+        }
+
+        boolean is(String t) { return text.equals(t); }
+        boolean nl() { return text.equals("\n"); }
+        boolean hardKw() { return name && HARD_KW.contains(text); }
+        boolean plainName() { return name && !HARD_KW.contains(text); }
+        boolean operandEnd() {
+            return plainName() || number || str || is("...") || is(")")
+                    || is("]") || is("}") || is("True") || is("False")
+                    || is("None");
+        }
+        boolean operandStart() {
+            return plainName() || number || (str && !fclose) || is("...")
+                    || is("True") || is("False") || is("None");
+        }
+    }
+
+    private static List<Tok> tokenize(Ctx ctx, String masked) {
+        List<Tok> out = new ArrayList<>();
+        int n = masked.length();
+        int i = 0;
+        int line = 1;
+        int lineStart = 0;
+        int depth = 0;
+        String[] ops3 = {"**=", "//=", "<<=", ">>=", "..."};
+        String[] ops2 = {":=", "->", "==", "!=", "<=", ">=", "+=", "-=",
+                "*=", "/=", "%=", "@=", "&=", "|=", "^=", "**", "//",
+                "<<", ">>"};
+        while (i < n) {
+            char c = masked.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+            if (c == '\\' && i + 1 < n && masked.charAt(i + 1) == '\n') {
+                i += 2;
+                line++;
+                lineStart = i;
+                continue;
+            }
+            if (c == '\n') {
+                boolean stringCont = line < ctx.stringCont.length
+                        && ctx.stringCont[line];
+                if (depth == 0 && !stringCont && !out.isEmpty()
+                        && !out.get(out.size() - 1).nl()) {
+                    out.add(new Tok("\n", line, i - lineStart + 1, i, 0));
+                }
+                i++;
+                line++;
+                lineStart = i;
+                continue;
+            }
+            int col = i - lineStart + 1;
+            if (c == '§' || c == '«' || c == '»') {
+                Tok t = new Tok(String.valueOf(c), line, col, i, depth);
+                t.str = c == '§' || c == '»';
+                t.fbound = c != '§';
+                t.fclose = c == '»';
+                out.add(t);
+                i++;
+                continue;
+            }
+            if (Character.isLetter(c) || c == '_') {
+                int j = i + 1;
+                while (j < n && (Character.isLetterOrDigit(masked.charAt(j))
+                        || masked.charAt(j) == '_')) j++;
+                Tok t = new Tok(masked.substring(i, j), line, col, i, depth);
+                t.name = true;
+                out.add(t);
+                i = j;
+                continue;
+            }
+            if (Character.isDigit(c)
+                    || (c == '.' && i + 1 < n
+                            && Character.isDigit(masked.charAt(i + 1)))) {
+                int j = scanNumber(masked, i);
+                Tok t = new Tok(masked.substring(i, j), line, col, i, depth);
+                t.number = true;
+                out.add(t);
+                i = j;
+                continue;
+            }
+            String op = null;
+            for (String o : ops3) {
+                if (masked.startsWith(o, i)) { op = o; break; }
+            }
+            if (op == null) {
+                for (String o : ops2) {
+                    if (masked.startsWith(o, i)) { op = o; break; }
+                }
+            }
+            if (op == null) op = String.valueOf(c);
+            if (op.equals("(") || op.equals("[") || op.equals("{")) {
+                out.add(new Tok(op, line, col, i, depth));
+                depth++;
+            } else if (op.equals(")") || op.equals("]")
+                    || op.equals("}")) {
+                depth = Math.max(0, depth - 1);
+                out.add(new Tok(op, line, col, i, depth));
+            } else {
+                out.add(new Tok(op, line, col, i, depth));
+            }
+            i += op.length();
+        }
+        return out;
+    }
+
+    private static int scanNumber(String s, int i) {
+        int n = s.length();
+        int j = i;
+        if (s.charAt(j) == '0' && j + 1 < n
+                && "xXoObB".indexOf(s.charAt(j + 1)) >= 0) {
+            j += 2;
+            while (j < n && (Character.isLetterOrDigit(s.charAt(j))
+                    || s.charAt(j) == '_')) j++;
+            return j;
+        }
+        while (j < n && (Character.isDigit(s.charAt(j))
+                || s.charAt(j) == '_')) j++;
+        if (j < n && s.charAt(j) == '.'
+                && !(j + 1 < n && s.charAt(j + 1) == '.')) {
+            j++;
+            while (j < n && (Character.isDigit(s.charAt(j))
+                    || s.charAt(j) == '_')) j++;
+        }
+        if (j < n && (s.charAt(j) == 'e' || s.charAt(j) == 'E')) {
+            int k = j + 1;
+            if (k < n && (s.charAt(k) == '+' || s.charAt(k) == '-')) k++;
+            if (k < n && Character.isDigit(s.charAt(k))) {
+                j = k;
+                while (j < n && (Character.isDigit(s.charAt(j))
+                        || s.charAt(j) == '_')) j++;
+            } else {
+                j = k; // 1e / 1e+ : keep in token so it is flagged
+            }
+        }
+        if (j < n && (s.charAt(j) == 'j' || s.charAt(j) == 'J')) j++;
+        if (j < n && (Character.isLetter(s.charAt(j))
+                || s.charAt(j) == '_')) {
+            while (j < n && (Character.isLetterOrDigit(s.charAt(j))
+                    || s.charAt(j) == '_')) j++;
+        }
+        return j;
+    }
+
+    private static boolean badNumber(String t) {
+        String s = t;
+        if (s.contains("__") || s.endsWith("_")) return true;
+        if (s.length() > 2 && s.charAt(0) == '0'
+                && "xXoObB".indexOf(s.charAt(1)) >= 0) {
+            String rest = s.substring(2);
+            if (rest.isEmpty() || rest.startsWith("_")) return true;
+            char kind = Character.toLowerCase(s.charAt(1));
+            for (int i = 0; i < rest.length(); i++) {
+                char c = rest.charAt(i);
+                if (c == '_') continue;
+                boolean ok = kind == 'x'
+                        ? Character.digit(c, 16) >= 0
+                        : kind == 'o' ? (c >= '0' && c <= '7')
+                        : (c == '0' || c == '1');
+                if (!ok) return true;
+            }
+            return false;
+        }
+        if (!NUMBER_OK.matcher(s).matches()) return true;
+        // Leading zeros: 0123 / 00.5 are SyntaxErrors, 0 / 0.5 fine.
+        int intEnd = 0;
+        while (intEnd < s.length() && ".eEjJ".indexOf(s.charAt(intEnd)) < 0) {
+            intEnd++;
+        }
+        return intEnd > 1 && s.charAt(0) == '0'
+                && Character.isDigit(s.charAt(1));
+    }
+
+    private static final class ParenFrame {
+        int depth;
+        boolean defParams;
+        boolean seenKw;
+        boolean seenStar;
+        boolean seenSlash;
+        boolean seenBareStar;
+        final Set<String> kwNames = new HashSet<>();
+        final Set<String> paramNames = new HashSet<>();
+    }
+
+    private static void checkTokenSyntax(Ctx ctx, String masked) {
+        List<Tok> toks = tokenize(ctx, masked);
+        if (toks.isEmpty()) return;
+        int[] match = new int[toks.size()];
+        Arrays.fill(match, -1);
+        java.util.Deque<Integer> stack = new java.util.ArrayDeque<>();
+        for (int i = 0; i < toks.size(); i++) {
+            String t = toks.get(i).text;
+            if (t.equals("(") || t.equals("[") || t.equals("{")) {
+                stack.push(i);
+            } else if (t.equals(")") || t.equals("]") || t.equals("}")) {
+                if (!stack.isEmpty()) {
+                    int open = stack.pop();
+                    match[open] = i;
+                    match[i] = open;
+                }
+            }
+        }
+        // Lines where await / yield / nonlocal are legal.
+        Set<Integer> awaitOk = new HashSet<>();
+        Set<Integer> inDefLines = new HashSet<>();
+        {
+            List<Frame> frames = new ArrayList<>();
+            List<Boolean> frameAsync = new ArrayList<>();
+            for (Stmt st : ctx.stmts) {
+                while (!frames.isEmpty()
+                        && frames.get(frames.size() - 1).indent > st.indent) {
+                    frames.remove(frames.size() - 1);
+                    frameAsync.remove(frameAsync.size() - 1);
+                }
+                while (!frames.isEmpty()
+                        && frames.get(frames.size() - 1).indent == st.indent
+                        && !isElseWord(st.headWord)) {
+                    frames.remove(frames.size() - 1);
+                    frameAsync.remove(frameAsync.size() - 1);
+                }
+                Boolean nearestDefAsync = null;
+                for (int k = frames.size() - 1; k >= 0; k--) {
+                    if (frames.get(k).kind.equals("def")) {
+                        nearestDefAsync = frameAsync.get(k);
+                        break;
+                    }
+                    if (frames.get(k).kind.equals("class")) break;
+                }
+                boolean selfAsyncDef = st.headWord.equals("async def");
+                for (int ln = st.startLine; ln <= st.endLine; ln++) {
+                    if (nearestDefAsync != null) inDefLines.add(ln + 1);
+                    if (Boolean.TRUE.equals(nearestDefAsync) || selfAsyncDef) {
+                        awaitOk.add(ln + 1);
+                    }
+                    if (st.headWord.equals("def") || selfAsyncDef) {
+                        inDefLines.add(ln + 1);
+                    }
+                }
+                if (st.header) {
+                    String kind = st.headWord;
+                    if (kind.startsWith("async ")) kind = kind.substring(6);
+                    if (kind.equals("elif") || kind.equals("else")) kind = "if";
+                    if (kind.equals("except") || kind.equals("finally")) {
+                        kind = "try";
+                    }
+                    frames.add(new Frame(st.indent, kind, st.startLine + 1, ""));
+                    frameAsync.add(selfAsyncDef);
+                }
+            }
+        }
+        Map<Integer, Stmt> stmtByLine = new HashMap<>();
+        for (Stmt st : ctx.stmts) {
+            for (int ln = st.startLine; ln <= st.endLine; ln++) {
+                stmtByLine.put(ln + 1, st);
+            }
+        }
+
+        Set<String> seen = new HashSet<>();
+        List<ParenFrame> parens = new ArrayList<>();
+        List<String> brackets = new ArrayList<>();
+        int budget = 40;
+        for (int i = 0; i < toks.size() && budget > 0; i++) {
+            Tok cur = toks.get(i);
+            Tok prev = i > 0 ? toks.get(i - 1) : null;
+            Tok next = i + 1 < toks.size() ? toks.get(i + 1) : null;
+            // Local add helpers via arrays to keep the loop readable.
+            // (Java has no closures over mutable locals; budget is
+            // decremented by counting ctx.out growth each round.)
+            int before = ctx.out.size();
+
+            if (cur.is("(") || cur.is("[") || cur.is("{")) {
+                brackets.add(cur.text);
+            } else if (cur.is(")") || cur.is("]") || cur.is("}")) {
+                if (!brackets.isEmpty()) brackets.remove(brackets.size() - 1);
+            }
+            if (cur.is("(")) {
+                ParenFrame f = new ParenFrame();
+                f.depth = cur.depth;
+                // def name ( ... ) -> parameter list
+                if (prev != null && prev.plainName() && i >= 2
+                        && (toks.get(i - 2).is("def"))) {
+                    f.defParams = true;
+                } else if (prev != null && prev.is("]")) {
+                    for (int k = i - 1; k >= 0 && !toks.get(k).nl(); k--) {
+                        if (toks.get(k).is("def")) {
+                            f.defParams = true;
+                            break;
+                        }
+                    }
+                }
+                parens.add(f);
+            } else if (cur.is(")")) {
+                if (!parens.isEmpty()
+                        && parens.get(parens.size() - 1).depth == cur.depth) {
+                    parens.remove(parens.size() - 1);
+                }
+            }
+
+            checkOneToken(ctx, toks, i, prev, next, match, awaitOk,
+                    inDefLines, stmtByLine, parens, brackets, seen);
+            budget -= ctx.out.size() - before;
+        }
+        // Statement must not end on an operator at EOF either.
+        Tok last = toks.get(toks.size() - 1);
+        if (!last.nl()) {
+            checkLineEnd(ctx, last, seen);
+        }
+    }
+
+    private static void tokError(Ctx ctx, Set<String> seen, Tok t,
+                                 String code, String message,
+                                 String suggestion) {
+        String key = t.line + ":" + t.col + ":" + code;
+        if (!seen.add(key)) return;
+        int width = t.str ? 1 : Math.max(1, t.text.length());
+        ctx.add(t.line, t.col, t.col + width, ERROR, code, message,
+                suggestion);
+    }
+
+    private static void checkLineEnd(Ctx ctx, Tok prev, Set<String> seen) {
+        if (prev.is("*")) return; // from x import *
+        if (BIN_OPS.contains(prev.text) || ASSIGN_OPS.contains(prev.text)
+                || KW_OPS.contains(prev.text) || prev.is("not")
+                || prev.is(".") || prev.is(":=") || prev.is("->")
+                || prev.is("@")) {
+            tokError(ctx, seen, prev, "incomplete-expr",
+                    "表达式没有写完，末尾是 " + prev.text,
+                    "补上后面的内容，或删掉末尾的 " + prev.text);
+        } else if (prev.is("import") || prev.is("from") || prev.is("as")
+                || prev.is("assert") || prev.is("del")
+                || prev.is("global") || prev.is("nonlocal")
+                || prev.is("if") || prev.is("elif") || prev.is("while")
+                || prev.is("for") || prev.is("with") || prev.is("def")
+                || prev.is("class") || prev.is("lambda")
+                || prev.is("await")) {
+            tokError(ctx, seen, prev, "incomplete-stmt",
+                    "语句没有写完：" + prev.text + " 后面少了内容",
+                    "把这句写完整");
+        }
+    }
+
+    private static void checkOneToken(Ctx ctx, List<Tok> toks, int i,
+            Tok prev, Tok next, int[] match, Set<Integer> awaitOk,
+            Set<Integer> inDefLines, Map<Integer, Stmt> stmtByLine,
+            List<ParenFrame> parens, List<String> brackets,
+            Set<String> seen) {
+        Tok cur = toks.get(i);
+        boolean stmtStart = prev == null || prev.nl() || prev.is(";")
+                || prev.is(":");
+
+        if (cur.number && badNumber(cur.text)) {
+            tokError(ctx, seen, cur, "bad-number",
+                    "数字写法不对：" + cur.text,
+                    "检查进制前缀、指数和下划线，如 0x1F、1e3、1_000");
+        }
+        if (cur.is("!") || cur.is("?")) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "这里不能用 " + cur.text,
+                    cur.is("!") ? "不等于写 !=，逻辑非写 not" : "删掉这个 ?");
+        }
+
+        // ---- empty statement / semicolons ----
+        if (cur.is(";")) {
+            if (cur.depth > 0) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "括号里面不能用分号", "删掉这个分号");
+            } else if (prev == null || prev.nl() || prev.is(";")
+                    || prev.is(":") || prev.is(",")
+                    || BIN_OPS.contains(prev.text)
+                    || ASSIGN_OPS.contains(prev.text)) {
+                String key = cur.line + ":" + cur.col + ":empty-stmt";
+                if (seen.add(key)) {
+                    ctx.addFix(cur.line, cur.col, cur.col + 1, ERROR,
+                            "empty-statement",
+                            "空语句：多余的分号",
+                            "两个分号之间要有语句，删掉多余的那个",
+                            "删掉分号", cur.off, cur.off + 1, "");
+                }
+            }
+        }
+
+        // ---- commas / colons ----
+        if (cur.is(",")) {
+            boolean marker = prev != null && cur.depth > 0
+                    && (prev.is("*") || prev.is("/"));
+            boolean sliceComma = prev != null && prev.is(":")
+                    && !brackets.isEmpty()
+                    && brackets.get(brackets.size() - 1).equals("[");
+            if (!marker && !sliceComma && (prev == null || prev.nl() || prev.is(",")
+                    || (prev.fbound && !prev.fclose)
+                    || prev.is(";") || prev.is(":") || prev.is("(")
+                    || prev.is("[") || prev.is("{") || prev.is(".")
+                    || BIN_OPS.contains(prev.text)
+                    || ASSIGN_OPS.contains(prev.text)
+                    || KW_OPS.contains(prev.text) || prev.is("not"))) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "这里不能用逗号", "逗号前面要有内容");
+            }
+        }
+        if (cur.is(":")) {
+            if (prev != null && prev.is(":") && cur.depth == 0) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "多余的冒号", "语句头只用一个冒号结尾");
+            } else if (prev == null || prev.nl() || prev.is(";")
+                    || (prev.fbound && !prev.fclose)
+                    || prev.is(".") || BIN_OPS.contains(prev.text)
+                    || ASSIGN_OPS.contains(prev.text)
+                    || KW_OPS.contains(prev.text)
+                    || (prev.is(",") && cur.depth == 0)) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "这里不能用冒号", "冒号前面要有条件、切片或键");
+            }
+            boolean sliceColon = !brackets.isEmpty()
+                    && brackets.get(brackets.size() - 1).equals("[");
+            if (next == null || next.is(";")
+                    || (next.is(",") && !sliceColon)
+                    || next.is(")") || next.is("}") || next.fclose) {
+                tokError(ctx, seen, cur, "incomplete-expr",
+                        "冒号后面少了内容", "补上冒号后面的内容");
+            } else if (next.nl()) {
+                Stmt st = stmtByLine.get(cur.line);
+                boolean header = cur.depth == 0 && st != null && st.header;
+                if (!header) {
+                    tokError(ctx, seen, cur, "incomplete-expr",
+                            "冒号后面少了内容",
+                            "注解、lambda 等冒号后面要写内容");
+                }
+            }
+        }
+
+        // ---- line / statement end on an operator ----
+        if (cur.nl() && prev != null && !prev.nl()) {
+            checkLineEnd(ctx, prev, seen);
+        }
+        if ((cur.is(")") || cur.is("]") || cur.is("}") || cur.fclose)
+                && prev != null
+                && (BIN_OPS.contains(prev.text)
+                        || ASSIGN_OPS.contains(prev.text)
+                        || KW_OPS.contains(prev.text) || prev.is("not")
+                        || prev.is(".") || prev.is(":="))
+                && !(prev.is("/") && cur.depth >= 0
+                        && i >= 2 && (toks.get(i - 2).is(",")
+                                || toks.get(i - 2).is("(")))) {
+            tokError(ctx, seen, prev, "incomplete-expr",
+                    "表达式没有写完，末尾是 " + prev.text,
+                    "补上后面的内容，或删掉末尾的 " + prev.text);
+        }
+
+        // ---- operators where an operand belongs ----
+        boolean operandExpected = prev == null || prev.nl() || prev.is(";")
+                || (prev.fbound && !prev.fclose)
+                || prev.is(":") || prev.is(",") || prev.is("(")
+                || prev.is("[") || prev.is("{")
+                || BIN_OPS.contains(prev.text)
+                || ASSIGN_OPS.contains(prev.text) || prev.is(":=")
+                || prev.is("->") || KW_OPS.contains(prev.text)
+                || prev.is("not") || prev.is("return") || prev.is("yield")
+                || prev.is("assert") || prev.is("raise") || prev.is("del")
+                || prev.is("lambda") || prev.is("if") || prev.is("elif")
+                || prev.is("while") || prev.is("for") || prev.is("with")
+                || prev.is("except") || prev.is("as") || prev.is("await");
+        if (BIN_OPS.contains(cur.text) && operandExpected) {
+            boolean unary = cur.is("+") || cur.is("-") || cur.is("~");
+            boolean star = (cur.is("*") || cur.is("**"))
+                    && (prev == null || (!BIN_OPS.contains(prev.text)
+                    && !ASSIGN_OPS.contains(prev.text)
+                    && !KW_OPS.contains(prev.text) && !prev.is("not")
+                    && !prev.is(":=") && !prev.is("->")));
+            boolean posOnly = cur.is("/") && prev != null
+                    && (prev.is(",") || prev.is("("))
+                    && !parens.isEmpty()
+                    && parens.get(parens.size() - 1).defParams
+                    && cur.depth == parens.get(parens.size() - 1).depth + 1;
+            boolean decorator = cur.is("@") && stmtStart;
+            if (!unary && !star && !posOnly && !decorator) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "运算符 " + cur.text + " 前面少了内容",
+                        "运算符两边都要有值");
+            }
+        }
+        if (cur.is("~") && prev != null && prev.operandEnd()) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "~ 是取反运算符，要写在值前面", "如 ~x");
+        }
+        if (ASSIGN_OPS.contains(cur.text) && operandExpected
+                && prev != null && !prev.plainName() && !prev.is(",")) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "赋值号 " + cur.text + " 前面少了变量",
+                    "等号左边要是一个变量名");
+        }
+        if (KW_OPS.contains(cur.text)) {
+            boolean ok = prev != null && (prev.operandEnd()
+                    || (cur.is("in") && prev.is("not")));
+            if (!ok) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        cur.text + " 前面少了内容",
+                        cur.text + " 两边都要有值");
+            }
+        }
+        if (cur.is("not") && prev != null && prev.operandEnd()
+                && (next == null || !next.is("in"))) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "这里不能用 not", "not 要写在条件前面，如 not x；"
+                            + "不在里面写 not in");
+        }
+
+        // ---- operand adjacency: x y / 1 2 / ) name / name "str" ----
+        if (prev != null && prev.operandEnd() && cur.operandStart()) {
+            boolean concat = prev.str && cur.str;
+            boolean typeAlias = prev.is("type") && cur.plainName();
+            boolean matchHead = (prev.is("match") || prev.is("case"))
+                    && cur.operandStart();
+            if (!concat && !typeAlias && !matchHead) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "这里少了运算符或逗号",
+                        "两个值不能直接挨着写，中间加运算符或逗号");
+            }
+        }
+        if (prev != null && (prev.number || prev.is("...")
+                || prev.is("True") || prev.is("False") || prev.is("None"))
+                && (cur.is("(") || cur.is("["))) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    prev.text + " 后面不能直接跟 " + cur.text,
+                    "中间加运算符");
+        }
+
+        // ---- keyword misuse ----
+        if (cur.hardKw() && prev != null && prev.is(".")
+                && !cur.is("import")) {
+            tokError(ctx, seen, cur, "keyword-attr",
+                    "属性名不能用关键字 " + cur.text, "换一个属性名");
+        } else if (cur.hardKw() && prev != null
+                && (BIN_OPS.contains(prev.text)
+                        || ASSIGN_OPS.contains(prev.text) || prev.is(":=")
+                        || prev.is("(") || prev.is("[") || prev.is("{")
+                        || (prev.fbound && !prev.fclose)
+                        || prev.is(","))
+                && !cur.is("not") && !cur.is("lambda")
+                && !cur.is("await") && !cur.is("yield")
+                && !cur.is("True") && !cur.is("False")
+                && !cur.is("None")) {
+            tokError(ctx, seen, cur, "keyword-as-name",
+                    "关键字 " + cur.text + " 不能当变量或值用",
+                    "换一个名字");
+        }
+        if (cur.hardKw() && next != null
+                && ASSIGN_OPS.contains(next.text)
+                && !cur.is("True") && !cur.is("False")
+                && !cur.is("None")) {
+            tokError(ctx, seen, cur, "keyword-as-name",
+                    "不能给关键字 " + cur.text + " 赋值", "换一个变量名");
+        }
+        if ((cur.is("pass") || cur.is("break") || cur.is("continue"))
+                && next != null && !next.nl() && !next.is(";")) {
+            tokError(ctx, seen, next, "invalid-syntax",
+                    cur.text + " 后面不能再跟内容",
+                    cur.text + " 单独成句，下一句另起一行或用分号隔开");
+        }
+        if ((cur.is("else") || cur.is("try") || cur.is("finally"))
+                && (prev == null || prev.nl() || prev.is(";"))
+                && next != null && !next.is(":")) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    cur.text + " 后面要直接跟冒号",
+                    "写成 " + cur.text + ":");
+        }
+        if (cur.is("async") && next != null && !next.is("def")
+                && !next.is("for") && !next.is("with")) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "async 后面只能跟 def、for 或 with",
+                    "如 async def 名字():");
+        }
+        if (cur.is("await") && !awaitOk.contains(cur.line)) {
+            tokError(ctx, seen, cur, "await-outside",
+                    "await 只能写在 async def 函数里面",
+                    "把函数改成 async def，或删掉 await");
+        }
+        if (cur.is("yield") && !inDefLines.contains(cur.line)
+                && prev != null && !prev.is(".")
+                && !lineHasLambda(toks, i)) {
+            tokError(ctx, seen, cur, "yield-outside",
+                    "yield 只能写在函数里面", "把它放进 def 里");
+        }
+        if (cur.is("nonlocal") && !inDefLines.contains(cur.line)) {
+            tokError(ctx, seen, cur, "nonlocal-outside",
+                    "nonlocal 只能写在函数里面",
+                    "模块层直接赋值即可");
+        }
+        if ((cur.is("assert") || cur.is("del") || cur.is("global")
+                || cur.is("nonlocal") || cur.is("import")
+                || cur.is("from"))
+                && next != null && (next.nl() || next.is(";")
+                        || next.is(":"))) {
+            tokError(ctx, seen, cur, "incomplete-stmt",
+                    "语句没有写完：" + cur.text + " 后面少了内容",
+                    "把这句写完整");
+        }
+
+        // ---- dot / decorator / arrow / walrus ----
+        if (cur.is(".")) {
+            if (prev == null || (!prev.operandEnd() && !prev.is("from")
+                    && !prev.is(".")) || prev.is("...")) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "点号前面要有对象", "如 变量.属性");
+            } else if (next == null || (!next.name && !next.is("."))) {
+                tokError(ctx, seen, cur, "incomplete-expr",
+                        "点号后面少了属性名", "如 变量.属性");
+            }
+        }
+        if (cur.is("@") && stmtStart
+                && (next == null || !next.plainName())) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "装饰器 @ 后面要跟名字", "如 @property");
+        }
+        if (cur.is("->")) {
+            boolean inDefHead = false;
+            for (int k = i - 1; k >= 0 && !toks.get(k).nl()
+                    && !toks.get(k).is(";"); k--) {
+                if (toks.get(k).is("def")) { inDefHead = true; break; }
+            }
+            if (!inDefHead) {
+                tokError(ctx, seen, cur, "invalid-syntax",
+                        "-> 只能用在函数定义的返回值注解里",
+                        "如 def f() -> int:");
+            }
+        }
+        if (cur.is(":=") && (prev == null || !prev.plainName())) {
+            tokError(ctx, seen, cur, "invalid-syntax",
+                    "海象运算符 := 左边要是一个变量名",
+                    "如 (n := len(x))");
+        }
+
+        // ---- assignment targets ----
+        if (ASSIGN_OPS.contains(cur.text) && prev != null) {
+            checkAssignTarget(ctx, toks, i, prev, match, seen);
+        }
+
+        // ---- duplicate kwargs / positional after keyword ----
+        if (!parens.isEmpty()) {
+            ParenFrame f = parens.get(parens.size() - 1);
+            boolean inner = cur.depth == f.depth + 1;
+            boolean afterCommaOrOpen = prev != null
+                    && (prev.is(",") || prev.is("("));
+            if (inner && afterCommaOrOpen && cur.plainName()
+                    && next != null && next.is("=")) {
+                if (!f.kwNames.add(cur.text)) {
+                    tokError(ctx, seen, cur, "duplicate-kwarg",
+                            "参数 " + cur.text + " 重复了",
+                            "同一个参数只能写一次");
+                }
+                f.seenKw = true;
+            } else if (inner && afterCommaOrOpen && f.seenKw
+                    && !f.seenStar && cur.operandStart()
+                    && !(next != null && next.is("="))) {
+                tokError(ctx, seen, cur, f.defParams
+                        ? "non-default-after-default"
+                        : "positional-after-kwarg",
+                        f.defParams
+                                ? "有默认值的参数后面不能再跟没有默认值的参数"
+                                : "关键字参数后面不能再跟位置参数",
+                        f.defParams ? "给这个参数也加默认值，或调整顺序"
+                                : "把位置参数写到前面");
+            }
+            if (inner && f.defParams && cur.is("/")
+                    && afterCommaOrOpen) {
+                if (f.seenSlash) {
+                    tokError(ctx, seen, cur, "invalid-syntax",
+                            "位置参数标记 / 只能写一次", "删掉多余的 /");
+                }
+                f.seenSlash = true;
+            }
+            if (inner && f.defParams && cur.is("*")
+                    && afterCommaOrOpen && next != null
+                    && next.is(",")) {
+                if (f.seenBareStar) {
+                    tokError(ctx, seen, cur, "invalid-syntax",
+                            "关键字参数标记 * 只能写一次", "删掉多余的 *");
+                }
+                f.seenBareStar = true;
+            }
+            if (inner && cur.is("*") && afterCommaOrOpen) {
+                f.seenStar = true;
+            }
+            if (f.defParams && inner && afterCommaOrOpen
+                    && cur.plainName() && next != null
+                    && (next.is(",") || next.is(")") || next.is("=")
+                            || next.is(":"))) {
+                if (!f.paramNames.add(cur.text)) {
+                    tokError(ctx, seen, cur, "duplicate-param",
+                            "参数 " + cur.text + " 重复定义",
+                            "参数名不能重复");
+                }
+            }
+        }
+    }
+
+    private static boolean lineHasLambda(List<Tok> toks, int i) {
+        for (int k = i - 1; k >= 0 && !toks.get(k).nl()
+                && !toks.get(k).is(";"); k--) {
+            if (toks.get(k).is("lambda")) return true;
+        }
+        return false;
+    }
+
+    private static void checkAssignTarget(Ctx ctx, List<Tok> toks, int i,
+            Tok prev, int[] match, Set<String> seen) {
+        Tok cur = toks.get(i);
+        if (cur.depth > 0) return; // kwarg / default / annotation
+        for (int k = i - 1; k >= 0 && !toks.get(k).nl()
+                && !toks.get(k).is(";"); k--) {
+            if (toks.get(k).is(":") && toks.get(k).depth == 0) {
+                return; // annotated assignment x: T | None = None
+            }
+            if (toks.get(k).is("=")) break;
+        }
+        if (prev.number || prev.str || prev.is("...")
+                || prev.is("True") || prev.is("False") || prev.is("None")
+                || prev.is("}")) {
+            tokError(ctx, seen, prev, "bad-assign-target",
+                    "不能给 " + (prev.str ? "字符串" : prev.text) + " 赋值",
+                    "等号左边要是一个变量名");
+            return;
+        }
+        if (prev.is(")") && match[i - 1] >= 0) {
+            int open = match[i - 1];
+            Tok beforeOpen = open > 0 ? toks.get(open - 1) : null;
+            if (beforeOpen != null && (beforeOpen.plainName()
+                    || beforeOpen.is(")") || beforeOpen.is("]")
+                    || beforeOpen.is("}"))) {
+                tokError(ctx, seen, cur, "bad-assign-target",
+                        "不能给函数调用的结果赋值",
+                        "等号左边要是一个变量名");
+                return;
+            }
+        }
+        // Scan the left-hand segment at depth 0.
+        int start = i - 1;
+        while (start >= 0 && !toks.get(start).nl()
+                && !toks.get(start).fbound
+                && !toks.get(start).is(";")
+                && !(toks.get(start).is(":")
+                        && toks.get(start).depth == 0)) {
+            start--;
+        }
+        start++;
+        if (start < i) {
+            String first = toks.get(start).text;
+            if (first.equals("global") || first.equals("nonlocal")
+                    || first.equals("import") || first.equals("from")
+                    || first.equals("del") || first.equals("assert")
+                    || first.equals("raise") || first.equals("return")
+                    || first.equals("yield") || first.equals("pass")
+                    || first.equals("break") || first.equals("continue")) {
+                tokError(ctx, seen, cur, "bad-assign-target",
+                        first + " 语句里不能这样赋值",
+                        "赋值要单独写一行");
+                return;
+            }
+        }
+        if (start > 0 && toks.get(start - 1).fbound
+                && !toks.get(start - 1).fclose && cur.depth == 0) {
+            tokError(ctx, seen, cur, "bad-assign-target",
+                    "f-string 花括号里不能赋值",
+                    "先在外面赋值，再把变量放进 { }");
+            return;
+        }
+        boolean augmented = !cur.is("=");
+        for (int k = start; k < i; k++) {
+            Tok t = toks.get(k);
+            if (t.depth != 0) continue;
+            if (t.is("lambda")) return; // defaults inside lambda
+            if (augmented && t.is(",")) {
+                tokError(ctx, seen, cur, "bad-assign-target",
+                        "不能对多个变量一起用 " + cur.text,
+                        "拆开逐个赋值");
+                return;
+            }
+            if (BIN_OPS.contains(t.text) || KW_OPS.contains(t.text)
+                    || t.is("not") || t.is("if") || t.is("else")) {
+                // Unary +/-/~ at segment start is still not a target,
+                // but a starred target *x, y = ... is legal.
+                if (t.is("*") && k == start) continue;
+                if (t.is("*") && k > start
+                        && toks.get(k - 1).is(",")) continue;
+                tokError(ctx, seen, cur, "bad-assign-target",
+                        "等号左边不是一个可以赋值的变量",
+                        "左边写变量名、属性或下标，如 x = ...");
+                return;
+            }
+        }
+    }
+
+    // ---------------- statements ----------------
+
+    private static int visualIndent(String line) {
+        int col = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == ' ') col++;
+            else if (c == '\t') col += 8 - (col % 8);
+            else break;
+        }
+        return col;
+    }
+
+    private static int leadingWidth(String line) {
+        int i = 0;
+        while (i < line.length() && (line.charAt(i) == ' '
+                || line.charAt(i) == '\t')) i++;
+        return i;
+    }
+
+    private static int bracketDelta(String line) {
+        int d = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '(' || c == '[' || c == '{') d++;
+            else if (c == ')' || c == ']' || c == '}') d--;
+        }
+        return d;
+    }
+
+    /** Index of the first ':' at bracket depth 0, or -1. */
+    private static int topLevelColon(String text) {
+        int depth = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (c == ':' && depth == 0) {
+                if (i + 1 < text.length() && text.charAt(i + 1) == '=') {
+                    i++; // walrus, not a block colon
+                    continue;
+                }
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static void buildStatements(Ctx ctx) {
+        int i = 0;
+        while (i < ctx.maskedLines.length) {
+            String first = ctx.maskedLines[i];
+            if (first.trim().isEmpty()) {
+                i++;
+                continue;
+            }
+            Stmt st = new Stmt();
+            st.startLine = i;
+            st.indent = visualIndent(ctx.rawLines[i]);
+            StringBuilder sb = new StringBuilder(first);
+            int depth = bracketDelta(first);
+            int j = i;
+            while (j + 1 < ctx.maskedLines.length
+                    && (depth > 0 || ctx.maskedLines[j].trim().endsWith("\\")
+                    || ctx.stringCont[j + 1])) {
+                j++;
+                sb.append('\n').append(ctx.maskedLines[j]);
+                depth += bracketDelta(ctx.maskedLines[j]);
+            }
+            st.endLine = j;
+            st.text = sb.toString();
+            st.trimmed = st.text.trim();
+            Matcher hm = HEADER_WORD.matcher(st.trimmed);
+            boolean softKwVar = (st.trimmed.startsWith("match")
+                    || st.trimmed.startsWith("case"))
+                    && SOFT_KW_VAR.matcher(st.trimmed).find();
+            if (hm.find() && !softKwVar) {
+                st.headWord = WS_RUN.matcher(hm.group(1)).replaceAll(" ");
+                st.header = true;
+                int colon = topLevelColon(st.text);
+                st.expectsBlock = colon >= 0
+                        && st.text.substring(colon + 1).trim().isEmpty();
+            }
+            ctx.stmts.add(st);
+            i = j + 1;
+        }
+    }
+
+    // ---------------- definitions ----------------
+
+    private static void addParams(Ctx ctx, String params) {
+        for (String part : splitTopLevel(params)) {
+            String p = part.trim();
+            if (p.isEmpty() || p.equals("/") || p.equals("*")) continue;
+            p = STAR_PREFIX.matcher(p).replaceFirst("");
+            Matcher m = IDENT.matcher(p);
+            if (m.find() && m.start() == 0) ctx.defined.add(m.group());
+        }
+    }
+
+    private static List<String> splitTopLevel(String text) {
+        List<String> out = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (c == ',' && depth == 0) {
+                out.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        out.add(text.substring(start));
+        return out;
+    }
+
+    /** Text inside the bracket pair that opens at openIdx in text. */
+    private static String bracketBody(String text, int openIdx) {
+        int depth = 0;
+        for (int i = openIdx; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+                if (depth == 0) return text.substring(openIdx + 1, i);
+            }
+        }
+        return text.substring(Math.min(openIdx + 1, text.length()));
+    }
+
+    private static void collectDefinitions(Ctx ctx) {
+        Pattern asPat = AS_PAT;
+        Pattern forPat = FOR_PAT;
+        Pattern lambdaPat = LAMBDA_PAT;
+        Pattern walrusPat = WALRUS_PAT;
+        Pattern globalPat = GLOBAL_PAT;
+        Pattern annotatedPat = ANNOTATED_PAT;
+        Pattern casePat = CASE_PAT;
+        for (Stmt st : ctx.stmts) {
+            String t = st.trimmed;
+            if (t.startsWith("import ") || t.startsWith("from ")) {
+                collectImport(ctx, st);
+                continue;
+            }
+            Matcher dm = (t.startsWith("def ") || t.startsWith("async def")
+                    || t.startsWith("def\t") || t.startsWith("async\t"))
+                    ? DEF_HEAD.matcher(st.text) : null;
+            if (dm != null && dm.find()) {
+                ctx.defined.add(dm.group(2));
+                int open = st.text.indexOf('(', dm.start());
+                if (open >= 0) addParams(ctx, bracketBody(st.text, open));
+            }
+            if (t.startsWith("class ") || t.startsWith("class\t")) {
+                Matcher cm = CLASS_HEAD.matcher(st.text);
+                if (cm.find()) ctx.defined.add(cm.group(2));
+            }
+            if (st.text.contains("lambda")) {
+                Matcher lm = lambdaPat.matcher(st.text);
+                while (lm.find()) addParams(ctx, lm.group(1));
+            }
+            Matcher fm = st.text.contains("for")
+                    ? forPat.matcher(st.text) : null;
+            while (fm != null && fm.find()) {
+                Matcher id = IDENT.matcher(fm.group(1));
+                while (id.find()) {
+                    if (!KEYWORDS.contains(id.group())) ctx.defined.add(id.group());
+                }
+            }
+            if (st.text.contains(" as ")) {
+                Matcher am = asPat.matcher(st.text);
+                while (am.find()) ctx.defined.add(am.group(1));
+            }
+            if (st.text.contains(":=")) {
+                Matcher wm = walrusPat.matcher(st.text);
+                while (wm.find()) ctx.defined.add(wm.group(1));
+            }
+            Matcher gm = (t.startsWith("global") || t.startsWith("nonlocal"))
+                    ? globalPat.matcher(st.text) : null;
+            if (gm != null && gm.find()) {
+                Matcher id = IDENT.matcher(gm.group(1));
+                while (id.find()) ctx.defined.add(id.group());
+            }
+            if (!st.header && st.text.contains(":")) {
+                Matcher an = annotatedPat.matcher(st.text);
+                if (an.find()) ctx.defined.add(an.group(1));
+            }
+            Matcher cs = t.startsWith("case")
+                    ? casePat.matcher(st.text) : null;
+            if (cs != null && cs.find() && !cs.group(1).equals("_")) {
+                ctx.defined.add(cs.group(1));
+            }
+            if (t.startsWith("case ")) {
+                int colon = topLevelColon(st.text);
+                String pat = colon > 0 ? st.text.substring(0, colon) : st.text;
+                Matcher idm = IDENT.matcher(pat);
+                while (idm.find()) {
+                    String nm = idm.group();
+                    if (!KEYWORDS.contains(nm)
+                            && !Character.isUpperCase(nm.charAt(0))) {
+                        ctx.defined.add(nm);
+                    }
+                }
+            }
+            Matcher gen = st.text.contains("[")
+                    && (t.startsWith("def") || t.startsWith("class")
+                            || t.startsWith("async"))
+                    ? GENERIC_HEAD.matcher(st.text) : null;
+            if (gen != null && gen.find()) {
+                Matcher idm = IDENT.matcher(gen.group(1));
+                while (idm.find()) ctx.defined.add(idm.group());
+            }
+            addAssignmentTargets(ctx, st.text);
+            // Assignment targets: name = value at bracket depth 0
+            // (depth > 0 means a keyword argument, not a definition).
+            Matcher id = IDENT.matcher(st.text);
+            while (id.find()) {
+                String name = id.group();
+                if (KEYWORDS.contains(name)) continue;
+                int k = id.end();
+                while (k < st.text.length() && st.text.charAt(k) == ' ') k++;
+                if (k < st.text.length() && st.text.charAt(k) == '='
+                        && (k + 1 >= st.text.length()
+                                || st.text.charAt(k + 1) != '=')
+                        && depthAt(st.text, id.start()) == 0
+                        && !precededByDot(st.text, id.start())) {
+                    ctx.defined.add(name);
+                }
+            }
+            if ((st.text.contains("exec") || st.text.contains("eval"))
+                    && EXEC_EVAL.matcher(st.text).find()) {
+                ctx.dynamicNames = true;
+            }
+        }
+    }
+
+    /**
+     * Tuple / multi-target unpacking targets: a, b = pair;
+     * (a, (b, *c)) = pair; a, b = c, d = pair; x[0], y = pair
+     * (only y). The old collector only saw a name directly before
+     * '=', so every unpacked name except the last was reported
+     * undefined. Segments are the top-level '='-separated parts
+     * except the final value; inside a target segment a name
+     * counts only in target position (start, or after , ( [ * ;)
+     * and not when followed by . ( [ (attribute/subscript/call
+     * bases are uses, not definitions).
+     */
+    private static void addAssignmentTargets(Ctx ctx, String text) {
+        java.util.List<Integer> eqs = new java.util.ArrayList<>();
+        int depth = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (c == '=' && depth == 0) {
+                char prev = i > 0 ? text.charAt(i - 1) : 0;
+                char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+                if (next == '=' || prev == '=' || prev == '!'
+                        || prev == '<' || prev == '>' || prev == ':'
+                        || prev == '+' || prev == '-' || prev == '*'
+                        || prev == '/' || prev == '%' || prev == '&'
+                        || prev == '|' || prev == '^' || prev == '@') {
+                    continue; // comparison / walrus / augmented
+                }
+                eqs.add(i);
+            } else if (c == ';' && depth == 0) {
+                // a, b = pair; c, d = pair2: handle each clause
+                addAssignmentTargets(ctx, text.substring(0, i));
+                addAssignmentTargets(ctx, text.substring(i + 1));
+                return;
+            }
+        }
+        if (eqs.isEmpty()) return;
+        int segStart = 0;
+        for (int eq : eqs) {
+            addTargetSegment(ctx, text.substring(segStart, eq));
+            segStart = eq + 1;
+        }
+    }
+
+    private static void addTargetSegment(Ctx ctx, String seg) {
+        // Annotation: x: int = 5 defines x only.
+        int depth = 0;
+        for (int i = 0; i < seg.length(); i++) {
+            char c = seg.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (c == ':' && depth == 0) {
+                seg = seg.substring(0, i);
+                break;
+            }
+        }
+        Matcher id = IDENT.matcher(seg);
+        while (id.find()) {
+            String name = id.group();
+            if (KEYWORDS.contains(name)) continue;
+            int b = id.start() - 1;
+            while (b >= 0 && seg.charAt(b) == ' ') b--;
+            if (b >= 0) {
+                char pc = seg.charAt(b);
+                if (pc != ',' && pc != '(' && pc != '[' && pc != '*'
+                        && pc != ';' && pc != '\n') continue;
+            }
+            int k = id.end();
+            while (k < seg.length() && seg.charAt(k) == ' ') k++;
+            if (k < seg.length()) {
+                char nc = seg.charAt(k);
+                if (nc == '.' || nc == '(' || nc == '[') continue;
+            }
+            ctx.defined.add(name);
+        }
+    }
+
+    private static int depthAt(String text, int upto) {
+        int d = 0;
+        for (int i = 0; i < upto && i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '[' || c == '{') d++;
+            else if (c == ')' || c == ']' || c == '}') d--;
+        }
+        return d;
+    }
+
+    private static boolean precededByDot(String text, int start) {
+        int i = start - 1;
+        while (i >= 0 && text.charAt(i) == ' ') i--;
+        return i >= 0 && text.charAt(i) == '.';
+    }
+
+    private static void collectImport(Ctx ctx, Stmt st) {
+        String t = st.trimmed;
+        boolean fromImport = t.startsWith("from ");
+        int importIdx = t.indexOf("import");
+        if (importIdx < 0) return;
+        String rest = t.substring(importIdx + "import".length()).trim();
+        if (rest.startsWith("(") && rest.endsWith(")")) {
+            rest = rest.substring(1, rest.length() - 1);
+        }
+        List<String> parts = splitTopLevel(rest);
+        for (String part : parts) {
+            String p = part.trim();
+            if (p.isEmpty()) continue;
+            if (p.equals("*")) {
+                ctx.starImport = true;
+                continue;
+            }
+            String bound;
+            Matcher asM = IMPORT_AS.matcher(p);
+            if (asM.find()) {
+                bound = asM.group(2);
+            } else if (fromImport) {
+                bound = p.split("\\.")[0].trim();
+            } else {
+                bound = p.split("\\.")[0].trim();
+            }
+            if (!IDENT_FULL.matcher(bound).matches()) continue;
+            ctx.defined.add(bound);
+            ImportInfo info = new ImportInfo();
+            info.name = bound;
+            info.stmtStartLine = st.startLine;
+            info.stmtEndLine = st.endLine;
+            info.singleOnLine = parts.size() == 1
+                    && st.startLine == st.endLine;
+            // Locate the bound name for the underline span.
+            info.line = st.startLine + 1;
+            info.col = leadingWidth(ctx.maskedLines[st.startLine]) + 1;
+            for (int ln = st.startLine; ln <= st.endLine; ln++) {
+                Matcher nm = Pattern.compile(
+                        "\\b" + Pattern.quote(bound) + "\\b")
+                        .matcher(ctx.maskedLines[ln]);
+                int found = -1;
+                while (nm.find()) found = nm.start();
+                if (found >= 0) {
+                    info.line = ln + 1;
+                    info.col = found + 1;
+                    break;
+                }
+            }
+            ctx.imports.add(info);
+        }
+    }
+
+    // ---------------- structure / syntax ----------------
+
+    private static boolean isElseWord(String w) {
+        return w.equals("else") || w.equals("elif")
+                || w.equals("except") || w.equals("finally");
+    }
+
+    private static void checkStructure(Ctx ctx) {
+        List<Frame> frames = new ArrayList<>();
+        List<Integer> indentStack = new ArrayList<>();
+        indentStack.add(0);
+        Map<String, Integer> defSeen = new HashMap<>();
+        Stmt prev = null;
+        boolean unreachableReported = false;
+        for (int idx = 0; idx < ctx.stmts.size(); idx++) {
+            Stmt st = ctx.stmts.get(idx);
+            int lineNo = st.startLine + 1;
+            int col = leadingWidth(ctx.maskedLines[st.startLine]) + 1;
+            String t = st.trimmed;
+
+            // Previous header must be followed by an indented block.
+            if (prev != null && prev.expectsBlock && st.indent <= prev.indent) {
+                ctx.add(prev.startLine + 1,
+                        leadingWidth(ctx.maskedLines[prev.startLine]) + 1,
+                        ctx.maskedLines[prev.startLine].trim().length()
+                                + leadingWidth(ctx.maskedLines[prev.startLine]) + 1,
+                        ERROR, "expected-indent",
+                        "这一行后面需要缩进的代码块",
+                        "在下一行缩进写代码，或写 pass 占位");
+            }
+            // Indent stack validation.
+            if (prev == null && st.indent > 0) {
+                ctx.add(lineNo, 1, col, ERROR, "unexpected-indent",
+                        "第一行不应该缩进", "删掉行首的空白");
+            } else if (prev != null && st.indent > prev.indent
+                    && !prev.expectsBlock && !prev.trimmed.startsWith("@")) {
+                ctx.add(lineNo, 1, col, ERROR, "unexpected-indent",
+                        "意外的缩进", "上一行不是 if/for/def 这类语句头，这里不该缩进");
+            }
+            if (st.indent > indentStack.get(indentStack.size() - 1)) {
+                indentStack.add(st.indent);
+            } else {
+                while (indentStack.size() > 1
+                        && indentStack.get(indentStack.size() - 1) > st.indent) {
+                    indentStack.remove(indentStack.size() - 1);
+                }
+                if (indentStack.get(indentStack.size() - 1) != st.indent
+                        && prev != null && st.indent < prev.indent) {
+                    ctx.add(lineNo, 1, col, ERROR, "unindent-mismatch",
+                            "缩进对不齐", "退回的缩进要和外层某一行对齐");
+                    indentStack.add(st.indent);
+                }
+            }
+            // Pop finished blocks; else-type lines keep their own frame.
+            while (!frames.isEmpty()) {
+                Frame top = frames.get(frames.size() - 1);
+                if (top.indent > st.indent) {
+                    frames.remove(frames.size() - 1);
+                } else if (top.indent == st.indent && !isElseWord(st.headWord)) {
+                    frames.remove(frames.size() - 1);
+                } else {
+                    break;
+                }
+            }
+            if (isElseWord(st.headWord)) {
+                boolean ok = false;
+                for (Frame f : frames) {
+                    if (f.indent != st.indent) continue;
+                    if ((st.headWord.equals("else") || st.headWord.equals("elif"))
+                            && (f.kind.equals("if") || f.kind.equals("for")
+                                    || f.kind.equals("while")
+                                    || f.kind.equals("try"))) ok = true;
+                    if ((st.headWord.equals("except")
+                            || st.headWord.equals("finally"))
+                            && f.kind.equals("try")) ok = true;
+                }
+                if (!ok) {
+                    ctx.add(lineNo, col, col + st.headWord.length(),
+                            ERROR, "orphan-else",
+                            st.headWord + " 没有对应的 "
+                                    + (st.headWord.equals("except")
+                                            || st.headWord.equals("finally")
+                                            ? "try" : "if"),
+                            "检查缩进，或补上对应的语句");
+                }
+            }
+
+            checkHeader(ctx, st, col);
+            checkFlowWords(ctx, st, frames, col);
+
+            // Duplicate def/class at the same indent (decorated ones,
+            // e.g. @property setters and @overload, are exempt).
+            String defName = null;
+            if (st.headWord.equals("def") || st.headWord.equals("async def")) {
+                Matcher dm = DEF_HEAD.matcher(st.text);
+                if (dm.find()) defName = dm.group(2);
+            } else if (st.headWord.equals("class")) {
+                Matcher cm = CLASS_HEAD.matcher(st.text);
+                if (cm.find()) defName = cm.group(2);
+            }
+            if (defName != null) {
+                StringBuilder scope = new StringBuilder();
+                for (Frame f : frames) scope.append(f.kind).append(':')
+                        .append(f.name).append('/');
+                String key = scope + "|" + st.indent + ":" + defName;
+                boolean decorated = prev != null
+                        && prev.trimmed.startsWith("@")
+                        && prev.indent == st.indent;
+                if (defSeen.containsKey(key) && !decorated) {
+                    ctx.add(lineNo, col, col + defName.length() + 4,
+                            WARNING, "duplicate-def",
+                            defName + " 重复定义，后面的会覆盖第 "
+                                    + defSeen.get(key) + " 行的定义",
+                            "改名，或删掉其中一个");
+                } else {
+                    defSeen.put(key, lineNo);
+                }
+                if (BUILTINS.contains(defName) && st.indent == 0) {
+                    ctx.add(lineNo, col, col + defName.length() + 4,
+                            WARNING, "shadow-builtin",
+                            defName + " 是内置名字，定义它会遮住内置功能",
+                            "换一个名字更安全");
+                }
+            }
+
+            // Unreachable code right after return/raise/break/continue.
+            if (prev != null && prev.indent == st.indent
+                    && !isElseWord(st.headWord)
+                    && (prev.trimmed.startsWith("return")
+                            || prev.trimmed.startsWith("raise")
+                            || prev.trimmed.startsWith("break")
+                            || prev.trimmed.startsWith("continue"))
+                    && UNREACHABLE_HEAD.matcher(prev.trimmed).find()) {
+                if (!unreachableReported) {
+                    ctx.add(lineNo, col, col + Math.min(12, t.length()),
+                            WARNING, "unreachable",
+                            "这行代码永远执行不到",
+                            "上一行已经跳出去了，删掉或移到前面");
+                    unreachableReported = true;
+                }
+            } else if (prev == null || st.indent != prev.indent
+                    || st.header) {
+                unreachableReported = false;
+            }
+
+            if (st.header) {
+                String kind = st.headWord;
+                if (kind.equals("elif")) kind = "if";
+                if (kind.equals("else") || kind.equals("except")
+                        || kind.equals("finally")) {
+                    // keep the frame kind of the block it continues
+                    kind = kind.equals("else") ? "if" : "try";
+                }
+                if (kind.startsWith("async ")) kind = kind.substring(6);
+                frames.add(new Frame(st.indent, kind, lineNo,
+                        defName == null ? "" : defName));
+            }
+            prev = st;
+        }
+        if (prev != null && prev.expectsBlock) {
+            ctx.add(prev.startLine + 1,
+                    leadingWidth(ctx.maskedLines[prev.startLine]) + 1,
+                    ctx.maskedLines[prev.startLine].trim().length()
+                            + leadingWidth(ctx.maskedLines[prev.startLine]) + 1,
+                    ERROR, "expected-indent",
+                    "这一行后面需要缩进的代码块",
+                    "在下一行缩进写代码，或写 pass 占位");
+        }
+        checkLongFunctions(ctx);
+    }
+
+    private static void checkHeader(Ctx ctx, Stmt st, int col) {
+        int lineNo = st.startLine + 1;
+        String t = st.trimmed;
+        if (st.header) {
+            int colon = topLevelColon(st.text);
+            if (colon < 0) {
+                int endLine = st.endLine;
+                String maskedEnd = ctx.maskedLines[endLine];
+                int trimEnd = maskedEnd.length();
+                while (trimEnd > 0 && (maskedEnd.charAt(trimEnd - 1) == ' '
+                        || maskedEnd.charAt(trimEnd - 1) == '\t'
+                        || maskedEnd.charAt(trimEnd - 1) == '\\')) trimEnd--;
+                ctx.addFix(endLine + 1, Math.max(1, trimEnd),
+                        trimEnd + 1, ERROR, "missing-colon",
+                        "这一行末尾少了冒号 :",
+                        st.headWord + " 语句头要用冒号结尾",
+                        "补上冒号",
+                        ctx.offset(endLine, trimEnd),
+                        ctx.offset(endLine, trimEnd), ":");
+            }
+            if (EMPTY_CONDITION.matcher(t).find()) {
+                ctx.add(lineNo, col, col + st.headWord.length(),
+                        ERROR, "empty-condition",
+                        st.headWord + " 后面少了条件", "补上判断条件");
+            }
+            if ((st.headWord.equals("def") || st.headWord.equals("async def"))
+                    && !DEF_HEAD.matcher(st.text).find()) {
+                ctx.add(lineNo, col, col + 3, ERROR, "bad-def",
+                        "函数定义写法不对", "应该是 def 名字(参数):");
+            }
+            if (st.headWord.equals("class")
+                    && !CLASS_HEAD.matcher(st.text).find()) {
+                ctx.add(lineNo, col, col + 5, ERROR, "bad-class",
+                        "类定义写法不对", "应该是 class 名字:");
+            }
+            if ((st.headWord.equals("for") || st.headWord.equals("async for"))
+                    && !FOR_IN.matcher(t).find()) {
+                ctx.add(lineNo, col, col + 3, ERROR, "bad-for",
+                        "for 循环少了 in", "应该是 for 变量 in 序列:");
+            }
+            if (st.headWord.equals("if") || st.headWord.equals("elif")
+                    || st.headWord.equals("while")) {
+                // Single '=' in a condition is almost always a typo for ==.
+                String cond = t;
+                int cIdx = topLevelColon(cond);
+                if (cIdx > 0) cond = cond.substring(0, cIdx);
+                Matcher eq = COND_ASSIGN.matcher(cond);
+                while (eq.find()) {
+                    if (depthAt(cond, eq.start()) != 0) continue;
+                    int lead = leadingWidth(ctx.maskedLines[st.startLine]);
+                    int eqCol = lead + eq.start() + 1;
+                    if (st.startLine != st.endLine) {
+                        ctx.add(lineNo, eqCol, eqCol + 1,
+                                ERROR, "assign-in-condition",
+                                "条件里用了单个 =，应该是 ==",
+                                "比较相等用 ==（海象运算符是 :=）");
+                        break;
+                    }
+                    ctx.addFix(lineNo, eqCol, eqCol + 1,
+                            ERROR, "assign-in-condition",
+                            "条件里用了单个 =，应该是 ==",
+                            "比较相等用 ==，赋值不能写在条件里（海象运算符是 :=）",
+                            "改成 ==",
+                            ctx.offset(st.startLine, eqCol - 1),
+                            ctx.offset(st.startLine, eqCol), "==");
+                    break;
+                }
+            }
+        }
+        if (t.equals("import") || t.equals("from")
+                || (t.startsWith("from ") && FROM_ONLY.matcher(t).find())) {
+            ctx.add(lineNo, col, col + t.length(), ERROR, "bad-import",
+                    "import 后面少了模块名", "写上要导入的模块");
+        }
+        Matcher badAssign = (!t.isEmpty()
+                && (Character.isDigit(t.charAt(0)) || t.startsWith("True")
+                        || t.startsWith("False") || t.startsWith("None")))
+                ? BAD_ASSIGN.matcher(t) : null;
+        if (badAssign != null && badAssign.find()) {
+            ctx.add(lineNo, col, col + badAssign.group(1).length(),
+                    ERROR, "bad-assign",
+                    "不能给 " + badAssign.group(1) + " 赋值",
+                    "等号左边要是一个变量名");
+        }
+        if (t.startsWith("print") && PY2_PRINT.matcher(t).find()
+                && !t.startsWith("print(")) {
+            ctx.add(lineNo, col, col + 5, ERROR, "py2-print",
+                    "print 是函数，要加括号",
+                    "写成 print(内容)");
+        }
+    }
+
+    private static void checkFlowWords(Ctx ctx, Stmt st,
+                                       List<Frame> frames, int col) {
+        int lineNo = st.startLine + 1;
+        String t = st.trimmed;
+        boolean inDef = false;
+        boolean inLoop = false;
+        for (int i = frames.size() - 1; i >= 0; i--) {
+            String kind = frames.get(i).kind;
+            if (kind.equals("def")) {
+                inDef = true;
+                break;
+            }
+            if (kind.equals("for") || kind.equals("while")) inLoop = true;
+            if (kind.equals("class")) break;
+        }
+        if (t.startsWith("return") && RETURN_HEAD.matcher(t).find() && !inDef) {
+            ctx.add(lineNo, col, col + 6, ERROR, "return-outside",
+                    "return 只能写在函数里面", "删掉 return，或把它放进 def 里");
+        }
+        if (t.startsWith("yield") && YIELD_HEAD.matcher(t).find() && !inDef) {
+            ctx.add(lineNo, col, col + 5, ERROR, "yield-outside",
+                    "yield 只能写在函数里面", "把它放进 def 里");
+        }
+        if ((t.startsWith("break") || t.startsWith("continue"))
+                && LOOP_HEAD.matcher(t).find() && !inLoop) {
+            String word = t.startsWith("break") ? "break" : "continue";
+            ctx.add(lineNo, col, col + word.length(), ERROR, "loop-outside",
+                    word + " 只能写在循环里面",
+                    "把它放进 for / while 循环里");
+        }
+    }
+
+    private static void checkLongFunctions(Ctx ctx) {
+        for (int i = 0; i < ctx.stmts.size(); i++) {
+            Stmt st = ctx.stmts.get(i);
+            if (!st.headWord.equals("def")
+                    && !st.headWord.equals("async def")) continue;
+            Matcher dm = DEF_HEAD.matcher(st.text);
+            if (!dm.find()) continue;
+            int open = st.text.indexOf('(', dm.start());
+            if (open >= 0) {
+                String params = bracketBody(st.text, open);
+                int count = params.trim().isEmpty() ? 0
+                        : splitTopLevel(params).size();
+                if (count > 6) {
+                    ctx.add(st.startLine + 1,
+                            leadingWidth(ctx.maskedLines[st.startLine]) + 1,
+                            leadingWidth(ctx.maskedLines[st.startLine]) + 4,
+                            REFACTOR, "many-params",
+                            "参数太多（" + count + " 个），建议封装",
+                            "把相关参数打包成一个对象或字典");
+                }
+                Matcher mut = MUTABLE_DEFAULT.matcher(params);
+                if (mut.find()) {
+                    int at = st.text.indexOf(mut.group(), open);
+                    int line0 = st.startLine;
+                    int col0 = leadingWidth(ctx.maskedLines[line0]);
+                    if (at >= 0) {
+                        String before = st.text.substring(0, at);
+                        int nl = before.lastIndexOf('\n');
+                        line0 = st.startLine
+                                + before.length() - before.replace("\n", "").length();
+                        col0 = nl < 0 ? at : at - nl - 1;
+                    }
+                    ctx.add(line0 + 1, col0 + 1,
+                            col0 + 1 + mut.group().length(),
+                            WARNING, "mutable-default",
+                            "不要用可变对象做默认参数",
+                            "默认值写 None，在函数里再新建空列表/字典，"
+                                    + "否则多次调用会共用同一个");
+                }
+            }
+            int endLine = st.endLine;
+            for (int j = i + 1; j < ctx.stmts.size(); j++) {
+                Stmt next = ctx.stmts.get(j);
+                if (next.indent <= st.indent) break;
+                endLine = next.endLine;
+            }
+            int span = endLine - st.startLine + 1;
+            if (span > 60) {
+                ctx.add(st.startLine + 1,
+                        leadingWidth(ctx.maskedLines[st.startLine]) + 1,
+                        leadingWidth(ctx.maskedLines[st.startLine]) + 4,
+                        REFACTOR, "long-function",
+                        "函数 " + dm.group(2) + " 太长（" + span + " 行），建议拆分",
+                        "把独立步骤抽成小函数");
+            }
+        }
+    }
+
+    // ---------------- per-line checks ----------------
+
+    private static void checkLines(Ctx ctx) {
+        Pattern bareExcept = BARE_EXCEPT;
+        Pattern starImport = STAR_IMPORT;
+        Pattern typeCmp = TYPE_CMP;
+        Pattern namingDef = DEF_HEAD;
+        Pattern namingClass = CLASS_HEAD;
+        for (int i = 0; i < ctx.rawLines.length; i++) {
+            String raw = ctx.rawLines[i];
+            String masked = ctx.maskedLines[i];
+            String trimmed = masked.trim();
+            int lineNo = i + 1;
+            if (raw.length() > ctx.maxLineLength) {
+                ctx.add(lineNo, ctx.maxLineLength + 1, raw.length() + 1,
+                        CONVENTION, "line-too-long",
+                        "行太长（" + raw.length() + " > "
+                                + ctx.maxLineLength + "）",
+                        "拆成多行更容易读");
+            }
+            String lead = raw.substring(0, leadingWidth(raw));
+            if (lead.contains("\t") && lead.contains(" ")) {
+                ctx.add(lineNo, 1, lead.length() + 1,
+                        ERROR, "mixed-indent", "缩进混用了空格和 Tab",
+                        "统一用空格缩进（每层 4 个）");
+            }
+            Matcher be = masked.contains("except")
+                    ? bareExcept.matcher(masked) : null;
+            if (be != null && be.find()) {
+                int at = masked.indexOf("except");
+                ctx.addFix(lineNo, at + 1, at + 7,
+                        WARNING, "bare-except",
+                        "裸 except 会吞掉所有异常",
+                        "写明要捕获的异常类型，如 except Exception:",
+                        "改成 except Exception",
+                        ctx.offset(i, at), ctx.offset(i, at + 6),
+                        "except Exception");
+            }
+            if (masked.contains("import")
+                    && starImport.matcher(masked).find()) {
+                int at = masked.indexOf('*');
+                ctx.add(lineNo, at + 1, at + 2,
+                        WARNING, "star-import",
+                        "星号导入会污染命名空间",
+                        "按名字导入，用到什么导什么");
+            }
+            Matcher eq = (masked.contains("None")
+                    || masked.contains("True") || masked.contains("False"))
+                    ? EQ_NONE.matcher(masked) : null;
+            while (eq != null && eq.find()) {
+                String op = eq.group(1) != null ? eq.group(1) : eq.group(4);
+                String lit = eq.group(2) != null ? eq.group(2) : eq.group(3);
+                int opAt = eq.group(1) != null ? eq.start(1) : eq.start(4);
+                if (lit.equals("None")) {
+                    ctx.addFix(lineNo, eq.start() + 1, eq.end() + 1,
+                            WARNING, "eq-none",
+                            "和 None 比较请用 is / is not",
+                            "None 是单例，用 is 判断更准确也更快",
+                            op.equals("==") ? "改成 is" : "改成 is not",
+                            ctx.offset(i, opAt), ctx.offset(i, opAt + 2),
+                            op.equals("==") ? "is" : "is not");
+                } else {
+                    ctx.add(lineNo, eq.start() + 1, eq.end() + 1,
+                            WARNING, "eq-bool",
+                            "不要用 " + op + " " + lit + " 比较",
+                            lit.equals("True")
+                                    ? "直接写变量本身判断真假"
+                                    : "用 not 变量判断");
+                }
+            }
+            Matcher tc = masked.contains("type")
+                    ? typeCmp.matcher(masked) : null;
+            if (tc != null && tc.find()) {
+                ctx.add(lineNo, tc.start() + 1, tc.end() + 1,
+                        WARNING, "type-compare",
+                        "用 type() 比较类型不考虑子类",
+                        "改用 isinstance(变量, 类型)");
+            }
+            Matcher dm = (trimmed.startsWith("def ")
+                    || trimmed.startsWith("async def"))
+                    ? namingDef.matcher(masked) : null;
+            if (dm != null && dm.find()) {
+                String name = dm.group(2);
+                if (isAsciiName(name) && !SNAKE_NAME.matcher(name).matches()
+                        && !name.startsWith("__")) {
+                    ctx.add(lineNo, dm.start(2) + 1, dm.end(2) + 1,
+                            CONVENTION, "naming",
+                            "函数名建议用小写下划线：" + name, "");
+                }
+            }
+            Matcher cm = trimmed.startsWith("class ")
+                    ? namingClass.matcher(masked) : null;
+            if (cm != null && cm.find() && isAsciiName(cm.group(2))
+                    && !CAMEL_NAME.matcher(cm.group(2)).matches()) {
+                ctx.add(lineNo, cm.start(2) + 1, cm.end(2) + 1,
+                        CONVENTION, "naming",
+                        "类名建议用大驼峰：" + cm.group(2), "");
+            }
+        }
+        checkUnusedLocals(ctx);
+    }
+
+    /** Simple assignments inside a function whose name is never read. */
+    private static void checkUnusedLocals(Ctx ctx) {
+        Map<String, Integer> uses = identifierCounts(ctx, -1, -1);
+        Pattern assign = LOCAL_ASSIGN;
+        Set<String> reported = new HashSet<>();
+        int count = 0;
+        // One pass with a def-indent stack replaces the old
+        // insideFunction() rescan (O(stmts^2) on large files):
+        // a statement is inside a def while no dedent to the def's
+        // indent has closed the block.
+        List<Integer> defIndents = new ArrayList<>();
+        for (Stmt st : ctx.stmts) {
+            while (!defIndents.isEmpty()
+                    && defIndents.get(defIndents.size() - 1) >= st.indent) {
+                defIndents.remove(defIndents.size() - 1);
+            }
+            boolean insideDef = !defIndents.isEmpty();
+            if (st.header && (st.headWord.equals("def")
+                    || st.headWord.equals("async def"))) {
+                defIndents.add(st.indent);
+            }
+            if (st.indent == 0 || st.header) continue;
+            Matcher m = assign.matcher(st.text);
+            if (!m.find()) continue;
+            String name = m.group(2);
+            if (name.startsWith("_") || reported.contains(name)) continue;
+            if (!insideDef) continue;
+            if (uses.getOrDefault(name, 0) <= 1 && count < 10) {
+                count++;
+                ctx.add(st.startLine + 1, m.start(2) + 1, m.end(2) + 1,
+                        WARNING, "unused-variable",
+                        "变量 " + name + " 赋值后没有被使用",
+                        "删掉它，或检查是不是写错了名字");
+            }
+        }
+    }
+
+    private static Map<String, Integer> identifierCounts(
+            Ctx ctx, int skipFromLine, int skipToLine) {
+        if (skipFromLine < 0 && ctx.identCountsAll != null) {
+            return ctx.identCountsAll;
+        }
+        Map<String, Integer> counts = new HashMap<>();
+        for (int i = 0; i < ctx.maskedLines.length; i++) {
+            if (i >= skipFromLine && i <= skipToLine) continue;
+            Matcher m = identPatternFor(ctx.maskedLines[i])
+                    .matcher(ctx.maskedLines[i]);
+            while (m.find()) counts.merge(m.group(), 1, Integer::sum);
+        }
+        if (skipFromLine < 0) ctx.identCountsAll = counts;
+        return counts;
+    }
+
+    // ---------------- unused imports / undefined names ----------------
+
+    private static void checkUnusedImports(Ctx ctx) {
+        // One pass: names appearing only on import lines are not uses.
+        java.util.Set<Integer> importLines = new java.util.HashSet<>();
+        for (Stmt st : ctx.stmts) {
+            if (st.trimmed.startsWith("import ")
+                    || st.trimmed.startsWith("from ")) {
+                for (int ln = st.startLine; ln <= st.endLine; ln++) {
+                    importLines.add(ln);
+                }
+            }
+        }
+        Map<String, Integer> counts =
+                new HashMap<>(identifierCounts(ctx, -1, -1));
+        for (int i : importLines) {
+            Matcher m = identPatternFor(ctx.maskedLines[i])
+                    .matcher(ctx.maskedLines[i]);
+            while (m.find()) {
+                counts.merge(m.group(), -1, Integer::sum);
+            }
+        }
+        for (ImportInfo info : ctx.imports) {
+            boolean used = counts.getOrDefault(info.name, 0) > 0;
+            if (!used && (ctx.source.contains("\"" + info.name + "\"")
+                    || ctx.source.contains("'" + info.name + "'"))) {
+                used = true; // e.g. listed in __all__
+            }
+            if (used) continue;
+            if (info.singleOnLine) {
+                int from = ctx.lineStarts[info.stmtStartLine];
+                int to = info.stmtStartLine + 1 < ctx.lineStarts.length
+                        ? ctx.lineStarts[info.stmtStartLine + 1]
+                        : ctx.source.length();
+                ctx.addFix(info.line, info.col,
+                        info.col + info.name.length(),
+                        WARNING, "unused-import",
+                        "导入了 " + info.name + " 但没有使用",
+                        "删掉这行导入",
+                        "删除未用导入", from, to, "");
+            } else {
+                ctx.add(info.line, info.col, info.col + info.name.length(),
+                        WARNING, "unused-import",
+                        "导入了 " + info.name + " 但没有使用",
+                        "从导入列表里删掉 " + info.name);
+            }
+        }
+    }
+
+    private static void checkUndefinedNames(Ctx ctx) {
+        if (ctx.starImport || ctx.dynamicNames) return;
+        Set<Integer> importLines = new HashSet<>();
+        for (ImportInfo info : ctx.imports) {
+            for (int ln = info.stmtStartLine; ln <= info.stmtEndLine; ln++) {
+                importLines.add(ln);
+            }
+        }
+        // Also skip star-import lines, which produce no ImportInfo.
+        for (Stmt st : ctx.stmts) {
+            if (st.trimmed.startsWith("import ")
+                    || st.trimmed.startsWith("from ")) {
+                for (int ln = st.startLine; ln <= st.endLine; ln++) {
+                    importLines.add(ln);
+                }
+            }
+        }
+        // Bracket depth carried across lines: a keyword argument
+        // on a continuation line of a multi-line call
+        // (write_text(...,\n encoding="utf-8")) is at depth > 0
+        // even though its own line opens no bracket. The old
+        // per-line depth reported encoding as undefined.
+        int[] depthBeforeLine = new int[ctx.maskedLines.length];
+        int runningDepth = 0;
+        for (int i = 0; i < ctx.maskedLines.length; i++) {
+            depthBeforeLine[i] = runningDepth;
+            String ml = ctx.maskedLines[i];
+            for (int j = 0; j < ml.length(); j++) {
+                char c = ml.charAt(j);
+                if (c == '(' || c == '[' || c == '{') runningDepth++;
+                else if (c == ')' || c == ']' || c == '}') runningDepth--;
+            }
+            if (runningDepth < 0) runningDepth = 0;
+        }
+        int count = 0;
+        for (int i = 0; i < ctx.maskedLines.length && count < 50; i++) {
+            if (importLines.contains(i)) continue;
+            String line = ctx.maskedLines[i];
+            Matcher m = identPatternFor(line).matcher(line);
+            while (m.find() && count < 50) {
+                String name = m.group();
+                if (KEYWORDS.contains(name) || BUILTINS.contains(name)
+                        || ctx.defined.contains(name)) continue;
+                // Identifier glued to a digit is part of a number
+                // literal: 1e18 -> e18, 0xFF -> xFF, 1_000, 3j.
+                if (m.start() > 0
+                        && Character.isDigit(line.charAt(m.start() - 1))) {
+                    continue;
+                }
+                if (precededByDot(line, m.start())) continue;
+                int k = m.end();
+                while (k < line.length() && line.charAt(k) == ' ') k++;
+                // Keyword argument name in a call: f(name=1)
+                if (k < line.length() && line.charAt(k) == '='
+                        && (k + 1 >= line.length() || line.charAt(k + 1) != '=')
+                        && depthBeforeLine[i]
+                                + depthAt(line, m.start()) > 0) continue;
+                // Annotation-only declaration target handled as defined;
+                // a name right after def/class is the definition itself.
+                String before = line.substring(0, m.start()).trim();
+                if (before.endsWith("def") || before.endsWith("class")
+                        || before.endsWith("async def")) continue;
+                count++;
+                String similar = similarName(ctx, name);
+                ctx.add(i + 1, m.start() + 1, m.end() + 1,
+                        ERROR, "undefined-name",
+                        "未定义的名称：" + name,
+                        similar != null
+                                ? "是不是想写 " + similar + "？检查拼写"
+                                : "检查拼写，或先定义 / 导入 " + name);
+            }
+        }
+    }
+
+    private static String similarName(Ctx ctx, String name) {
+        String best = null;
+        int bestDist = 3;
+        Set<String> pool = new HashSet<>(ctx.defined);
+        pool.addAll(BUILTINS);
+        for (String cand : pool) {
+            if (Math.abs(cand.length() - name.length()) > 2) continue;
+            int d = editDistance(name, cand);
+            if (d < bestDist) {
+                bestDist = d;
+                best = cand;
+            }
+        }
+        return bestDist <= 2 ? best : null;
+    }
+
+    private static int editDistance(String a, String b) {
+        int[] prev = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) prev[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int[] cur = new int[b.length() + 1];
+            cur[0] = i;
+            for (int j = 1; j <= b.length(); j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1),
+                        prev[j - 1] + cost);
+            }
+            prev = cur;
+        }
+        return prev[b.length()];
+    }
+
+    // ---------------- navigation: definition / assignment / name ----------------
+
+    /** Definition position (def/class first, then import, then assignment). */
+    public static Pos findDefinitionPos(String source, String name) {
+        if (source == null || name == null || name.isEmpty()) return null;
+        String q = Pattern.quote(name);
+        Pattern[] pats = {
+                Pattern.compile("^\\s*(?:async\\s+)?def\\s+(" + q + ")\\b"),
+                Pattern.compile("^\\s*class\\s+(" + q + ")\\b"),
+                Pattern.compile("^\\s*(?:from\\s+[\\w.]+\\s+)?import\\s+.*\\b("
+                        + q + ")\\b"),
+                Pattern.compile("^\\s*(" + q + ")\\s*(?::[^=]+)?=(?!=)"),
+                Pattern.compile("^\\s*for\\s+.*\\b(" + q + ")\\b.*\\bin\\b"),
+        };
+        return searchPos(source, pats);
+    }
+
+    /** Assignment position (赋值): where the name gets its value. */
+    public static Pos findAssignmentPos(String source, String name) {
+        if (source == null || name == null || name.isEmpty()) return null;
+        String q = Pattern.quote(name);
+        Pattern[] pats = {
+                Pattern.compile("^\\s*(" + q + ")\\s*(?::[^=]+)?=(?!=)"),
+                Pattern.compile("^\\s*(" + q + ")\\s*[+\\-*/%&|^]?=(?!=)"),
+                Pattern.compile("^\\s*for\\s+.*\\b(" + q + ")\\b.*\\bin\\b"),
+                Pattern.compile("\\bas\\s+(" + q + ")\\b"),
+                Pattern.compile("\\b(" + q + ")\\s*:="),
+                Pattern.compile("^\\s*(?:async\\s+)?def\\s+" + IDENT_SRC
+                        + "\\s*\\([^)]*\\b(" + q + ")\\b"),
+                Pattern.compile("^\\s*(?:from\\s+[\\w.]+\\s+)?import\\s+.*\\b("
+                        + q + ")\\b"),
+        };
+        return searchPos(source, pats);
+    }
+
+    private static Pos searchPos(String source, Pattern[] pats) {
+        String[] lines = source.split("\n", -1);
+        for (Pattern pat : pats) {
+            for (int i = 0; i < lines.length; i++) {
+                Matcher m = pat.matcher(lines[i]);
+                if (m.find()) return new Pos(i + 1, m.start(1) + 1);
+            }
+        }
+        return null;
+    }
+
+    /** Find definition line (def/class/assignment/import) for a name, or -1. */
+    public static int findDefinition(String source, String name) {
+        Pos p = findDefinitionPos(source, name);
+        return p == null ? -1 : p.line;
+    }
+
+    /** What kind of name this is, for the 获取名称 menu. */
+    public static String nameKind(String source, String name) {
+        if (name == null || name.isEmpty()) return "";
+        if (KEYWORDS.contains(name)) return "关键字";
+        if (source != null) {
+            String q = Pattern.quote(name);
+            if (Pattern.compile("(?m)^\\s*(?:async\\s+)?def\\s+" + q + "\\b")
+                    .matcher(source).find()) return "函数";
+            if (Pattern.compile("(?m)^\\s*class\\s+" + q + "\\b")
+                    .matcher(source).find()) return "类";
+            if (Pattern.compile("(?m)^\\s*(?:from\\s+[\\w.]+\\s+)?import\\s+.*\\b"
+                    + q + "\\b").matcher(source).find()) return "导入的名称";
+            Pos assign = findAssignmentPos(source, name);
+            if (assign != null) return "变量（第 " + assign.line + " 行赋值）";
+        }
+        if (BUILTINS.contains(name)) return "内置名称";
+        return "未定义（检查拼写或先导入）";
+    }
+
+    /** Blank out strings/comments so keyword checks don't false-positive. */
+    static String stripCommentAndStrings(String raw) {
+        Ctx ctx = new Ctx();
+        ctx.source = raw == null ? "" : raw;
+        ctx.rawLines = ctx.source.split("\n", -1);
+        ctx.lineStarts = new int[ctx.rawLines.length];
+        int pos = 0;
+        for (int i = 0; i < ctx.rawLines.length; i++) {
+            ctx.lineStarts[i] = pos;
+            pos += ctx.rawLines[i].length() + 1;
+        }
+        return mask(ctx);
+    }
+
+    // ---------------- PyCharm-style occurrence highlight ----------------
+    // Clicking a variable lights up only the references that resolve
+    // to the same binding: same scope, closures included, shadowed
+    // locals / comprehension targets / class attributes excluded.
+    // Definitions (write access) are flagged separately from uses so
+    // the editor can colour them differently, like PyCharm. Strings
+    // and comments are masked before tokenising, so a click inside a
+    // literal, on a keyword, on an attribute, on a keyword-argument
+    // name or on whitespace never triggers anything.
+
+    public static final class Occurrence {
+        public final int start;
+        public final int end;
+        public final boolean definition;
+
+        Occurrence(int start, int end, boolean definition) {
+            this.start = start;
+            this.end = end;
+            this.definition = definition;
+        }
+    }
+
+    private static final class OccScope {
+        final int id;
+        final String kind; // module/function/class/comp/lambda
+        OccScope parent;
+        int indent;
+        int headerLine;
+        int endLine;
+        int startOff;
+        int endOff;
+
+        OccScope(int id, String kind) {
+            this.id = id;
+            this.kind = kind;
+        }
+    }
+
+    public static List<Occurrence> findOccurrences(String source,
+                                                   int cursor) {
+        List<Occurrence> none = new ArrayList<>();
+        if (source == null || source.isEmpty() || cursor < 0
+                || cursor > source.length() || source.length() > 400_000) {
+            return none;
+        }
+        try {
+            return findOccurrencesInner(source, cursor);
+        } catch (Throwable t) {
+            return none; // highlight must never break the editor
+        }
+    }
+
+    private static List<Occurrence> findOccurrencesInner(String source,
+                                                         int cursor) {
+        Ctx ctx = new Ctx();
+        ctx.source = source;
+        ctx.rawLines = source.split("\n", -1);
+        ctx.stringCont = new boolean[ctx.rawLines.length];
+        ctx.lineStarts = new int[ctx.rawLines.length];
+        int pos = 0;
+        for (int i = 0; i < ctx.rawLines.length; i++) {
+            ctx.lineStarts[i] = pos;
+            pos += ctx.rawLines[i].length() + 1;
+        }
+        String masked = mask(ctx);
+        String[] maskedLines = masked.split("\n", -1);
+        List<Tok> toks = tokenize(ctx, masked);
+
+        // Target token: cursor strictly inside a plain identifier
+        // (single-char names may sit on either edge). A click on
+        // whitespace next to a word lands on its boundary and must
+        // not trigger; keywords are not plain names.
+        int targetIdx = -1;
+        for (int i = 0; i < toks.size(); i++) {
+            Tok t = toks.get(i);
+            if (!t.plainName()) continue;
+            int s = t.off;
+            int e = t.off + t.text.length();
+            boolean inside = cursor > s && cursor < e;
+            boolean single = t.text.length() == 1
+                    && (cursor == s || cursor == e);
+            if (inside || single) { targetIdx = i; break; }
+        }
+        if (targetIdx < 0) return new ArrayList<>();
+        String name = toks.get(targetIdx).text;
+
+        // ---- scopes: module + def/class blocks by indentation ----
+        OccScope module = new OccScope(0, "module");
+        module.endLine = ctx.rawLines.length;
+        module.endOff = source.length();
+        List<OccScope> scopes = new ArrayList<>();
+        scopes.add(module);
+        int nextId = 1;
+        // header token index -> scope, for param handling
+        Map<Integer, OccScope> headerScope = new HashMap<>();
+        for (int ln = 0; ln < maskedLines.length; ln++) {
+            String line = maskedLines[ln];
+            int indent = 0;
+            while (indent < line.length()
+                    && (line.charAt(indent) == ' '
+                            || line.charAt(indent) == '\t')) {
+                indent += line.charAt(indent) == '\t' ? 4 : 1;
+            }
+            String tr = line.trim();
+            String kind = null;
+            if (tr.startsWith("def ") || tr.startsWith("def\t")
+                    || tr.startsWith("async def ")
+                    || tr.startsWith("async def\t")) {
+                kind = "function";
+            } else if (tr.startsWith("class ")
+                    || tr.startsWith("class\t")) {
+                kind = "class";
+            }
+            if (kind == null) continue;
+            OccScope sc = new OccScope(nextId++, kind);
+            sc.indent = indent;
+            sc.headerLine = ln + 1;
+            sc.endLine = ctx.rawLines.length;
+            for (int j = ln + 1; j < maskedLines.length; j++) {
+                String l2 = maskedLines[j];
+                if (l2.trim().isEmpty()) continue;
+                int ind2 = 0;
+                while (ind2 < l2.length()
+                        && (l2.charAt(ind2) == ' '
+                                || l2.charAt(ind2) == '\t')) {
+                    ind2 += l2.charAt(ind2) == '\t' ? 4 : 1;
+                }
+                if (ind2 <= indent) { sc.endLine = j; break; }
+            }
+            sc.startOff = ctx.lineStarts[ln];
+            sc.endOff = sc.endLine < ctx.rawLines.length
+                    ? ctx.lineStarts[sc.endLine] : source.length();
+            scopes.add(sc);
+        }
+        // Parent = innermost block with smaller indent containing it.
+        for (OccScope sc : scopes) {
+            if (sc == module) continue;
+            OccScope best = module;
+            for (OccScope o : scopes) {
+                if (o == sc || o == module) continue;
+                if (o.indent < sc.indent
+                        && o.headerLine < sc.headerLine
+                        && sc.headerLine <= o.endLine
+                        && o.indent >= best.indent) {
+                    best = o;
+                }
+            }
+            sc.parent = best;
+        }
+        // Token scope assignment, outer blocks first.
+        OccScope[] tokScope = new OccScope[toks.size()];
+        Arrays.fill(tokScope, module);
+        List<OccScope> blocks = new ArrayList<>(scopes);
+        blocks.remove(module);
+        blocks.sort((a, b) -> Integer.compare(a.indent, b.indent));
+        Set<Integer> paramToks = new HashSet<>();
+        for (OccScope sc : blocks) {
+            // Header colon at depth 0 ends the header; body follows.
+            int colonIdx = -1;
+            int headerTok = -1;
+            for (int i = 0; i < toks.size(); i++) {
+                Tok t = toks.get(i);
+                if (t.line < sc.headerLine) continue;
+                if (t.line > sc.headerLine && colonIdx >= 0) break;
+                if (headerTok < 0 && t.line == sc.headerLine
+                        && (t.is("def") || t.is("class"))) {
+                    headerTok = i;
+                    headerScope.put(i, sc);
+                }
+                if (t.is(":") && t.depth == 0 && headerTok >= 0) {
+                    colonIdx = i;
+                    break;
+                }
+                if (t.nl() && headerTok >= 0) break;
+            }
+            int bodyFrom = colonIdx >= 0 ? colonIdx + 1 : toks.size();
+            for (int i = bodyFrom; i < toks.size(); i++) {
+                Tok t = toks.get(i);
+                if (t.off >= sc.endOff) break;
+                if (t.line > sc.headerLine || colonIdx >= 0) {
+                    tokScope[i] = sc;
+                }
+            }
+            // Parameters belong to the new scope (definitions);
+            // defaults and annotations stay in the enclosing scope.
+            if (sc.kind.equals("function") && headerTok >= 0) {
+                int open = -1;
+                for (int i = headerTok + 1; i < toks.size(); i++) {
+                    if (toks.get(i).is("(")) { open = i; break; }
+                    if (toks.get(i).nl()) break;
+                }
+                if (open >= 0) {
+                    int d = toks.get(open).depth;
+                    boolean expectParam = true;
+                    boolean inDefault = false;
+                    for (int i = open + 1; i < toks.size(); i++) {
+                        Tok t = toks.get(i);
+                        if (t.is(")") && t.depth == d) break;
+                        if (t.depth == d + 1 && t.is(",")) {
+                            expectParam = true;
+                            inDefault = false;
+                            continue;
+                        }
+                        if (t.depth == d + 1 && t.is("=")) {
+                            inDefault = true;
+                            continue;
+                        }
+                        if (t.depth == d + 1 && t.is(":")) {
+                            inDefault = true; // annotation
+                            continue;
+                        }
+                        if (expectParam && !inDefault && t.plainName()
+                                && t.depth == d + 1) {
+                            tokScope[i] = sc;
+                            paramToks.add(i);
+                            expectParam = false;
+                        }
+                    }
+                }
+            }
+        }
+        // ---- comprehension / lambda scopes ----
+        List<OccScope> inner = new ArrayList<>();
+        for (int i = 0; i < toks.size(); i++) {
+            Tok t = toks.get(i);
+            if (t.is("lambda")) {
+                OccScope sc = new OccScope(nextId++, "lambda");
+                sc.parent = tokScope[i];
+                sc.startOff = t.off;
+                int colon = -1;
+                boolean expectParam = true;
+                boolean inDefault = false;
+                for (int j = i + 1; j < toks.size(); j++) {
+                    Tok u = toks.get(j);
+                    if (u.is(":") && u.depth == t.depth) {
+                        colon = j;
+                        break;
+                    }
+                    if (u.nl() || u.is(";")) break;
+                    if (u.depth == t.depth && u.is(",")) {
+                        expectParam = true;
+                        inDefault = false;
+                        continue;
+                    }
+                    if (u.depth == t.depth && u.is("=")) {
+                        inDefault = true;
+                        continue;
+                    }
+                    if (expectParam && !inDefault && u.plainName()
+                            && u.depth == t.depth) {
+                        paramToks.add(j);
+                        expectParam = false;
+                    }
+                }
+                if (colon < 0) continue;
+                int end = toks.size();
+                for (int j = colon + 1; j < toks.size(); j++) {
+                    Tok u = toks.get(j);
+                    if (u.depth < t.depth || u.nl()
+                            || (u.depth == t.depth
+                                    && (u.is(",") || u.is(";")))) {
+                        end = j;
+                        break;
+                    }
+                }
+                sc.endOff = end < toks.size()
+                        ? toks.get(end).off : source.length();
+                for (int j = i + 1; j < end; j++) {
+                    if (paramToks.contains(j) || j > colon) {
+                        tokScope[j] = sc;
+                    }
+                }
+                inner.add(sc);
+            }
+        }
+        for (int i = 0; i < toks.size(); i++) {
+            Tok t = toks.get(i);
+            if (!(t.is("[") || t.is("{") || t.is("("))) continue;
+            int close = -1;
+            for (int j = i + 1; j < toks.size(); j++) {
+                if ((toks.get(j).is("]") || toks.get(j).is("}")
+                        || toks.get(j).is(")"))
+                        && toks.get(j).depth == t.depth) {
+                    close = j;
+                    break;
+                }
+            }
+            if (close < 0) continue;
+            int forIdx = -1;
+            for (int j = i + 1; j < close; j++) {
+                if (toks.get(j).is("for")
+                        && toks.get(j).depth == t.depth + 1) {
+                    forIdx = j;
+                    break;
+                }
+            }
+            if (forIdx < 0) continue;
+            OccScope sc = new OccScope(nextId++, "comp");
+            sc.parent = tokScope[i];
+            sc.startOff = t.off;
+            sc.endOff = toks.get(close).off;
+            // First iterable is evaluated in the enclosing scope.
+            int iterFrom = -1;
+            int iterTo = close;
+            for (int j = forIdx + 1; j < close; j++) {
+                if (toks.get(j).is("in")
+                        && toks.get(j).depth == t.depth + 1) {
+                    iterFrom = j + 1;
+                    break;
+                }
+            }
+            if (iterFrom > 0) {
+                for (int j = iterFrom; j < close; j++) {
+                    Tok u = toks.get(j);
+                    if ((u.is("for") || u.is("if"))
+                            && u.depth == t.depth + 1) {
+                        iterTo = j;
+                        break;
+                    }
+                }
+            }
+            for (int j = i + 1; j < close; j++) {
+                if (iterFrom > 0 && j >= iterFrom && j < iterTo) {
+                    continue;
+                }
+                if (tokScope[j].kind.equals("lambda")
+                        && tokScope[j].startOff > t.off
+                        && tokScope[j].startOff < toks.get(close).off) {
+                    continue;
+                }
+                // Nested comp/lambda already assigned wins if its
+                // range is smaller (assigned earlier only for
+                // lambda; comps processed left-to-right, outer
+                // bracket first, so inner overwrites correctly).
+                tokScope[j] = sc;
+                if (j > forIdx && iterFrom > 0 && j < iterFrom - 1
+                        && toks.get(j).plainName()) {
+                    paramToks.add(j); // comprehension target
+                }
+            }
+            inner.add(sc);
+        }
+        scopes.addAll(inner);
+
+        // ---- classify every same-name token ----
+        // kind: 0 use, 1 definition/write, 2 excluded
+        int n = toks.size();
+        int[] kind = new int[n];
+        boolean[] funcDef = new boolean[n];
+        Set<Integer> globalScopes = new HashSet<>();
+        Set<Integer> nonlocalScopes = new HashSet<>();
+        for (int i = 0; i < n; i++) {
+            Tok t = toks.get(i);
+            if (!t.plainName() || !t.text.equals(name)) {
+                kind[i] = 2;
+                continue;
+            }
+            Tok prev = i > 0 ? toks.get(i - 1) : null;
+            Tok next = i + 1 < n ? toks.get(i + 1) : null;
+            if (prev != null && prev.is(".")) { kind[i] = 2; continue; }
+            if (prev != null && (prev.is("def") || prev.is("class"))) {
+                kind[i] = 1;
+                funcDef[i] = true;
+                continue;
+            }
+            if (paramToks.contains(i)) { kind[i] = 1; continue; }
+            // Statement start (logical line / after ';' or suite ':')
+            int stmt = i;
+            while (stmt > 0) {
+                Tok p = toks.get(stmt - 1);
+                if (p.nl() || p.is(";")) break;
+                stmt--;
+            }
+            Tok head = toks.get(stmt);
+            if (head.is("global") || head.is("nonlocal")) {
+                if (head.is("global")) {
+                    globalScopes.add(tokScope[i].id);
+                } else {
+                    nonlocalScopes.add(tokScope[i].id);
+                }
+                kind[i] = 2;
+                continue;
+            }
+            if (head.is("import") || head.is("from")) {
+                // Only the bound alias counts; module path excluded.
+                int importAt = -1;
+                for (int j = stmt; j < n && !toks.get(j).nl()
+                        && !toks.get(j).is(";"); j++) {
+                    if (toks.get(j).is("import")) { importAt = j; break; }
+                }
+                boolean bound = false;
+                if (importAt >= 0 && i > importAt) {
+                    if (prev != null && prev.is("as")) {
+                        bound = true;
+                    } else if (next == null || !next.is("as")) {
+                        // plain `import a` / `from x import a` binds
+                        // a; dotted `import a.b` binds a only.
+                        bound = prev != null
+                                && (prev.is("import") || prev.is(",")
+                                        || prev.is("("));
+                    }
+                }
+                kind[i] = bound ? 1 : 2;
+                continue;
+            }
+            // Keyword-argument name: f(name=...) is not a reference.
+            if (next != null && next.is("=") && t.depth > 0
+                    && prev != null
+                    && (prev.is("(") || prev.is(","))) {
+                kind[i] = 2;
+                continue;
+            }
+            if (prev != null && prev.is("as")) { kind[i] = 1; continue; }
+            if (next != null && next.is(":=")) { kind[i] = 1; continue; }
+            if (prev != null && prev.is("del")) { kind[i] = 1; continue; }
+            // for-target segment: for name, other in ...
+            boolean forTarget = false;
+            for (int j = i - 1; j >= stmt; j--) {
+                Tok p = toks.get(j);
+                if (p.is("in") && p.depth == t.depth) break;
+                if (p.is("for") && p.depth == t.depth) {
+                    forTarget = true;
+                    break;
+                }
+                if (p.is("=") || p.is(":") && j == stmt) break;
+            }
+            if (forTarget) { kind[i] = 1; continue; }
+            // Assignment target: name in the segment before a
+            // top-level '=' of this statement (tuple targets too),
+            // or annotated assignment at statement start.
+            boolean assign = false;
+            if (next != null && (next.is(".") || next.is("["))) {
+                assign = false; // obj.attr / obj[k] = ... reads obj
+            } else if (next != null && ASSIGN_OPS.contains(next.text)) {
+                assign = true;
+            } else {
+                for (int j = i + 1; j < n; j++) {
+                    Tok u = toks.get(j);
+                    if (u.nl() || u.is(";")) break;
+                    if (u.depth < t.depth) break;
+                    if (u.is("=") && u.depth == t.depth) {
+                        // Segment before '=' must look like targets:
+                        // no call '(' before the name at this depth.
+                        boolean call = false;
+                        for (int k = stmt; k < i; k++) {
+                            if (toks.get(k).is("(")
+                                    && toks.get(k).depth == t.depth) {
+                                call = true;
+                            }
+                        }
+                        boolean subscript = toks.get(stmt).plainName()
+                                && stmt + 1 < n
+                                && toks.get(stmt + 1).is("[")
+                                && i > stmt;
+                        assign = !call && !subscript;
+                        break;
+                    }
+                    if (u.is("==") || u.is("!=")) break;
+                }
+                if (!assign && i == stmt && next != null
+                        && next.is(":")) {
+                    assign = true; // annotated assignment
+                }
+            }
+            kind[i] = assign ? 1 : 0;
+        }
+        if (kind[targetIdx] == 2 || funcDef[targetIdx]) {
+            return new ArrayList<>();
+        }
+        // Binding scopes that define the name.
+        Set<Integer> defScopes = new HashSet<>();
+        boolean onlyFuncDef = true;
+        for (int i = 0; i < n; i++) {
+            if (kind[i] == 1) {
+                defScopes.add(tokScope[i].id);
+                if (!funcDef[i]) onlyFuncDef = false;
+            }
+        }
+        if (defScopes.isEmpty()) {
+            // Unresolved / builtin: clicking print/len/undefined
+            // must not light the file up.
+            return new ArrayList<>();
+        }
+        if (onlyFuncDef) return new ArrayList<>();
+
+        java.util.function.Function<Integer, Integer> resolve = idx -> {
+            OccScope sc = tokScope[idx];
+            boolean direct = true;
+            while (sc != null) {
+                if (globalScopes.contains(sc.id)) return 0;
+                if (nonlocalScopes.contains(sc.id)
+                        && sc.kind.equals("function")) {
+                    sc = sc.parent;
+                    direct = false;
+                    continue;
+                }
+                boolean classVisible = !sc.kind.equals("class")
+                        || direct;
+                if (classVisible && defScopes.contains(sc.id)) {
+                    return sc.id;
+                }
+                direct = false;
+                sc = sc.parent;
+            }
+            return -1;
+        };
+        int targetBinding = resolve.apply(targetIdx);
+        if (targetBinding < 0) return new ArrayList<>();
+        List<Occurrence> out = new ArrayList<>();
+        for (int i = 0; i < n && out.size() < 600; i++) {
+            if (kind[i] == 2 || funcDef[i]) continue;
+            if (resolve.apply(i) != targetBinding) continue;
+            Tok t = toks.get(i);
+            out.add(new Occurrence(t.off, t.off + t.text.length(),
+                    kind[i] == 1));
+        }
+        return out;
+    }
+
+}

@@ -1,0 +1,3299 @@
+package com.yuez.yupy;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import com.yuez.yupy.AiStore.Assistant;
+import com.yuez.yupy.AiStore.McpServer;
+import com.yuez.yupy.AiStore.Provider;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * AI settings: default model, providers, assistants and MCP servers.
+ * Everything is local (AiStore); API keys are stored encrypted by the
+ * store and never shown back in plain text unless the user taps 显示
+ * while typing a new one. Internal navigation is a small page stack:
+ * detail pages return to their list, lists return home, home exits.
+ * The current page survives recreation via savedInstanceState.
+ */
+public class AiSettingsActivity extends Activity {
+
+    private AiStore store;
+    private ScrollView scroll;
+    private LinearLayout list;
+    private TextView titleView;
+    private TextView subtitleView;
+    private TextView topAction;
+    private android.widget.ImageView topAdd;
+    private final ExecutorService exec = Executors.newSingleThreadExecutor();
+    private boolean busy;
+
+    // Current page: home / picker / provider / assistants / assistant /
+    // mcp / mcpEdit. pageId is the edited object's id ("" = creating).
+    private String page = "home";
+    private String pageId = "";
+
+    // Provider form state
+    private Provider editingProvider;
+    private boolean providerIsNew;
+    private boolean providerHasKey;
+    private boolean pendingClearKey;
+    private String formProtocol = "OpenAI Chat";
+    private boolean formEnabled = true;
+    private List<String> workingModels = new ArrayList<>();
+    // Model lists can hold hundreds/thousands of entries from a
+    // gateway; render them a page at a time so opening/searching
+    // the list never builds thousands of views at once.
+    private static final int MODEL_PAGE_SIZE = 30;
+    private int modelRowsShown = MODEL_PAGE_SIZE;
+    private int pickerRowsShown = MODEL_PAGE_SIZE;
+    private EditText fName;
+    private EditText fBaseUrl;
+    private EditText fApiKey;
+    private EditText fProxy;
+    private EditText fChatPath;
+    private TextView protocolValue;
+    private TextView clearKeyBtn;
+    private LinearLayout modelListView;
+    private TextView deleteProviderBtn;
+
+    // Assistant form state
+    private Assistant editingAssistant;
+    private boolean assistantIsNew;
+    private EditText aName;
+    private EditText aPrompt;
+
+    // MCP form state
+    private McpServer editingMcp;
+    private boolean mcpIsNew;
+    private boolean mcpFormEnabled = true;
+    private EditText mName;
+    private EditText mUrl;
+    private EditText mAuth;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Ui.applyTheme(this);
+        store = new AiStore(this);
+        buildShell();
+        if (savedInstanceState != null) {
+            page = savedInstanceState.getString("page", "home");
+            pageId = savedInstanceState.getString("pageId", "");
+        } else if ("permissions".equals(getIntent().getStringExtra("focus"))) {
+            page = "permissions";
+        } else if ("mcp".equals(getIntent().getStringExtra("focus"))) {
+            page = "mcp";
+        }
+        show(page, pageId);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString("page", page);
+        outState.putString("pageId", pageId);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Ui.recreateIfThemeStale(this)) return;
+        // List pages refresh (default/current may have changed in chat);
+        // form pages keep the user's half-typed input untouched.
+        if ("home".equals(page) || "providers".equals(page) || "picker".equals(page)
+                || "assistants".equals(page) || "mcp".equals(page)
+                || "builtinTools".equals(page)
+                || "permissions".equals(page) || "toollog".equals(page)) {
+            show(page, pageId);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        exec.shutdownNow();
+        super.onDestroy();
+    }
+
+    @Override
+    public void onBackPressed() {
+        switch (page) {
+            case "providers":
+            case "assistants":
+            case "mcp":
+            case "permissions":
+            case "toollog":
+                show("home", "");
+                break;
+            case "provider":
+            case "picker":
+                show("providers", "");
+                break;
+            case "assistant":
+                show("assistants", "");
+                break;
+            case "mcpEdit":
+            case "builtinTools":
+                show("mcp", "");
+                break;
+            default:
+                super.onBackPressed();
+        }
+    }
+
+    private void buildShell() {
+        FrameLayout frame = new FrameLayout(this);
+        LinearLayout root = Ui.col(this);
+        root.setBackgroundColor(Ui.BG);
+        LinearLayout bar = Ui.row(this);
+        bar.setBackgroundColor(Ui.CARD);
+        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+        ImageView back = Ui.iconBtn(this, R.drawable.ic_back, "返回");
+        back.setOnClickListener(v -> onBackPressed());
+        bar.addView(back);
+        LinearLayout titles = Ui.col(this);
+        titleView = Ui.text(this, "AI 设置", 17, Ui.TEXT, true);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titles.addView(titleView);
+        subtitleView = Ui.text(this, "供应商、模型、助手与 MCP", 12, Ui.MUTED, false);
+        subtitleView.setSingleLine(true);
+        subtitleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams subP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        subP.topMargin = Ui.dp(this, 2);
+        titles.addView(subtitleView, subP);
+        titles.setMinimumHeight(Ui.dp(this, 44));
+        titles.setGravity(Gravity.CENTER_VERTICAL);
+        titles.setClickable(true);
+        titles.setOnClickListener(v -> Ui.showInfoDialog(this, "完整标题",
+                titleView.getText() + "\n" + subtitleView.getText()));
+        bar.addView(titles, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        topAction = Ui.textBtn(this, "", "添加");
+        topAction.setTextColor(Ui.BLUE_DARK);
+        bar.addView(topAction);
+        topAdd = Ui.iconBtn(this, R.drawable.ic_plus, "添加");
+        topAdd.setVisibility(View.GONE);
+        bar.addView(topAdd);
+        root.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(Ui.divider(this));
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        list = Ui.col(this);
+        list.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 28));
+        scroll.addView(list);
+        root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        frame.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(frame);
+        Ui.safeBottom(root);
+    }
+
+    private void show(String newPage, String id) {
+        page = newPage;
+        pageId = id == null ? "" : id;
+        list.removeAllViews();
+        topAction.setVisibility(View.GONE);
+        topAction.setOnClickListener(null);
+        topAdd.setVisibility(View.GONE);
+        topAdd.setOnClickListener(null);
+        switch (page) {
+            case "providers":
+                titleView.setText("供应商");
+                subtitleView.setText("OpenAI 兼容接口，配置只存本机");
+                buildProviders();
+                break;
+            case "picker":
+                titleView.setText("默认模型");
+                subtitleView.setText("聊天与代码辅助默认使用");
+                buildPicker();
+                break;
+            case "provider":
+                buildProviderDetail();
+                break;
+            case "assistants":
+                titleView.setText("助手");
+                subtitleView.setText("点选设为当前助手");
+                buildAssistants();
+                break;
+            case "assistant":
+                buildAssistantEdit();
+                break;
+            case "mcp":
+                titleView.setText("MCP 服务器");
+                subtitleView.setText("内置工具与外部服务器");
+                buildMcpList();
+                break;
+            case "mcpEdit":
+                buildMcpEdit();
+                break;
+            case "builtinTools":
+                titleView.setText("内置工具");
+                subtitleView.setText("开关控制是否提供给模型");
+                buildBuiltinTools();
+                break;
+            case "permissions":
+                titleView.setText("工具权限");
+                subtitleView.setText("AI 内置工具能做到哪一步，由你决定");
+                buildPermissions();
+                break;
+            case "toollog":
+                titleView.setText("工具调用记录");
+                subtitleView.setText("只存本机，最近 100 条");
+                if (store.toolLogs().length() > 0) {
+                    setTopAction("清空", () -> confirm("清空记录",
+                            "删除全部工具调用记录？", "清空", true, () -> {
+                                store.clearToolLogs();
+                                show("toollog", "");
+                            }));
+                }
+                buildToolLog();
+                break;
+            default:
+                page = "home";
+                titleView.setText("AI 设置");
+                subtitleView.setText("供应商、模型、助手与 MCP");
+                buildHome();
+                break;
+        }
+        titleView.setContentDescription(titleView.getText());
+        subtitleView.setContentDescription(subtitleView.getText());
+        scroll.scrollTo(0, 0);
+        Ui.enterChildren(list, 10);
+    }
+
+    private void setTopAdd(String desc, Runnable action) {
+        topAdd.setContentDescription(desc);
+        topAdd.setVisibility(View.VISIBLE);
+        topAdd.setOnClickListener(v -> action.run());
+    }
+
+    private void setTopAction(String label, Runnable action) {
+        topAction.setText(label);
+        topAction.setContentDescription(label);
+        topAction.setVisibility(View.VISIBLE);
+        topAction.setOnClickListener(v -> action.run());
+    }
+
+    // ---------- Home ----------
+
+    private void buildHome() {
+        List<Provider> providers = store.providers();
+        Provider defProvider = store.provider(store.defaultProviderId());
+        String defModel = safe(store.defaultModel());
+        int enabledProviders = 0;
+        for (Provider pr : providers) if (pr.enabled) enabledProviders++;
+        list.addView(entryRow(R.drawable.ic_layers, "供应商",
+                providers.isEmpty() ? "还没有供应商，点这里添加"
+                        : providers.size() + " 个 · " + enabledProviders + " 个已启用"
+                        + (defModel.isEmpty() ? " · 未设默认模型"
+                        : " · 默认 " + (defProvider != null
+                        ? safe(defProvider.name) + " / " : "") + defModel),
+                () -> show("providers", "")));
+
+        Assistant current = store.assistant(store.currentAssistantId());
+        list.addView(entryRow(R.drawable.ic_book, "助手",
+                current != null ? "当前：" + safe(current.name)
+                        : "未选择助手",
+                () -> show("assistants", "")));
+
+        list.addView(entryRow(R.drawable.ic_lock, "工具权限",
+                "当前：" + store.toolPermissionSummary(),
+                () -> show("permissions", "")));
+
+        List<McpServer> servers = store.mcpServers();
+        int enabled = 0;
+        for (McpServer srv : servers) if (srv.enabled) enabled++;
+        list.addView(entryRow(R.drawable.ic_terminal, "MCP 服务器",
+                servers.isEmpty() ? "内置工具已就绪，可添加外部服务器"
+                        : servers.size() + " 个服务器 · " + enabled + " 个已启用",
+                () -> show("mcp", "")));
+
+        int logCount = store.toolLogs().length();
+        list.addView(entryRow(R.drawable.ic_history, "工具调用记录",
+                logCount == 0 ? "暂无记录" : logCount + " 条记录",
+                () -> show("toollog", "")));
+
+        // Grouped preferences (all switches really take effect)
+        Prefs prefs = new Prefs(this);
+        list.addView(sectionHeader("颜色模式", null, null));
+        LinearLayout colorGroup = group();
+        String[] modeLabels = {"浅色", "深色", "跟随系统"};
+        String[] modeValues = {"light", "dark", "system"};
+        int modeIndex = "dark".equals(prefs.themeMode()) ? 1
+                : "system".equals(prefs.themeMode()) ? 2 : 0;
+        colorGroup.addView(permissionRow("整体外观", "深色为整体深色，全 App 同步",
+                modeLabels, modeIndex, idx -> {
+                    prefs.setThemeMode(modeValues[idx]);
+                    recreate();
+                }));
+        list.addView(colorGroup);
+
+        list.addView(sectionHeader("偏好", null, null));
+        LinearLayout prefGroup = group();
+        prefGroup.addView(switchRow("联网搜索", "发送前用 "
+                        + WebSearch.providerLabel(store.webSearchProvider())
+                        + " 查资料进上下文",
+                store.webSearchOn(), checked -> store.setWebSearchOn(checked)));
+        prefGroup.addView(Ui.divider(this));
+        prefGroup.addView(switchRow("回传历史思考过程",
+                "对默认供应商生效（推理模型多轮需要）",
+                defaultProviderPassReasoning(), checked -> {
+                    Provider def = store.provider(store.defaultProviderId());
+                    if (def != null) {
+                        def.passReasoning = checked;
+                        store.saveProvider(def, null);
+                    } else {
+                        Ui.notice(this, "先设置默认供应商");
+                    }
+                }));
+        list.addView(prefGroup);
+
+        list.addView(sectionHeader("主题", null, null));
+        LinearLayout themeGroup = group();
+        String[] editorLabels = {"跟随整体", "浅色", "深色"};
+        String[] editorValues = {"follow", "light", "dark"};
+        int editorIndex = "light".equals(prefs.editorThemeMode()) ? 1
+                : "dark".equals(prefs.editorThemeMode()) ? 2 : 0;
+        themeGroup.addView(permissionRow("编辑器主题", "代码区与控制台配色",
+                editorLabels, editorIndex, idx -> {
+                    prefs.setEditorThemeMode(editorValues[idx]);
+                    Ui.notice(this, "编辑器主题：" + editorLabels[idx]);
+                }));
+        list.addView(themeGroup);
+
+        list.addView(sectionHeader("通知", null, null));
+        LinearLayout notifyGroup = group();
+        notifyGroup.addView(switchRow("回复完成通知",
+                "AI 生成完发系统通知", store.notifyOnDone(),
+                checked -> store.setNotifyOnDone(checked)));
+        list.addView(notifyGroup);
+
+        list.addView(sectionHeader("常规", null, null));
+        LinearLayout generalGroup = group();
+        int keep = store.contextKeepRecent();
+        generalGroup.addView(permissionRow("压缩上下文",
+                "发送保留最近消息数，完整记录仍在本机",
+                new String[]{"10 条", "20 条", "50 条", "不限"},
+                keep == 10 ? 0 : keep == 50 ? 2 : keep == 0 ? 3 : 1,
+                idx -> store.setContextKeepRecent(
+                        new int[]{10, 20, 50, 0}[idx])));
+        list.addView(generalGroup);
+
+        list.addView(sectionHeader("界面偏好", null, null));
+        LinearLayout uiGroup = group();
+        uiGroup.addView(switchRow("显示 Token 行",
+                "聊天底部上下文与用量", store.showTokenRow(),
+                checked -> store.setShowTokenRow(checked)));
+        list.addView(uiGroup);
+
+        list.addView(sectionHeader("网络", null, null));
+        LinearLayout netGroup = group();
+        netGroup.addView(permissionRow("搜索提供商", "本地搜索，无需 Key",
+                WebSearch.PROVIDER_LABELS,
+                java.util.Arrays.asList(WebSearch.PROVIDERS)
+                        .indexOf(store.webSearchProvider()),
+                idx -> store.setWebSearchProvider(WebSearch.PROVIDERS[idx])));
+        list.addView(netGroup);
+
+
+        TextView note = Ui.text(this,
+                "全部配置只存本机，API Key 加密存储。AI 内置工具可读代码、改文件、跑终端、装包和改设置，"
+                        + "能做到哪一步由工具权限决定；危险命令任何权限下都拒绝。",
+                12, Ui.MUTED, false);
+        note.setLineSpacing(0, 1.45f);
+        LinearLayout.LayoutParams np = matchWrap();
+        np.topMargin = Ui.dp(this, 16);
+        np.leftMargin = Ui.dp(this, 4);
+        np.rightMargin = Ui.dp(this, 4);
+        list.addView(note, np);
+        TextView openChat = Ui.button(this, "打开 AI 聊天", false);
+        openChat.setOnClickListener(v ->
+                startActivity(new Intent(this, AiActivity.class)));
+        LinearLayout.LayoutParams cp = matchWrap();
+        cp.topMargin = Ui.dp(this, 12);
+        list.addView(openChat, cp);
+        list.addView(spacerH(24));
+    }
+
+    private boolean defaultProviderPassReasoning() {
+        Provider def = store.provider(store.defaultProviderId());
+        return def != null && def.passReasoning;
+    }
+
+    private void buildProviders() {
+        setTopAdd("添加供应商", () -> show("provider", ""));
+        Provider defProvider = store.provider(store.defaultProviderId());
+        String defModel = safe(store.defaultModel());
+        String defTitle = defModel.isEmpty() ? "未设置默认模型"
+                : (defProvider != null ? safe(defProvider.name) + " / " : "") + defModel;
+        list.addView(entryRow(R.drawable.ic_bulb, "默认模型：" + defTitle,
+                defModel.isEmpty() ? "先添加供应商并获取模型，再点这里选择"
+                        : "点选切换默认供应商与模型",
+                () -> show("picker", "")));
+        List<Provider> providers = store.providers();
+        if (providers.isEmpty()) {
+            list.addView(Ui.emptyState(this, R.drawable.ic_sparkle, "还没有供应商",
+                    "点右上角加号，填好 Base URL 和 Key 就能用。"));
+            list.addView(spacerH(10));
+        } else {
+            for (Provider pr : providers) list.addView(providerRow(pr));
+        }
+        list.addView(spacerH(24));
+    }
+
+    // ---------- Tool permissions ----------
+
+    private interface IntSetter { void set(int v); }
+
+    private static final String[] PERM_LEVELS =
+            {AiStore.PERM_READONLY, AiStore.PERM_ASK, AiStore.PERM_FULL};
+    private static final String[] PERM_LABELS = {"只读", "询问用户", "完全权限"};
+    private static final String[] PERM_CAT_LABELS = {"跟随全局", "只读", "询问", "完全"};
+
+    private void buildPermissions() {
+        TextView intro = Ui.text(this,
+                "只读：AI 只能读代码、项目、控制台和设置，写文件、跑命令、装包、改设置都会被拒绝。\n"
+                        + "询问用户（默认）：每次写/执行前弹确认卡，你同意才做；改文件看 diff 确认。\n"
+                        + "完全权限：直接执行不询问。危险命令（删系统目录、mkfs、写块设备、关机重启等）"
+                        + "任何等级都拒绝。打开页面、运行当前文件按全局等级。",
+                13, Ui.MUTED, false);
+        intro.setLineSpacing(0, 1.45f);
+        LinearLayout.LayoutParams introP = matchWrap();
+        introP.topMargin = Ui.dp(this, 4);
+        introP.bottomMargin = Ui.dp(this, 8);
+        list.addView(intro, introP);
+
+        list.addView(sectionHeader("全局等级", null, null));
+        LinearLayout globalGroup = group();
+        String global = store.toolPermissionGlobal();
+        globalGroup.addView(permissionRow("全部内置工具",
+                "类别没有单独设置时按这个等级",
+                PERM_LABELS, indexOfLevel(global), idx -> {
+                    store.setToolPermissionGlobal(PERM_LEVELS[idx]);
+                    refreshKeepingScroll();
+                }));
+        list.addView(globalGroup);
+
+        list.addView(sectionHeader("按类别细调", null, null));
+        LinearLayout catGroup = group();
+        String[][] catInfo = {
+                {AiStore.CAT_FILE, "文件", "改/新建/删除项目文件、代码库增删"},
+                {AiStore.CAT_TERMINAL, "终端", "执行 sh 命令、运行当前文件"},
+                {AiStore.CAT_PIP, "Pip", "安装、卸载 Python 包"},
+                {AiStore.CAT_SETTINGS, "设置", "修改主题、字号、Pip 源等设置"},
+        };
+        for (int i = 0; i < catInfo.length; i++) {
+            String category = catInfo[i][0];
+            String override = store.toolPermissionCategory(category);
+            int selected = override.isEmpty() ? 0 : indexOfLevel(override) + 1;
+            String effective = AiStore.permissionLabel(
+                    store.effectiveToolPermission(category));
+            if (i > 0) catGroup.addView(Ui.divider(this));
+            catGroup.addView(permissionRow(catInfo[i][1],
+                    catInfo[i][2] + " · 当前生效：" + effective,
+                    PERM_CAT_LABELS, selected, idx -> {
+                        store.setToolPermissionCategory(category,
+                                idx == 0 ? "" : PERM_LEVELS[idx - 1]);
+                        refreshKeepingScroll();
+                    }));
+        }
+        list.addView(catGroup);
+
+        TextView note = Ui.text(this,
+                "完全权限下改文件不再弹 diff，但仍会备份，菜单里可撤销上次修改。"
+                        + "每次工具调用都记在「工具调用记录」里，可随时查看和清空。",
+                12, Ui.MUTED, false);
+        note.setLineSpacing(0, 1.45f);
+        LinearLayout.LayoutParams noteP = matchWrap();
+        noteP.topMargin = Ui.dp(this, 4);
+        list.addView(note, noteP);
+        list.addView(spacerH(24));
+    }
+
+    private static int indexOfLevel(String level) {
+        for (int i = 0; i < PERM_LEVELS.length; i++) {
+            if (PERM_LEVELS[i].equals(level)) return i;
+        }
+        return 1;
+    }
+
+    /** Rebuild the current page without losing the scroll position. */
+    private void refreshKeepingScroll() {
+        int y = scroll.getScrollY();
+        show(page, pageId);
+        scroll.post(() -> scroll.scrollTo(0, y));
+    }
+
+    private View permissionRow(String title, String sub, String[] labels,
+                               int selected, IntSetter setter) {
+        LinearLayout col = Ui.col(this);
+        col.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        TextView titleView = Ui.text(this, title, 14, Ui.TEXT, true);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(titleView);
+        TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
+        subView.setLineSpacing(0, 1.35f);
+        LinearLayout.LayoutParams subP = matchWrap();
+        subP.topMargin = Ui.dp(this, 2);
+        col.addView(subView, subP);
+        LinearLayout chips = Ui.row(this);
+        final int sel = selected >= 0 && selected < labels.length ? selected : 0;
+        TextView[] chipViews = new TextView[labels.length];
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            TextView chip = Ui.chip(this, labels[i], i == sel);
+            chipViews[i] = chip;
+            chip.setPadding(Ui.dp(this, 6), Ui.dp(this, 6),
+                    Ui.dp(this, 6), Ui.dp(this, 6));
+            chip.setOnClickListener(v -> {
+                for (int j = 0; j < chipViews.length; j++) {
+                    boolean active = j == index;
+                    chipViews[j].setBackground(active ? Ui.tabUnderline(this) : null);
+                    chipViews[j].setTextColor(active ? Ui.BLUE : Ui.MUTED);
+                    chipViews[j].setTypeface(active
+                            ? android.graphics.Typeface.DEFAULT_BOLD
+                            : android.graphics.Typeface.DEFAULT);
+                }
+                setter.set(index);
+            });
+            LinearLayout.LayoutParams chipP = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            chips.addView(chip, chipP);
+        }
+        LinearLayout.LayoutParams chipsP = matchWrap();
+        chipsP.topMargin = Ui.dp(this, 10);
+        col.addView(chips, chipsP);
+        return col;
+    }
+
+    // ---------- Tool call log ----------
+
+    private void buildToolLog() {
+        JSONArray logs = store.toolLogs();
+        if (logs.length() == 0) {
+            list.addView(Ui.emptyState(this, R.drawable.ic_history, "暂无记录",
+                    "AI 调用内置工具后，这里会记录时间、工具、参数和结果。"));
+            list.addView(spacerH(24));
+            return;
+        }
+        SimpleDateFormat format = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA);
+        for (int i = 0; i < logs.length(); i++) {
+            JSONObject entry = logs.optJSONObject(i);
+            if (entry == null) continue;
+            LinearLayout box = Ui.col(this);
+            box.setBackground(Ui.flatBg(this));
+            box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+            LinearLayout head = Ui.row(this);
+            TextView tool = Ui.text(this, safe(entry.optString("tool", "")),
+                    14, Ui.TEXT, true);
+            tool.setTypeface(Typeface.MONOSPACE);
+            tool.setSingleLine(true);
+            tool.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            head.addView(tool, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            String status = entry.optString("status", "");
+            String statusLabel = "ok".equals(status) ? "成功"
+                    : "denied".equals(status) ? "已拒绝" : "失败";
+            int statusBg = "ok".equals(status) ? Ui.BLUE_SOFT
+                    : "denied".equals(status) ? Ui.BORDER : Ui.RED_SOFT;
+            int statusFg = "ok".equals(status) ? Ui.BLUE_DARK
+                    : "denied".equals(status) ? Ui.MUTED : Ui.RED;
+            head.addView(tagView(statusLabel, statusBg, statusFg));
+            box.addView(head);
+            String permission = entry.optString("permission", "");
+            String meta = format.format(new Date(entry.optLong("time", 0)))
+                    + " · 权限：" + ("read".equals(permission) ? "只读工具"
+                            : AiStore.permissionLabel(permission));
+            TextView metaView = Ui.text(this, meta, 12, Ui.MUTED, false);
+            LinearLayout.LayoutParams metaP = matchWrap();
+            metaP.topMargin = Ui.dp(this, 4);
+            box.addView(metaView, metaP);
+            String args = entry.optString("args", "");
+            if (!args.isEmpty() && !"{}".equals(args)) {
+                TextView argsView = Ui.text(this, args, 12, Ui.MUTED, false);
+                argsView.setTypeface(Typeface.MONOSPACE);
+                argsView.setMaxLines(3);
+                argsView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                argsView.setLineSpacing(0, 1.35f);
+                LinearLayout.LayoutParams argsP = matchWrap();
+                argsP.topMargin = Ui.dp(this, 4);
+                box.addView(argsView, argsP);
+            }
+            LinearLayout.LayoutParams rowP = matchWrap();
+            list.addView(box, rowP);
+        }
+        list.addView(spacerH(24));
+    }
+
+    // ---------- Default model picker ----------
+
+    private void buildPicker() {
+        setTopAdd("添加供应商", () -> show("provider", ""));
+        List<Provider> providers = store.providers();
+        if (providers.isEmpty()) {
+            list.addView(Ui.emptyState(this, R.drawable.ic_sparkle, "还没有供应商",
+                    "先添加供应商，填好 Key 并获取模型。"));
+            return;
+        }
+        TextView hint = Ui.text(this, "点一个模型设为默认；选停用供应商的模型会自动启用它。",
+                12, Ui.MUTED, false);
+        hint.setLineSpacing(0, 1.4f);
+        list.addView(hint, matchWrap());
+        String defProviderId = safe(store.defaultProviderId());
+        String defModel = safe(store.defaultModel());
+        int rendered = 0;
+        int totalModels = 0;
+        for (Provider p : providers) {
+            if (p.models != null) totalModels += p.models.size();
+        }
+        for (Provider p : providers) {
+            if (rendered >= pickerRowsShown) break;
+            String sub = protocolLabel(p.protocol)
+                    + (p.enabled ? "" : " · 已停用")
+                    + (apiKeyOf(p).isEmpty() ? " · 未填 Key" : "");
+            list.addView(sectionHeader(safe(p.name), null, null));
+            TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
+            LinearLayout.LayoutParams sp = matchWrap();
+            sp.bottomMargin = Ui.dp(this, 8);
+            sp.leftMargin = Ui.dp(this, 4);
+            list.addView(subView, sp);
+            List<String> models = p.models == null ? new ArrayList<>() : p.models;
+            if (models.isEmpty()) {
+                list.addView(entryRow(R.drawable.ic_download, "暂无模型",
+                        "进供应商详情获取或手动添加模型",
+                        () -> show("provider", safe(p.id))));
+                continue;
+            }
+            for (String model : models) {
+                if (rendered >= pickerRowsShown) break;
+                rendered++;
+                boolean isDefault = safe(p.id).equals(defProviderId)
+                        && model.equals(defModel);
+                list.addView(modelRow(model, isDefault, () -> {
+                    if (!p.enabled) {
+                        p.enabled = true;
+                        store.saveProvider(p, null);
+                    }
+                    store.setDefault(p.id, model);
+                    Ui.notice(this, "默认模型：" + safe(p.name) + " / " + model);
+                    show("picker", "");
+                }, null));
+            }
+        }
+        addPickerMoreButton(rendered, totalModels);
+    }
+
+    private void addPickerMoreButton(int rendered, int totalModels) {
+        if (rendered >= totalModels) return;
+        TextView more = Ui.button(this,
+                "显示更多模型（已显示 " + rendered + " / " + totalModels + "）",
+                false);
+        more.setOnClickListener(v -> {
+            pickerRowsShown += MODEL_PAGE_SIZE;
+            show("picker", "");
+        });
+        LinearLayout.LayoutParams mp = matchWrap();
+        mp.topMargin = Ui.dp(this, 4);
+        mp.bottomMargin = Ui.dp(this, 12);
+        list.addView(more, mp);
+    }
+
+    private View modelRow(String model, boolean isDefault, Runnable click,
+                          Runnable delete) {
+        LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.flatBg(this));
+        Ui.addRipple(box, 0);
+        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setClickable(true);
+        TextView name = Ui.text(this, model, 14, Ui.TEXT, isDefault);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        box.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (isDefault) {
+            box.addView(tagView("默认", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+            box.addView(Ui.spacer(this, 6, 1));
+        }
+        if (delete != null) {
+            ImageView trash = Ui.iconBtn(this, R.drawable.ic_trash, "删除模型");
+            trash.setColorFilter(Ui.RED);
+            trash.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+            trash.setOnClickListener(v -> delete.run());
+            box.addView(trash);
+        } else if (isDefault) {
+            ImageView check = new ImageView(this);
+            check.setImageResource(R.drawable.ic_check);
+            check.setColorFilter(Ui.BLUE);
+            int pad = Ui.dp(this, 7);
+            check.setPadding(pad, pad, pad, pad);
+            box.addView(check, Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28)));
+        }
+        if (click != null) box.setOnClickListener(v -> click.run());
+        Ui.pressable(box);
+        box.setLayoutParams(matchWrap());
+        return box;
+    }
+
+    // ---------- Shared building blocks ----------
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private View spacerH(int dp) {
+        return Ui.spacer(this, 1, dp);
+    }
+
+    private View sectionHeader(String title, String actionLabel, Runnable action) {
+        LinearLayout row = Ui.row(this);
+        LinearLayout.LayoutParams p = matchWrap();
+        p.topMargin = Ui.dp(this, 20);
+        p.bottomMargin = Ui.dp(this, 6);
+        row.setLayoutParams(p);
+        TextView t = Ui.text(this, title, 13, Ui.MUTED, true);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(t, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (actionLabel != null && action != null) {
+            TextView btn = Ui.textBtn(this, actionLabel, actionLabel);
+            btn.setTextColor(Ui.BLUE_DARK);
+            btn.setOnClickListener(v -> action.run());
+            row.addView(btn);
+        }
+        return row;
+    }
+
+    /** Flat group: rows/fields on the page, hairlines between, no box. */
+    private LinearLayout group() {
+        LinearLayout group = Ui.col(this);
+        group.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2));
+        LinearLayout.LayoutParams p = matchWrap();
+        p.bottomMargin = Ui.dp(this, 4);
+        group.setLayoutParams(p);
+        return group;
+    }
+
+    private FrameLayout tile(int iconRes) {
+        FrameLayout tile = new FrameLayout(this);
+        tile.setBackground(null);
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(iconRes);
+        iv.setColorFilter(Ui.BLUE_DARK);
+        int pad = Ui.dp(this, 8);
+        iv.setPadding(pad, pad, pad, pad);
+        tile.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
+        return tile;
+    }
+
+    private TextView tagView(String label, int bg, int fg) {
+        TextView tag = Ui.text(this, label, 11, fg, true);
+        tag.setGravity(Gravity.CENTER);
+        tag.setSingleLine(true);
+        tag.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tag.setMaxWidth(Ui.dp(this, 150));
+        tag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+        tag.setContentDescription(label);
+        tag.setBackground(Ui.bg(bg, 999, this));
+        return tag;
+    }
+
+    private View entryRow(int iconRes, String title, String subtitle, Runnable click) {
+        return Ui.listRow(this, iconRes, title, subtitle, click, null);
+    }
+
+    private interface BoolSetter { void set(boolean v); }
+
+    private Switch styledSwitch(boolean initial, BoolSetter setter) {
+        Switch sw = new Switch(this);
+        Ui.styleSwitch(sw);
+        sw.setChecked(initial);
+        sw.setOnCheckedChangeListener((buttonView, isChecked) -> setter.set(isChecked));
+        return sw;
+    }
+
+    private View switchRow(String label, String sub, boolean initial, BoolSetter setter) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        LinearLayout texts = Ui.col(this);
+        TextView labelView = Ui.text(this, label, 14, Ui.TEXT, false);
+        labelView.setSingleLine(true);
+        labelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        labelView.setContentDescription(label);
+        texts.addView(labelView);
+        if (sub != null && !sub.isEmpty()) {
+            TextView s = Ui.text(this, sub, 12, Ui.MUTED, false);
+            s.setMaxLines(2);
+            s.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            s.setContentDescription(sub);
+            LinearLayout.LayoutParams sp = matchWrap();
+            sp.topMargin = Ui.dp(this, 2);
+            texts.addView(s, sp);
+        }
+        row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Switch sw = styledSwitch(initial, setter);
+        row.addView(sw);
+        Ui.addRipple(row, 0);
+        row.setClickable(true);
+        row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
+        return row;
+    }
+
+    private EditText addField(LinearLayout parent, String label, String hint,
+                              String value, int inputType) {
+        TextView labelView = Ui.text(this, label, 12, Ui.MUTED, true);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = Ui.dp(this, 12);
+        lp.bottomMargin = Ui.dp(this, 6);
+        parent.addView(labelView, lp);
+        EditText input = Ui.input(this, hint, value == null ? "" : value);
+        if (inputType != 0) input.setInputType(inputType);
+        parent.addView(input, matchWrap());
+        return input;
+    }
+
+    private TextView dangerButton(String label) {
+        TextView b = Ui.button(this, label, false);
+        b.setBackground(Ui.bg(Ui.RED_SOFT, 10, this));
+        b.setTextColor(Ui.RED);
+        return b;
+    }
+
+    private void confirm(String title, String message, String confirmLabel,
+                         boolean danger, Runnable action) {
+        Ui.showDialog(this, title, message, confirmLabel, danger, action::run);
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static String summary(String s, int max) {
+        String t = safe(s).replaceAll("\\s+", " ").trim();
+        if (t.isEmpty()) return "（无系统提示词）";
+        return t.length() <= max ? t : t.substring(0, max) + "…";
+    }
+
+    private String apiKeyOf(Provider p) {
+        try {
+            return safe(store.apiKey(p));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String protocolLabel(String protocol) {
+        String p = safe(protocol).toLowerCase(java.util.Locale.US);
+        if (p.contains("anthropic") || p.contains("claude")) return "Anthropic Messages";
+        if (p.contains("gemini") || p.contains("google")) return "Gemini";
+        return "OpenAI Chat";
+    }
+
+    private static String protocolDefaultPath(String protocol) {
+        String p = safe(protocol).toLowerCase(java.util.Locale.US);
+        if (p.contains("anthropic") || p.contains("claude")) return "/messages";
+        // OpenAI Chat and Gemini (OpenAI-compatible endpoint) both
+        // speak /chat/completions in AiClient.
+        return "/chat/completions";
+    }
+
+    private static String hostOf(String url) {
+        String u = safe(url).trim();
+        int scheme = u.indexOf("://");
+        if (scheme >= 0) u = u.substring(scheme + 3);
+        int slash = u.indexOf('/');
+        if (slash >= 0) u = u.substring(0, slash);
+        return u;
+    }
+
+    // ---------- Providers ----------
+
+    private View providerRow(Provider p) {
+        LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.flatBg(this));
+        Ui.addRipple(box, 0);
+        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setClickable(true);
+        box.addView(tile(R.drawable.ic_sparkle), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(Ui.spacer(this, 10, 1));
+        LinearLayout texts = Ui.col(this);
+        TextView name = Ui.text(this, safe(p.name), 15, Ui.TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(name);
+        LinearLayout tagRow = Ui.row(this);
+        LinearLayout.LayoutParams tagP = matchWrap();
+        tagP.topMargin = Ui.dp(this, 6);
+        tagRow.addView(tagView(protocolLabel(p.protocol), Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        if (apiKeyOf(p).isEmpty()) {
+            tagRow.addView(Ui.spacer(this, 6, 1));
+            tagRow.addView(tagView("未填 Key", Ui.RED_SOFT, Ui.RED));
+        }
+        if (safe(p.id).equals(safe(store.defaultProviderId()))
+                && !safe(store.defaultModel()).isEmpty()) {
+            tagRow.addView(Ui.spacer(this, 6, 1));
+            tagRow.addView(tagView("默认", Ui.TRACK, Ui.MUTED));
+        }
+        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
+        tagScroll.addView(tagRow);
+        texts.addView(tagScroll, tagP);
+        int modelCount = p.models == null ? 0 : p.models.size();
+        String host = hostOf(p.baseUrl);
+        TextView sub = Ui.text(this, modelCount + " 个模型"
+                + (host.isEmpty() ? "" : " · " + host), 13, Ui.MUTED, false);
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 4);
+        texts.addView(sub, sp);
+        box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Switch sw = styledSwitch(p.enabled, checked -> {
+            p.enabled = checked;
+            store.saveProvider(p, null);
+            Ui.notice(this, safe(p.name) + (checked ? " 已启用" : " 已停用"));
+        });
+        box.addView(sw);
+        box.setOnClickListener(v -> show("provider", safe(p.id)));
+        box.setOnLongClickListener(v -> {
+            List<Ui.MenuItem> items = new ArrayList<>();
+            items.add(new Ui.MenuItem(R.drawable.ic_edit, "打开详情",
+                    () -> show("provider", safe(p.id))));
+            items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除供应商", true,
+                    () -> confirmDeleteProvider(p, () -> show("providers", ""))));
+            Ui.showMenu(this, v, safe(p.name), items, false);
+            return true;
+        });
+        Ui.pressable(box);
+        LinearLayout.LayoutParams lp = matchWrap();
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private void confirmDeleteProvider(Provider p, Runnable after) {
+        boolean isDefault = safe(p.id).equals(safe(store.defaultProviderId()));
+        confirm("删除供应商",
+                "删除「" + safe(p.name) + "」和它保存的 Key 与模型？"
+                        + (isDefault ? "它当前是默认供应商，删除后需要重新选择默认模型。" : ""),
+                "删除", true, () -> {
+                    store.deleteProvider(p.id);
+                    Ui.notice(this, "已删除供应商");
+                    after.run();
+                });
+    }
+
+    // ---------- Provider detail: 配置 / 模型 / 高级设置 tabs ----------
+
+    private int providerTab = 0;
+    private LinearLayout[] providerPages;
+    private TextView[] providerTabViews;
+    private boolean formResponseApi;
+    private boolean formPassReasoning;
+    private EditText fHeaders;
+    private EditText fBody;
+    private TextView balanceView;
+    private TextView modelFetchStatus;
+    private boolean fetchingModels;
+    private java.util.Map<String, AiStore.ModelConfig> workingConfigs =
+            new java.util.LinkedHashMap<>();
+
+    private AiStore.ModelConfig workingConfig(String model) {
+        AiStore.ModelConfig c = workingConfigs.get(model);
+        return c != null ? c : AiStore.inferModelConfig(model);
+    }
+
+    private void buildProviderDetail() {
+        Provider found = pageId.isEmpty() ? null : store.provider(pageId);
+        providerIsNew = found == null;
+        editingProvider = providerIsNew ? new Provider() : found;
+        if (providerIsNew) {
+            editingProvider.name = "";
+            editingProvider.baseUrl = "";
+            editingProvider.protocol = "OpenAI Chat";
+            editingProvider.chatPath = protocolDefaultPath("OpenAI Chat");
+            editingProvider.proxy = "";
+            editingProvider.enabled = true;
+            editingProvider.models = new ArrayList<>();
+        }
+        formProtocol = safe(editingProvider.protocol).isEmpty()
+                ? "OpenAI Chat" : editingProvider.protocol;
+        formEnabled = editingProvider.enabled;
+        formResponseApi = editingProvider.responseApi;
+        formPassReasoning = editingProvider.passReasoning;
+        workingModels = editingProvider.models == null
+                ? new ArrayList<>() : new ArrayList<>(editingProvider.models);
+        modelRowsShown = MODEL_PAGE_SIZE;
+        workingConfigs = new java.util.LinkedHashMap<>();
+        if (editingProvider.modelConfigs != null) {
+            for (java.util.Map.Entry<String, AiStore.ModelConfig> e
+                    : editingProvider.modelConfigs.entrySet()) {
+                workingConfigs.put(e.getKey(), e.getValue().copy());
+            }
+        }
+        providerHasKey = !providerIsNew && !apiKeyOf(editingProvider).isEmpty();
+        pendingClearKey = false;
+
+        titleView.setText(providerIsNew ? "添加供应商" : safe(editingProvider.name));
+        subtitleView.setText(protocolLabel(formProtocol) + " · 配置只存本机");
+        setTopAction("保存", () -> {
+            if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
+        });
+
+        // Tab pills: 配置 / 模型 / 高级设置
+        LinearLayout tabBar = Ui.row(this);
+        tabBar.setBackground(Ui.flatBg(this));
+        tabBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        String[] tabNames = {"配置", "模型", "高级设置"};
+        providerTabViews = new TextView[3];
+        for (int i = 0; i < 3; i++) {
+            final int index = i;
+            TextView tab = Ui.text(this, tabNames[i], 14, Ui.MUTED, true);
+            tab.setGravity(Gravity.CENTER);
+            tab.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            tab.setMinHeight(Ui.dp(this, 40));
+            tab.setGravity(Gravity.CENTER);
+            tab.setClickable(true);
+            tab.setOnClickListener(v -> switchProviderTab(index, true));
+            providerTabViews[i] = tab;
+            tabBar.addView(tab, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        LinearLayout.LayoutParams tabP = matchWrap();
+        tabP.bottomMargin = Ui.dp(this, 8);
+        list.addView(tabBar, tabP);
+
+        FrameLayout pager = new FrameLayout(this);
+        providerPages = new LinearLayout[3];
+        providerPages[0] = buildProviderConfigTab();
+        providerPages[1] = buildProviderModelsTab();
+        providerPages[2] = buildProviderAdvancedTab();
+        for (LinearLayout pageView : providerPages) {
+            pager.addView(pageView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        list.addView(pager, matchWrap());
+        attachTabSwipe(pager);
+        switchProviderTab(providerTab, false);
+    }
+
+    private void switchProviderTab(int index, boolean animate) {
+        int previous = providerTab;
+        providerTab = index;
+        for (int i = 0; i < 3; i++) {
+            boolean active = i == index;
+            providerTabViews[i].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+            providerTabViews[i].setBackground(active
+                    ? Ui.tabUnderline(this) : null);
+            if (i != index) providerPages[i].setVisibility(View.GONE);
+        }
+        LinearLayout pageView = providerPages[index];
+        pageView.setVisibility(View.VISIBLE);
+        if (animate && previous != index) {
+            float from = (index > previous ? 1 : -1) * Ui.dp(this, 36);
+            pageView.setTranslationX(from);
+            pageView.setAlpha(0f);
+            pageView.animate().translationX(0f).alpha(1f)
+                    .setDuration(220)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .withEndAction(() -> {
+                        pageView.setAlpha(1f);
+                        pageView.setTranslationX(0f);
+                    })
+                    .start();
+            pageView.postDelayed(() -> {
+                if (pageView.getAlpha() < 1f) {
+                    pageView.setAlpha(1f);
+                    pageView.setTranslationX(0f);
+                }
+            }, 800);
+        } else {
+            pageView.setTranslationX(0f);
+            pageView.setAlpha(1f);
+        }
+        if (index == 1) {
+            renderModelRows();
+            if (animate) autoFetchModels();
+        }
+    }
+
+    /** Horizontal fling switches tabs; vertical scroll stays untouched. */
+    private void attachTabSwipe(View pager) {
+        final float[] down = new float[2];
+        pager.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    down[0] = event.getX();
+                    down[1] = event.getY();
+                    break;
+                case android.view.MotionEvent.ACTION_UP:
+                    float dx = event.getX() - down[0];
+                    float dy = event.getY() - down[1];
+                    if (Math.abs(dx) > Ui.dp(this, 72)
+                            && Math.abs(dx) > Math.abs(dy) * 1.6f) {
+                        int next = providerTab + (dx < 0 ? 1 : -1);
+                        if (next >= 0 && next < 3) switchProviderTab(next, true);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
+    }
+
+    private LinearLayout buildProviderConfigTab() {
+        LinearLayout pageView = Ui.col(this);
+        LinearLayout box = group();
+        box.addView(switchRow("启用这个供应商", "停用后不会出现在模型选择里",
+                formEnabled, checked -> formEnabled = checked));
+        fName = addField(box, "名称", "如 OpenAI / DeepSeek / 自建网关",
+                safe(editingProvider.name), 0);
+
+        TextView keyLabel = Ui.text(this, "API Key（加密存本机）", 13, Ui.MUTED, true);
+        LinearLayout.LayoutParams klp = matchWrap();
+        klp.topMargin = Ui.dp(this, 12);
+        klp.bottomMargin = Ui.dp(this, 8);
+        box.addView(keyLabel, klp);
+        LinearLayout keyRow = Ui.row(this);
+        fApiKey = Ui.input(this, "粘贴你的 API Key",
+                providerIsNew ? "" : apiKeyOf(editingProvider));
+        fApiKey.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        fApiKey.setTypeface(Typeface.DEFAULT);
+        keyRow.addView(fApiKey, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView eyeBtn = Ui.iconBtn(this, R.drawable.ic_eye, "显示 Key");
+        eyeBtn.setOnClickListener(v -> {
+            boolean showing = (fApiKey.getInputType()
+                    & InputType.TYPE_MASK_VARIATION)
+                    == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            int sel = fApiKey.getSelectionStart();
+            fApiKey.setInputType(InputType.TYPE_CLASS_TEXT | (showing
+                    ? InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    : InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD));
+            fApiKey.setTypeface(Typeface.DEFAULT);
+            if (sel >= 0) fApiKey.setSelection(Math.min(sel, fApiKey.getText().length()));
+            eyeBtn.setImageResource(showing ? R.drawable.ic_eye : R.drawable.ic_eye_off);
+            eyeBtn.setContentDescription(showing ? "显示 Key" : "隐藏 Key");
+        });
+        keyRow.addView(eyeBtn);
+        ImageView copyKeyBtn = Ui.iconBtn(this, R.drawable.ic_copy, "复制 Key");
+        copyKeyBtn.setOnClickListener(v -> {
+            String key = fApiKey.getText().toString().trim();
+            if (key.isEmpty()) {
+                Ui.notice(this, "还没有 Key");
+                return;
+            }
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("API Key", key));
+                Ui.notice(this, "已复制 Key");
+            }
+        });
+        keyRow.addView(copyKeyBtn);
+        box.addView(keyRow, matchWrap());
+        clearKeyBtn = Ui.textBtn(this, "删除已存 Key", "删除已存 Key");
+        clearKeyBtn.setTextColor(Ui.RED);
+        clearKeyBtn.setGravity(Gravity.START);
+        clearKeyBtn.setOnClickListener(v -> {
+            if (pendingClearKey) {
+                pendingClearKey = false;
+                fApiKey.setText(apiKeyOf(editingProvider));
+                refreshKeyRow();
+                return;
+            }
+            Ui.showDialog(this, "删除已存 Key？",
+                    "保存后这个供应商的 Key 会被清除，接口将无法调用，直到重新填写。",
+                    "删除", true, () -> {
+                        pendingClearKey = true;
+                        fApiKey.setText("");
+                        refreshKeyRow();
+                    });
+        });
+        box.addView(clearKeyBtn, matchWrap());
+        fApiKey.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence cs, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence cs, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable ed) {
+                if (pendingClearKey && ed.toString().trim().length() > 0) {
+                    pendingClearKey = false;
+                    refreshKeyRow();
+                }
+            }
+        });
+        refreshKeyRow();
+
+        fBaseUrl = addField(box, "API Base Url", "如 https://api.openai.com/v1",
+                safe(editingProvider.baseUrl),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fChatPath = addField(box, "API 路径", protocolDefaultPath(formProtocol),
+                safe(editingProvider.chatPath),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        box.addView(Ui.divider(this));
+        box.addView(switchRow("Response API",
+                "用 OpenAI Responses 接口（/responses）代替 Chat Completions",
+                formResponseApi, checked -> formResponseApi = checked));
+        box.addView(Ui.divider(this));
+        box.addView(switchRow("回传历史思考过程",
+                "把历史 reasoning_content 一并发送（推理模型多轮时需要）",
+                formPassReasoning, checked -> formPassReasoning = checked));
+        pageView.addView(box);
+
+        LinearLayout balanceGroup = group();
+        balanceGroup.addView(switchRow("获取账户余额",
+                "向接口查询余额（部分供应商不支持）", false, checked -> {
+                    if (checked) fetchBalance();
+                    else if (balanceView != null) balanceView.setVisibility(View.GONE);
+                }));
+        balanceView = Ui.text(this, "", 13, Ui.MUTED, false);
+        balanceView.setLineSpacing(0, 1.4f);
+        balanceView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams bp = matchWrap();
+        bp.bottomMargin = Ui.dp(this, 8);
+        balanceGroup.addView(balanceView, bp);
+        pageView.addView(balanceGroup);
+
+        TextView save = Ui.button(this, "保存供应商", true);
+        save.setOnClickListener(v -> {
+            if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
+        });
+        pageView.addView(save, matchWrap());
+        TextView test = Ui.button(this, "测试连接", false);
+        test.setOnClickListener(v -> testProvider());
+        LinearLayout.LayoutParams tp = matchWrap();
+        tp.topMargin = Ui.dp(this, 12);
+        pageView.addView(test, tp);
+        return pageView;
+    }
+
+    private void fetchBalance() {
+        balanceView.setVisibility(View.VISIBLE);
+        if (busy) { balanceView.setText("正在处理其他请求，稍后再试"); return; }
+        if (!saveProviderForm()) { balanceView.setText("先补全供应商配置再获取余额"); return; }
+        busy = true;
+        balanceView.setText("正在获取余额…");
+        final Provider provider = editingProvider;
+        exec.execute(() -> {
+            try {
+                String summary = new AiClient(store, provider,
+                        modelForClient()).fetchBalance();
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    balanceView.setText(summary);
+                });
+            } catch (Exception e) {
+                String reason = AiClient.friendlyError(e);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    balanceView.setText(reason);
+                });
+            }
+        });
+    }
+
+    /** Auto-fetch usable models: after saving a provider and when
+     *  the user opens the 模型 tab. Display only — the fetched list
+     *  is what the user may select from in 添加新模型; already-added
+     *  models (and their edited settings) are never overwritten,
+     *  removed or reordered by a refresh. */
+    private void autoFetchModels() {
+        if (fetchingModels || editingProvider == null) return;
+        if (fName == null || fBaseUrl == null) return;
+        if (fName.getText().toString().trim().isEmpty()
+                || fBaseUrl.getText().toString().trim().isEmpty()) {
+            setModelFetchStatus("先填好名称和 Base URL，再拉取模型", true);
+            return;
+        }
+        if (!saveProviderForm()) return;
+        fetchingModels = true;
+        setModelFetchStatus("正在自动拉取可用模型…", false);
+        final Provider provider = editingProvider;
+        exec.execute(() -> {
+            try {
+                List<String> fetched = new AiClient(store, provider,
+                        modelForClient()).fetchModels();
+                runOnUiThread(() -> {
+                    fetchingModels = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    java.text.SimpleDateFormat fmt =
+                            new java.text.SimpleDateFormat("HH:mm:ss",
+                                    Locale.getDefault());
+                    setModelFetchStatus("接口有 " + fetched.size()
+                            + " 个可用模型，点「添加新模型」勾选添加；已添加 "
+                            + workingModels.size()
+                            + " 个不会被刷新覆盖 "
+                            + fmt.format(new java.util.Date()), false);
+                });
+            } catch (Exception e) {
+                String reason = AiClient.friendlyError(e);
+                runOnUiThread(() -> {
+                    fetchingModels = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    setModelFetchStatus("自动拉取失败：" + reason
+                            + "（已保留原模型列表）", true);
+                });
+            }
+        });
+    }
+
+    private void setModelFetchStatus(String text, boolean error) {
+        if (modelFetchStatus == null) return;
+        modelFetchStatus.setText(text);
+        modelFetchStatus.setTextColor(error ? Ui.RED : Ui.MUTED);
+        modelFetchStatus.setVisibility(View.VISIBLE);
+    }
+
+    private LinearLayout buildProviderModelsTab() {
+        LinearLayout pageView = Ui.col(this);
+        TextView hint = Ui.text(this,
+                "这里是已添加的模型，刷新不会覆盖。点行编辑，长按设为默认；新模型点下方勾选添加。",
+                12, Ui.MUTED, false);
+        hint.setLineSpacing(0, 1.4f);
+        LinearLayout.LayoutParams hp = matchWrap();
+        hp.bottomMargin = Ui.dp(this, 10);
+        hp.leftMargin = Ui.dp(this, 4);
+        pageView.addView(hint, hp);
+        modelFetchStatus = Ui.text(this, "", 12, Ui.MUTED, false);
+        modelFetchStatus.setVisibility(View.GONE);
+        LinearLayout.LayoutParams msp = matchWrap();
+        msp.bottomMargin = Ui.dp(this, 12);
+        msp.leftMargin = Ui.dp(this, 4);
+        pageView.addView(modelFetchStatus, msp);
+        modelListView = Ui.col(this);
+        pageView.addView(modelListView, matchWrap());
+        renderModelRows();
+        TextView add = Ui.button(this, "＋ 添加新模型", true);
+        add.setOnClickListener(v -> showAddModelsSheet());
+        LinearLayout.LayoutParams ap = matchWrap();
+        ap.topMargin = Ui.dp(this, 4);
+        pageView.addView(add, ap);
+        return pageView;
+    }
+
+    private LinearLayout buildProviderAdvancedTab() {
+        LinearLayout pageView = Ui.col(this);
+        LinearLayout box = group();
+        TextView protoLabel = Ui.text(this, "接口类型", 12, Ui.MUTED, true);
+        LinearLayout.LayoutParams plp = matchWrap();
+        plp.topMargin = Ui.dp(this, 12);
+        plp.bottomMargin = Ui.dp(this, 6);
+        box.addView(protoLabel, plp);
+        LinearLayout protoRow = Ui.row(this);
+        protoRow.setBackground(Ui.bg(Ui.TRACK, 10, this));
+        Ui.addRipple(protoRow, 10);
+        protoRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 6), Ui.dp(this, 10));
+        protoRow.setClickable(true);
+        protocolValue = Ui.text(this, protocolLabel(formProtocol), 14, Ui.TEXT, false);
+        protocolValue.setSingleLine(true);
+        protocolValue.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        protoRow.addView(protocolValue, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView chev = new ImageView(this);
+        chev.setImageResource(R.drawable.ic_chevron);
+        chev.setColorFilter(Ui.FAINT);
+        int cp = Ui.dp(this, 6);
+        chev.setPadding(cp, cp, cp, cp);
+        protoRow.addView(chev, Ui.lp(Ui.dp(this, 26), Ui.dp(this, 26)));
+        protoRow.setOnClickListener(v -> showProtocolMenu(v));
+        box.addView(protoRow, matchWrap());
+
+        fProxy = addField(box, "HTTP 代理（可空）", "host:port，如 127.0.0.1:7890",
+                safe(editingProvider.proxy),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fHeaders = addField(box, "自定义 Headers",
+                "每行一条，如 X-Custom: value", safe(editingProvider.customHeaders), 0);
+        fHeaders.setSingleLine(false);
+        fHeaders.setMinLines(2);
+        fHeaders.setMaxLines(6);
+        fHeaders.setGravity(Gravity.TOP | Gravity.START);
+        fBody = addField(box, "自定义 Body（JSON）",
+                "如 {\"temperature\":0.7}", safe(editingProvider.customBody), 0);
+        fBody.setSingleLine(false);
+        fBody.setMinLines(2);
+        fBody.setMaxLines(6);
+        fBody.setGravity(Gravity.TOP | Gravity.START);
+        pageView.addView(box);
+
+        TextView save = Ui.button(this, "保存供应商", true);
+        save.setOnClickListener(v -> {
+            if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
+        });
+        pageView.addView(save, matchWrap());
+        deleteProviderBtn = dangerButton("删除供应商");
+        deleteProviderBtn.setOnClickListener(v ->
+                confirmDeleteProvider(editingProvider, () -> show("providers", "")));
+        LinearLayout.LayoutParams dp = matchWrap();
+        dp.topMargin = Ui.dp(this, 12);
+        pageView.addView(deleteProviderBtn, dp);
+        deleteProviderBtn.setVisibility(providerIsNew ? View.GONE : View.VISIBLE);
+        return pageView;
+    }
+
+    private void refreshKeyRow() {
+        if (fApiKey == null || clearKeyBtn == null) return;
+        if (pendingClearKey) {
+            fApiKey.setHint("保存后删除已存 Key");
+            clearKeyBtn.setText("撤销删除");
+            clearKeyBtn.setVisibility(View.VISIBLE);
+        } else if (providerHasKey) {
+            fApiKey.setHint("粘贴你的 API Key");
+            clearKeyBtn.setText("删除已存 Key");
+            clearKeyBtn.setVisibility(View.VISIBLE);
+        } else {
+            fApiKey.setHint("粘贴你的 API Key");
+            clearKeyBtn.setVisibility(View.GONE);
+        }
+    }
+
+    private void showProtocolMenu(View anchor) {
+        String[][] options = {
+                {"OpenAI Chat", "OpenAI Chat", "兼容绝大多数中转与官方接口"},
+                {"Anthropic Messages", "Anthropic Messages", "Claude 官方接口格式"},
+                {"Gemini", "Gemini", "Google Gemini 的 OpenAI 兼容接口"},
+        };
+        List<Ui.MenuItem> items = new ArrayList<>();
+        for (String[] opt : options) {
+            items.add(new Ui.MenuItem(R.drawable.ic_layers, opt[1],
+                    opt[0].equals(protocolLabel(formProtocol))
+                            ? "当前 · " + opt[2] : opt[2], () -> {
+                        String oldDefault = protocolDefaultPath(formProtocol);
+                        formProtocol = opt[0];
+                        protocolValue.setText(protocolLabel(formProtocol));
+                        String path = fChatPath.getText().toString().trim();
+                        if (path.isEmpty() || path.equals(oldDefault)) {
+                            fChatPath.setText(protocolDefaultPath(formProtocol));
+                        }
+                        fChatPath.setHint(protocolDefaultPath(formProtocol));
+                        subtitleView.setText(protocolLabel(formProtocol) + " · 配置只存本机");
+                    }));
+        }
+        Ui.showMenu(this, anchor, "接口类型", items, false);
+    }
+
+    // ---------- Model rows ----------
+
+    private static String contextLabel(int tokens) {
+        if (tokens >= 1000000) return (tokens / 1000000) + "M 上下文";
+        if (tokens >= 1000) return (tokens / 1000) + "K 上下文";
+        return tokens + " 上下文";
+    }
+
+    private void addCapabilityTags(LinearLayout row, AiStore.ModelConfig cfg) {
+        boolean first = true;
+        String[][] caps = {
+                {cfg.capChat ? "聊天" : "", ""},
+                {cfg.supportsVision() ? "文本+图片" : "", ""},
+                {cfg.capTools ? "工具" : "", ""},
+                {cfg.capReasoning ? "推理" : "", ""},
+        };
+        for (String[] cap : caps) {
+            if (cap[0].isEmpty()) continue;
+            if (!first) row.addView(Ui.spacer(this, 5, 1));
+            first = false;
+            row.addView(tagView(cap[0], Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        }
+        if (!first) row.addView(Ui.spacer(this, 5, 1));
+        row.addView(tagView(contextLabel(cfg.contextLength), Ui.TRACK, Ui.MUTED));
+    }
+
+    private FrameLayout modelTile(String model) {
+        FrameLayout tile = new FrameLayout(this);
+        tile.setBackground(null);
+        String letter = model == null || model.isEmpty() ? "M"
+                : model.substring(0, 1).toUpperCase(Locale.US);
+        TextView tv = Ui.text(this, letter, 15, Ui.BLUE_DARK, true);
+        tv.setGravity(Gravity.CENTER);
+        tile.addView(tv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        return tile;
+    }
+
+    private void renderModelRows() {
+        if (modelListView == null) return;
+        modelListView.removeAllViews();
+        if (workingModels.isEmpty()) {
+            modelListView.addView(Ui.emptyState(this, R.drawable.ic_sparkle,
+                    "暂无模型", "点下方「添加新模型」从接口拉取或手动添加。"));
+            return;
+        }
+        String defProviderId = safe(store.defaultProviderId());
+        String defModel = safe(store.defaultModel());
+        int total = workingModels.size();
+        int shown = Math.min(modelRowsShown, total);
+        if (total > MODEL_PAGE_SIZE) {
+            TextView count = Ui.text(this,
+                    "共 " + total + " 个模型，已显示 " + shown + " 个",
+                    12, Ui.MUTED, false);
+            LinearLayout.LayoutParams cp = matchWrap();
+            cp.bottomMargin = Ui.dp(this, 8);
+            cp.leftMargin = Ui.dp(this, 4);
+            modelListView.addView(count, cp);
+        }
+        for (int i = 0; i < shown; i++) {
+            String model = workingModels.get(i);
+            boolean isDefault = !providerIsNew
+                    && safe(editingProvider.id).equals(defProviderId)
+                    && model.equals(defModel);
+            modelListView.addView(modelDetailRow(model, isDefault));
+        }
+        if (shown < total) {
+            TextView more = Ui.button(this,
+                    "显示更多（剩余 " + (total - shown) + " 个）", false);
+            more.setOnClickListener(v -> {
+                modelRowsShown += MODEL_PAGE_SIZE;
+                renderModelRows();
+            });
+            LinearLayout.LayoutParams mp = matchWrap();
+            mp.bottomMargin = Ui.dp(this, 12);
+            modelListView.addView(more, mp);
+        }
+    }
+
+    private View modelDetailRow(String model, boolean isDefault) {
+        AiStore.ModelConfig cfg = workingConfig(model);
+        LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.flatBg(this));
+        Ui.addRipple(box, 0);
+        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setClickable(true);
+        box.addView(modelTile(model), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(Ui.spacer(this, 10, 1));
+        LinearLayout texts = Ui.col(this);
+        LinearLayout nameRow = Ui.row(this);
+        String display = cfg.displayName == null || cfg.displayName.isEmpty()
+                ? model : cfg.displayName;
+        TextView name = Ui.text(this, display, 15, Ui.TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nameRow.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (isDefault) {
+            nameRow.addView(Ui.spacer(this, 6, 1));
+            nameRow.addView(tagView("默认", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        }
+        texts.addView(nameRow);
+        if (!display.equals(model)) {
+            TextView idView = Ui.text(this, model, 12, Ui.MUTED, false);
+            idView.setSingleLine(true);
+            idView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams ip = matchWrap();
+            ip.topMargin = Ui.dp(this, 4);
+            texts.addView(idView, ip);
+        }
+        LinearLayout tagRow = Ui.row(this);
+        LinearLayout.LayoutParams tagP = matchWrap();
+        tagP.topMargin = Ui.dp(this, 6);
+        addCapabilityTags(tagRow, cfg);
+        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
+        tagScroll.addView(tagRow);
+        texts.addView(tagScroll, tagP);
+        box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "模型操作");
+        dots.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        dots.setOnClickListener(v -> showModelMenu(v, model, isDefault));
+        box.addView(dots);
+        box.setOnClickListener(v -> showEditModelSheet(model));
+        box.setOnLongClickListener(v -> {
+            setDefaultModel(model);
+            return true;
+        });
+        Ui.pressable(box);
+        LinearLayout.LayoutParams lp = matchWrap();
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private void showModelMenu(View anchor, String model, boolean isDefault) {
+        List<Ui.MenuItem> items = new ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_edit, "编辑模型",
+                () -> showEditModelSheet(model)));
+        if (!isDefault) {
+            items.add(new Ui.MenuItem(R.drawable.ic_check, "设为默认",
+                    () -> setDefaultModel(model)));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除模型", true, () -> {
+            workingModels.remove(model);
+            workingConfigs.remove(model);
+            renderModelRows();
+            if (isDefault) {
+                Ui.notice(this, "已移除默认模型，保存后自动切换到第一个模型");
+            }
+        }));
+        Ui.showMenu(this, anchor, model, items, false);
+    }
+
+    // ---------- Add models sheet (multi-select + filter) ----------
+
+    private android.app.Dialog bottomSheet(View content) {
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout panel = Ui.col(this);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(Ui.CARD);
+        float sheetR = Ui.dp(this, 16);
+        sheetBg.setCornerRadii(new float[]{sheetR, sheetR, sheetR, sheetR,
+                0, 0, 0, 0});
+        panel.setBackground(sheetBg);
+        panel.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
+                Ui.dp(this, 16), Ui.dp(this, 16));
+        View handle = new View(this);
+        handle.setBackground(Ui.bg(Ui.BORDER, 999, this));
+        LinearLayout.LayoutParams hp = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 4));
+        hp.gravity = Gravity.CENTER_HORIZONTAL;
+        hp.bottomMargin = Ui.dp(this, 12);
+        panel.addView(handle, hp);
+        ScrollView sheetScroll = new ScrollView(this);
+        sheetScroll.setVerticalScrollBarEnabled(false);
+        sheetScroll.addView(content);
+        int sheetCap = (int) (getResources().getDisplayMetrics()
+                .heightPixels * 0.82f);
+        panel.addView(sheetScroll, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        sheetScroll.post(() -> {
+            if (sheetScroll.getHeight() > sheetCap) {
+                sheetScroll.setLayoutParams(Ui.lp(
+                        ViewGroup.LayoutParams.MATCH_PARENT, sheetCap));
+            }
+        });
+        dialog.setContentView(panel);
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(0));
+            window.setGravity(Gravity.BOTTOM);
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setWindowAnimations(android.R.style.Animation_InputMethod);
+        }
+        dialog.show();
+        return dialog;
+    }
+
+    private void showAddModelsSheet() {
+        LinearLayout content = Ui.col(this);
+        content.addView(Ui.text(this, "添加新模型", 16, Ui.TEXT, true));
+        TextView sub = Ui.text(this,
+                "下面是接口当前可用的模型，勾选后点添加；已添加的模型不会被刷新覆盖，也可手动输入。",
+                12, Ui.MUTED, false);
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 4);
+        sp.bottomMargin = Ui.dp(this, 12);
+        content.addView(sub, sp);
+
+        LinearLayout searchRow = Ui.row(this);
+        EditText search = Ui.input(this, "筛选模型名…", "");
+        searchRow.addView(search, Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        searchRow.addView(Ui.spacer(this, 8, 1));
+        TextView refreshBtn = Ui.button(this, "刷新", false);
+        refreshBtn.setContentDescription("重新拉取最新模型列表");
+        searchRow.addView(refreshBtn);
+        content.addView(searchRow, matchWrap());
+        final TextView fetchStatus = Ui.text(this, "", 12, Ui.MUTED, false);
+        LinearLayout.LayoutParams fsp = matchWrap();
+        fsp.topMargin = Ui.dp(this, 8);
+        content.addView(fetchStatus, fsp);
+        LinearLayout filterRow = Ui.row(this);
+        String[] filters = {"全部", "聊天", "视觉", "工具", "推理"};
+        final int[] activeFilter = {0};
+        TextView[] filterViews = new TextView[filters.length];
+        LinearLayout.LayoutParams frp = matchWrap();
+        frp.topMargin = Ui.dp(this, 12);
+        frp.bottomMargin = Ui.dp(this, 8);
+        content.addView(filterRow, frp);
+        LinearLayout selectRow = Ui.row(this);
+        LinearLayout.LayoutParams srp = matchWrap();
+        srp.bottomMargin = Ui.dp(this, 4);
+        content.addView(selectRow, srp);
+
+        LinearLayout rows = Ui.col(this);
+        ScrollView rowsScroll = new ScrollView(this);
+        rowsScroll.setVerticalScrollBarEnabled(false);
+        rowsScroll.addView(rows);
+        rowsScroll.setLayoutParams(Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.min(Ui.dp(this, 300), (int) (getResources()
+                        .getDisplayMetrics().heightPixels * 0.38f))));
+        content.addView(rowsScroll);
+
+        final List<String> available = new ArrayList<>();
+        final java.util.Set<String> selected = new java.util.HashSet<>();
+        final TextView[] confirmRef = new TextView[1];
+        final int[] rowsShown = {MODEL_PAGE_SIZE};
+        Runnable renderRows = () -> {
+            rows.removeAllViews();
+            String query = search.getText().toString().trim()
+                    .toLowerCase(Locale.US);
+            java.util.Set<String> workingSet =
+                    new java.util.HashSet<>(workingModels);
+            int matched = 0;
+            int shown = 0;
+            for (String model : available) {
+                if (!query.isEmpty()
+                        && !model.toLowerCase(Locale.US).contains(query)) continue;
+                AiStore.ModelConfig cfg = AiStore.inferModelConfig(model);
+                if (activeFilter[0] == 1 && !cfg.capChat) continue;
+                if (activeFilter[0] == 2 && !cfg.supportsVision()) continue;
+                if (activeFilter[0] == 3 && !cfg.capTools) continue;
+                if (activeFilter[0] == 4 && !cfg.capReasoning) continue;
+                matched++;
+                if (shown >= rowsShown[0]) continue;
+                shown++;
+                boolean already = workingSet.contains(model);
+                boolean checked = already || selected.contains(model);
+                LinearLayout row = Ui.row(this);
+                row.setPadding(Ui.dp(this, 4), Ui.dp(this, 8),
+                        Ui.dp(this, 4), Ui.dp(this, 8));
+                row.setMinimumHeight(Ui.dp(this, 46));
+                Ui.addRipple(row, 8);
+                row.setClickable(!already);
+                ImageView box = new ImageView(this);
+                box.setImageResource(checked
+                        ? R.drawable.ic_checkbox : R.drawable.ic_square);
+                box.setColorFilter(checked ? Ui.BLUE : Ui.FAINT);
+                int boxPad = Ui.dp(this, 5);
+                box.setPadding(boxPad, boxPad, boxPad, boxPad);
+                row.addView(box, Ui.lp(Ui.dp(this, 32), Ui.dp(this, 32)));
+                LinearLayout texts = Ui.col(this);
+                TextView name = Ui.text(this, model, 14,
+                        already ? Ui.MUTED : Ui.TEXT, false);
+                name.setSingleLine(true);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                texts.addView(name);
+                LinearLayout tagRow = Ui.row(this);
+                LinearLayout.LayoutParams tagP = matchWrap();
+                tagP.topMargin = Ui.dp(this, 4);
+                addCapabilityTags(tagRow, cfg);
+                if (already) {
+                    tagRow.addView(Ui.spacer(this, 5, 1));
+                    tagRow.addView(tagView("已添加", Ui.TRACK, Ui.MUTED));
+                }
+                HorizontalScrollView tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
+        tagScroll.addView(tagRow);
+        texts.addView(tagScroll, tagP);
+                row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                if (!already) {
+                    final ImageView boxRef = box;
+                    row.setOnClickListener(v -> {
+                        boolean nowChecked;
+                        if (selected.contains(model)) {
+                            selected.remove(model);
+                            nowChecked = false;
+                        } else {
+                            selected.add(model);
+                            nowChecked = true;
+                        }
+                        boxRef.setImageResource(nowChecked
+                                ? R.drawable.ic_checkbox
+                                : R.drawable.ic_square);
+                        boxRef.setColorFilter(nowChecked ? Ui.BLUE : Ui.FAINT);
+                        if (confirmRef[0] != null) {
+                            confirmRef[0].setText(selected.isEmpty()
+                                    ? "完成"
+                                    : "添加 " + selected.size() + " 个模型");
+                        }
+                    });
+                }
+                rows.addView(row, matchWrap());
+            }
+            if (shown == 0) {
+                TextView empty = Ui.text(this,
+                        available.isEmpty() ? "暂无可用模型，看上方状态或手动输入"
+                                : "没有符合筛选的模型",
+                        13, Ui.MUTED, false);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 24));
+                rows.addView(empty, matchWrap());
+            } else if (matched > shown) {
+                TextView more = Ui.button(this,
+                        "显示更多（已显示 " + shown + " / " + matched + "）",
+                        false);
+                more.setOnClickListener(v -> {
+                    rowsShown[0] += MODEL_PAGE_SIZE;
+                    renderRowsHolder[0].run();
+                });
+                LinearLayout.LayoutParams mp = matchWrap();
+                mp.topMargin = Ui.dp(this, 8);
+                rows.addView(more, mp);
+            }
+        };
+        renderRowsHolder[0] = renderRows;
+        // 全选 / 取消全选 over the current filter+search result.
+        java.util.function.Predicate<String> matchesFilter = model -> {
+            String q = search.getText().toString().trim()
+                    .toLowerCase(Locale.US);
+            if (!q.isEmpty() && !model.toLowerCase(Locale.US).contains(q)) {
+                return false;
+            }
+            AiStore.ModelConfig c = AiStore.inferModelConfig(model);
+            if (activeFilter[0] == 1 && !c.capChat) return false;
+            if (activeFilter[0] == 2 && !c.supportsVision()) return false;
+            if (activeFilter[0] == 3 && !c.capTools) return false;
+            return activeFilter[0] != 4 || c.capReasoning;
+        };
+        Runnable syncConfirm = () -> {
+            if (confirmRef[0] != null) {
+                confirmRef[0].setText(selected.isEmpty()
+                        ? "完成" : "添加 " + selected.size() + " 个模型");
+            }
+        };
+        ImageView selectAllIcon = new ImageView(this);
+        selectAllIcon.setImageResource(R.drawable.ic_select_all);
+        selectAllIcon.setColorFilter(Ui.BLUE_DARK);
+        int saiPad = Ui.dp(this, 4);
+        selectAllIcon.setPadding(saiPad, saiPad, saiPad, saiPad);
+        selectRow.addView(selectAllIcon, Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28)));
+        TextView selectAll = Ui.text(this, "全选", 13, Ui.BLUE_DARK, true);
+        selectAll.setMinHeight(Ui.dp(this, 36));
+        selectAll.setGravity(Gravity.CENTER);
+        selectAll.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        Ui.addRipple(selectAll, 999);
+        selectAll.setClickable(true);
+        selectAll.setOnClickListener(v -> {
+            for (String model : available) {
+                if (!workingModels.contains(model) && matchesFilter.test(model)) {
+                    selected.add(model);
+                }
+            }
+            syncConfirm.run();
+            renderRows.run();
+        });
+        selectRow.addView(selectAll);
+        TextView selectNone = Ui.text(this, "取消全选", 13, Ui.MUTED, false);
+        selectNone.setMinHeight(Ui.dp(this, 36));
+        selectNone.setGravity(Gravity.CENTER);
+        selectNone.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        Ui.addRipple(selectNone, 999);
+        selectNone.setClickable(true);
+        selectNone.setOnClickListener(v -> {
+            selected.clear();
+            syncConfirm.run();
+            renderRows.run();
+        });
+        selectRow.addView(selectNone);
+        TextView addedNote = Ui.text(this, "已添加的保持不变", 12, Ui.FAINT, false);
+        addedNote.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams anp = Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        anp.leftMargin = Ui.dp(this, 8);
+        selectRow.addView(addedNote, anp);
+        for (int i = 0; i < filters.length; i++) {
+            final int index = i;
+            TextView chip = Ui.chip(this, filters[i], i == 0);
+            chip.setOnClickListener(v -> {
+                activeFilter[0] = index;
+                for (int j = 0; j < filterViews.length; j++) {
+                    boolean active = j == index;
+                    filterViews[j].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+                    filterViews[j].setTypeface(active
+                            ? android.graphics.Typeface.DEFAULT_BOLD
+                            : android.graphics.Typeface.DEFAULT);
+                    filterViews[j].setBackground(active
+                            ? Ui.bg(Ui.BLUE_SOFT, 999, this) : null);
+                }
+                rowsShown[0] = MODEL_PAGE_SIZE;
+                renderRows.run();
+            });
+            filterViews[i] = chip;
+            LinearLayout.LayoutParams chipP = Ui.lp(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            filterRow.addView(chip, chipP);
+        }
+        final android.os.Handler searchHandler =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        final Runnable[] pendingSearch = new Runnable[1];
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                // Debounce: typing in a thousand-model list must not
+                // re-render on every keystroke.
+                if (pendingSearch[0] != null) {
+                    searchHandler.removeCallbacks(pendingSearch[0]);
+                }
+                pendingSearch[0] = () -> {
+                    rowsShown[0] = MODEL_PAGE_SIZE;
+                    renderRows.run();
+                };
+                searchHandler.postDelayed(pendingSearch[0], 200);
+            }
+        });
+        renderRows.run();
+
+        LinearLayout manualRow = Ui.row(this);
+        LinearLayout.LayoutParams mrp = matchWrap();
+        mrp.topMargin = Ui.dp(this, 12);
+        EditText manual = Ui.input(this, "手动输入模型名", "");
+        manualRow.addView(manual, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        manualRow.addView(Ui.spacer(this, 8, 1));
+        TextView manualAdd = Ui.button(this, "加入", false);
+        manualAdd.setOnClickListener(v -> {
+            String model = manual.getText().toString().trim();
+            if (model.isEmpty()) return;
+            if (!available.contains(model)) available.add(0, model);
+            if (!workingModels.contains(model)) selected.add(model);
+            manual.setText("");
+            if (confirmRef[0] != null) {
+                confirmRef[0].setText(selected.isEmpty() ? "完成"
+                        : "添加 " + selected.size() + " 个模型");
+            }
+            rowsShown[0] = MODEL_PAGE_SIZE;
+            renderRows.run();
+        });
+        manualRow.addView(manualAdd);
+        content.addView(manualRow, mrp);
+
+        LinearLayout btnRow = Ui.row(this);
+        LinearLayout.LayoutParams brp = matchWrap();
+        brp.topMargin = Ui.dp(this, 16);
+        final android.app.Dialog[] dialogRef = new android.app.Dialog[1];
+        TextView cancel = Ui.button(this, "取消", false);
+        cancel.setOnClickListener(v -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+        });
+        btnRow.addView(cancel, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        btnRow.addView(Ui.spacer(this, 10, 1));
+        TextView confirm = Ui.button(this, "完成", true);
+        confirmRef[0] = confirm;
+        confirm.setOnClickListener(v -> {
+            if (!selected.isEmpty()) {
+                java.util.Set<String> workingSet =
+                        new java.util.HashSet<>(workingModels);
+                int added = 0;
+                for (String model : selected) {
+                    if (workingSet.add(model)) {
+                        workingModels.add(model);
+                        added++;
+                    }
+                }
+                renderModelRows();
+                if (saveProviderForm()) {
+                    Ui.notice(this, "已添加 " + added + " 个模型");
+                } else {
+                    Ui.notice(this, "已添加 " + added + " 个模型，点保存生效");
+                }
+            }
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+        });
+        btnRow.addView(confirm, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        content.addView(btnRow, brp);
+        dialogRef[0] = bottomSheet(content);
+
+        // Fetch models fresh every time (no cache): saves the form
+        // first so the current Base URL / Key are queried. The
+        // fetched list only fills the selectable display; added
+        // models and ticked selections survive every refresh.
+        final Runnable[] fetchRef = new Runnable[1];
+        fetchRef[0] = () -> {
+            if (!saveProviderForm()) {
+                fetchStatus.setText("先把供应商配置填好再拉取");
+                return;
+            }
+            final Provider provider = editingProvider;
+            fetchStatus.setText("正在拉取并核实可用模型…");
+            refreshBtn.setEnabled(false);
+            refreshBtn.setAlpha(0.5f);
+            exec.execute(() -> {
+                try {
+                    List<String> fetched = new AiClient(store, provider,
+                            modelForClient()).fetchModels();
+                    runOnUiThread(() -> {
+                        refreshBtn.setEnabled(true);
+                        refreshBtn.setAlpha(1f);
+                        if (isFinishing() || isDestroyed()) return;
+                        available.clear();
+                        for (String m : fetched) {
+                            if (!available.contains(m)) available.add(m);
+                        }
+                        // Already-added models stay visible (ticked)
+                        // even if the gateway no longer returns them.
+                        for (String m : workingModels) {
+                            if (!available.contains(m)) available.add(m);
+                        }
+                        rowsShown[0] = MODEL_PAGE_SIZE;
+                        java.text.SimpleDateFormat fmt =
+                                new java.text.SimpleDateFormat("HH:mm:ss",
+                                        Locale.getDefault());
+                        fetchStatus.setTextColor(Ui.MUTED);
+                        fetchStatus.setText("接口可用 " + fetched.size()
+                                + " 个，勾选添加；已添加 "
+                                + workingModels.size() + " 个 "
+                                + fmt.format(new java.util.Date()));
+                        renderRows.run();
+                    });
+                } catch (Exception e) {
+                    String reason = AiClient.friendlyError(e);
+                    runOnUiThread(() -> {
+                        refreshBtn.setEnabled(true);
+                        refreshBtn.setAlpha(1f);
+                        if (isFinishing() || isDestroyed()) return;
+                        fetchStatus.setText("拉取失败：" + reason
+                                + "（已添加模型不受影响，可点刷新重试）");
+                        fetchStatus.setTextColor(Ui.RED);
+                        Ui.notice(this, "拉取模型失败：" + reason);
+                        renderRows.run();
+                    });
+                }
+            });
+        };
+        refreshBtn.setOnClickListener(v -> {
+            fetchStatus.setTextColor(Ui.MUTED);
+            fetchRef[0].run();
+        });
+        fetchRef[0].run();
+    }
+
+    private final Runnable[] renderRowsHolder = new Runnable[1];
+
+    // ---------- Edit model sheet: 基本设置 / 高级设置 / 内置工具 ----------
+
+    private void showEditModelSheet(String model) {
+        AiStore.ModelConfig cfg = workingConfig(model).copy();
+        LinearLayout content = Ui.col(this);
+        content.addView(Ui.text(this, "编辑模型", 16, Ui.TEXT, true));
+        TextView sub = Ui.text(this, model, 12, Ui.MUTED, false);
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 4);
+        sp.bottomMargin = Ui.dp(this, 12);
+        content.addView(sub, sp);
+
+        LinearLayout tabBar = Ui.row(this);
+        tabBar.setBackground(Ui.flatBg(this));
+        tabBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        String[] tabNames = {"基本设置", "高级设置", "内置工具"};
+        TextView[] tabViews = new TextView[3];
+        LinearLayout[] pages = new LinearLayout[3];
+        for (int i = 0; i < 3; i++) {
+            final int index = i;
+            TextView tab = Ui.text(this, tabNames[i], 13, Ui.MUTED, true);
+            tab.setGravity(Gravity.CENTER);
+            tab.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            tab.setMinHeight(Ui.dp(this, 40));
+            tab.setClickable(true);
+            tab.setOnClickListener(v -> {
+                for (int j = 0; j < 3; j++) {
+                    boolean active = j == index;
+                    tabViews[j].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+                    tabViews[j].setBackground(active ? Ui.tabUnderline(this) : null);
+                    pages[j].setVisibility(active ? View.VISIBLE : View.GONE);
+                }
+            });
+            tabViews[i] = tab;
+            tabBar.addView(tab, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        content.addView(tabBar, matchWrap());
+
+        // Basic
+        LinearLayout basic = Ui.col(this);
+        EditText displayName = addField(basic, "名称（显示名）", model,
+                safe(cfg.displayName), 0);
+        basic.addView(fieldLabel("类型"));
+        LinearLayout typeRow = Ui.row(this);
+        String[] types = {"chat", "embedding", "image"};
+        String[] typeLabels = {"聊天", "嵌入", "图片"};
+        TextView[] typeViews = new TextView[types.length];
+        final String[] typeSel = {cfg.type == null ? "chat" : cfg.type};
+        for (int i = 0; i < types.length; i++) {
+            final int index = i;
+            TextView chip = Ui.chip(this, typeLabels[i], types[i].equals(typeSel[0]));
+            chip.setOnClickListener(v -> {
+                typeSel[0] = types[index];
+                restyleChips(typeViews, index);
+            });
+            typeViews[i] = chip;
+            LinearLayout.LayoutParams chipP = Ui.lp(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            typeRow.addView(chip, chipP);
+        }
+        basic.addView(typeRow, matchWrap());
+        basic.addView(fieldLabel("输入模态"));
+        LinearLayout inRow = Ui.row(this);
+        java.util.Set<String> inSel = new java.util.HashSet<>(cfg.inputModalities);
+        addModalityChips(inRow, inSel);
+        basic.addView(inRow, matchWrap());
+        basic.addView(fieldLabel("输出模态"));
+        LinearLayout outRow = Ui.row(this);
+        java.util.Set<String> outSel = new java.util.HashSet<>(cfg.outputModalities);
+        addModalityChips(outRow, outSel);
+        basic.addView(outRow, matchWrap());
+        basic.addView(fieldLabel("能力"));
+        final boolean[] caps = {cfg.capChat, cfg.supportsVision(), cfg.capTools,
+                cfg.capReasoning};
+        String[] capLabels = {"聊天", "视觉（图片理解）", "工具调用", "推理"};
+        for (int i = 0; i < capLabels.length; i++) {
+            final int index = i;
+            basic.addView(switchRow(capLabels[i], null, caps[i],
+                    checked -> caps[index] = checked));
+            if (i < capLabels.length - 1) basic.addView(Ui.divider(this));
+        }
+        basic.addView(fieldLabel("上下文长度"));
+        LinearLayout ctxRow = Ui.row(this);
+        int[] ctxValues = {128000, 200000, 1000000, 0};
+        String[] ctxLabels = {"128K", "200K", "1M", "自定义"};
+        TextView[] ctxViews = new TextView[4];
+        final int[] ctxSel = {cfg.contextLength};
+        int ctxIndex = cfg.contextLength == 128000 ? 0
+                : cfg.contextLength == 200000 ? 1
+                : cfg.contextLength == 1000000 ? 2 : 3;
+        EditText ctxCustom = Ui.input(this, "如 256000",
+                String.valueOf(cfg.contextLength));
+        ctxCustom.setInputType(InputType.TYPE_CLASS_NUMBER);
+        ctxCustom.setVisibility(ctxIndex == 3 ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < 4; i++) {
+            final int index = i;
+            TextView chip = Ui.chip(this, ctxLabels[i], i == ctxIndex);
+            chip.setOnClickListener(v -> {
+                restyleChips(ctxViews, index);
+                ctxCustom.setVisibility(index == 3 ? View.VISIBLE : View.GONE);
+                if (index < 3) ctxSel[0] = ctxValues[index];
+            });
+            ctxViews[i] = chip;
+            LinearLayout.LayoutParams chipP = Ui.lp(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            ctxRow.addView(chip, chipP);
+        }
+        basic.addView(ctxRow, matchWrap());
+        LinearLayout.LayoutParams ccp = matchWrap();
+        ccp.topMargin = Ui.dp(this, 8);
+        basic.addView(ctxCustom, ccp);
+        pages[0] = basic;
+
+        // Advanced
+        LinearLayout advanced = Ui.col(this);
+        EditText override = addField(advanced, "提供商重写（Base URL，可空）",
+                "只对这个模型生效", safe(cfg.baseUrlOverride),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText mHeaders = addField(advanced, "自定义 Headers",
+                "每行一条，如 X-Custom: value", safe(cfg.customHeaders), 0);
+        mHeaders.setSingleLine(false);
+        mHeaders.setMinLines(2);
+        mHeaders.setMaxLines(5);
+        mHeaders.setGravity(Gravity.TOP | Gravity.START);
+        EditText mBody = addField(advanced, "自定义 Body（JSON）",
+                "如 {\"temperature\":0.7}", safe(cfg.customBody), 0);
+        mBody.setSingleLine(false);
+        mBody.setMinLines(2);
+        mBody.setMaxLines(5);
+        mBody.setGravity(Gravity.TOP | Gravity.START);
+        pages[1] = advanced;
+
+        // Built-in tools
+        LinearLayout toolsPage = Ui.col(this);
+        final boolean[] builtinOn = {cfg.builtinTools};
+        toolsPage.addView(switchRow("允许内置工具",
+                "关闭后用这个模型聊天不提供 PyNova 内置工具",
+                cfg.builtinTools, checked -> builtinOn[0] = checked));
+        toolsPage.addView(Ui.divider(this));
+        int enabledTools = 0;
+        for (String[] tool : BuiltinTools.CATALOG) {
+            if (store.builtinToolEnabled(tool[0])) enabledTools++;
+        }
+        TextView toolsNote = Ui.text(this,
+                "共 " + BuiltinTools.CATALOG.length + " 个内置工具，已开启 "
+                        + enabledTools + " 个（在 MCP 服务器页逐个开关）。",
+                13, Ui.MUTED, false);
+        toolsNote.setLineSpacing(0, 1.4f);
+        LinearLayout.LayoutParams tnp = matchWrap();
+        tnp.topMargin = Ui.dp(this, 12);
+        toolsPage.addView(toolsNote, tnp);
+        pages[2] = toolsPage;
+
+        ScrollView pagesScroll = new ScrollView(this);
+        pagesScroll.setVerticalScrollBarEnabled(false);
+        FrameLayout pagesFrame = new FrameLayout(this);
+        for (int i = 0; i < 3; i++) {
+            pages[i].setVisibility(i == 0 ? View.VISIBLE : View.GONE);
+            pagesFrame.addView(pages[i], new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        tabViews[0].setTextColor(Ui.BLUE_DARK);
+        tabViews[0].setBackground(Ui.tabUnderline(this));
+        pagesScroll.addView(pagesFrame);
+        LinearLayout.LayoutParams psp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.min(Ui.dp(this, 380), (int) (getResources().getDisplayMetrics().heightPixels * 0.46f)));
+        psp.topMargin = Ui.dp(this, 8);
+        content.addView(pagesScroll, psp);
+
+        LinearLayout btnRow = Ui.row(this);
+        LinearLayout.LayoutParams brp = matchWrap();
+        brp.topMargin = Ui.dp(this, 16);
+        final android.app.Dialog[] dialogRef = new android.app.Dialog[1];
+        TextView cancel = Ui.button(this, "取消", false);
+        cancel.setOnClickListener(v -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+        });
+        btnRow.addView(cancel, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        btnRow.addView(Ui.spacer(this, 10, 1));
+        TextView saveBtn = Ui.button(this, "保存", true);
+        saveBtn.setOnClickListener(v -> {
+            String body = mBody.getText().toString().trim();
+            if (!body.isEmpty() && !validJsonObject(body)) {
+                Ui.notice(this, "自定义 Body 不是合法 JSON 对象");
+                return;
+            }
+            cfg.displayName = displayName.getText().toString().trim();
+            cfg.type = typeSel[0];
+            cfg.inputModalities = new ArrayList<>(inSel);
+            if (cfg.inputModalities.isEmpty()) cfg.inputModalities.add("text");
+            cfg.outputModalities = new ArrayList<>(outSel);
+            if (cfg.outputModalities.isEmpty()) cfg.outputModalities.add("text");
+            cfg.capChat = caps[0];
+            cfg.capVision = caps[1] || inSel.contains("image");
+            if (cfg.capVision && !cfg.inputModalities.contains("image")) {
+                cfg.inputModalities.add("image");
+            }
+            cfg.normalizeModalities();
+            cfg.capTools = caps[2];
+            cfg.capReasoning = caps[3];
+            if (ctxCustom.getVisibility() == View.VISIBLE) {
+                try {
+                    int v2 = Integer.parseInt(ctxCustom.getText().toString().trim());
+                    if (v2 > 0) ctxSel[0] = v2;
+                } catch (Exception ignored) {
+                }
+            }
+            cfg.contextLength = ctxSel[0];
+            cfg.baseUrlOverride = override.getText().toString().trim();
+            cfg.customHeaders = mHeaders.getText().toString().trim();
+            cfg.customBody = body;
+            cfg.builtinTools = builtinOn[0];
+            workingConfigs.put(model, cfg);
+            renderModelRows();
+            // Persist now, not only on the top 保存: leaving the
+            // page must not revert modality/caps/context edits.
+            if (saveProviderForm()) {
+                Ui.notice(this, "模型设置已保存");
+            } else {
+                Ui.notice(this, "模型设置已更新，点保存生效");
+            }
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+        });
+        btnRow.addView(saveBtn, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        content.addView(btnRow, brp);
+        dialogRef[0] = bottomSheet(content);
+    }
+
+    private TextView fieldLabel(String label) {
+        TextView tv = Ui.text(this, label, 12, Ui.MUTED, true);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = Ui.dp(this, 12);
+        lp.bottomMargin = Ui.dp(this, 6);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private void restyleChips(TextView[] views, int activeIndex) {
+        for (int i = 0; i < views.length; i++) {
+            boolean active = i == activeIndex;
+            views[i].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+            views[i].setTypeface(active
+                    ? android.graphics.Typeface.DEFAULT_BOLD
+                    : android.graphics.Typeface.DEFAULT);
+            views[i].setBackground(active
+                    ? Ui.bg(Ui.BLUE_SOFT, 999, this) : null);
+        }
+    }
+
+    private void addModalityChips(LinearLayout row, java.util.Set<String> selected) {
+        String[][] modalities = {{"text", "文本"}, {"image", "图片"}};
+        for (int i = 0; i < modalities.length; i++) {
+            String key = modalities[i][0];
+            TextView chip = Ui.chip(this, modalities[i][1], selected.contains(key));
+            chip.setOnClickListener(v -> {
+                boolean now = !selected.contains(key);
+                if (now) selected.add(key);
+                else selected.remove(key);
+                chip.setTextColor(now ? Ui.BLUE_DARK : Ui.MUTED);
+                chip.setTypeface(now
+                        ? android.graphics.Typeface.DEFAULT_BOLD
+                        : android.graphics.Typeface.DEFAULT);
+                chip.setBackground(now
+                        ? Ui.bg(Ui.BLUE_SOFT, 999, this) : null);
+            });
+            LinearLayout.LayoutParams chipP = Ui.lp(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            row.addView(chip, chipP);
+        }
+    }
+
+    private static boolean validJsonObject(String raw) {
+        try {
+            new JSONObject(raw);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Validate + persist the provider form. Returns false with a toast. */
+    private boolean saveProviderForm() {
+        String name = fName.getText().toString().trim();
+        String baseUrl = fBaseUrl.getText().toString().trim();
+        String proxy = fProxy.getText().toString().trim();
+        String chatPath = fChatPath.getText().toString().trim();
+        String customBody = fBody.getText().toString().trim();
+        if (name.isEmpty()) {
+            Ui.notice(this, "先填供应商名称");
+            switchProviderTab(0, true);
+            fName.requestFocus();
+            return false;
+        }
+        if (baseUrl.isEmpty()) {
+            Ui.notice(this, "先填 Base URL");
+            switchProviderTab(0, true);
+            fBaseUrl.requestFocus();
+            return false;
+        }
+        if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
+            Ui.notice(this, "Base URL 要以 http:// 或 https:// 开头");
+            switchProviderTab(0, true);
+            fBaseUrl.requestFocus();
+            return false;
+        }
+        if (!proxy.isEmpty() && !validProxy(proxy)) {
+            Ui.notice(this, "代理格式不对，应为 host:port，如 127.0.0.1:7890");
+            switchProviderTab(2, true);
+            fProxy.requestFocus();
+            return false;
+        }
+        if (!customBody.isEmpty() && !validJsonObject(customBody)) {
+            Ui.notice(this, "自定义 Body 不是合法 JSON 对象");
+            switchProviderTab(2, true);
+            fBody.requestFocus();
+            return false;
+        }
+        if (chatPath.isEmpty()) chatPath = protocolDefaultPath(formProtocol);
+        editingProvider.name = name;
+        editingProvider.baseUrl = baseUrl;
+        editingProvider.proxy = proxy;
+        editingProvider.protocol = formProtocol;
+        editingProvider.chatPath = chatPath;
+        editingProvider.enabled = formEnabled;
+        editingProvider.responseApi = formResponseApi;
+        editingProvider.passReasoning = formPassReasoning;
+        editingProvider.customHeaders = fHeaders.getText().toString().trim();
+        editingProvider.customBody = customBody;
+        editingProvider.models = new ArrayList<>(workingModels);
+        editingProvider.modelConfigs = new java.util.LinkedHashMap<>();
+        java.util.Set<String> workingSet =
+                new java.util.HashSet<>(workingModels);
+        for (java.util.Map.Entry<String, AiStore.ModelConfig> e
+                : workingConfigs.entrySet()) {
+            if (workingSet.contains(e.getKey())) {
+                editingProvider.modelConfigs.put(e.getKey(), e.getValue().copy());
+            }
+        }
+        String keyInput = fApiKey.getText().toString().trim();
+        String keyArg = pendingClearKey ? "" : (keyInput.isEmpty() ? null : keyInput);
+        store.saveProvider(editingProvider, keyArg);
+        if (safe(editingProvider.id).isEmpty()) {
+            for (Provider p : store.providers()) {
+                if (name.equals(safe(p.name)) && baseUrl.equals(safe(p.baseUrl))) {
+                    editingProvider = p;
+                }
+            }
+        }
+        providerIsNew = safe(editingProvider.id).isEmpty();
+        pageId = safe(editingProvider.id);
+        providerHasKey = !apiKeyOf(editingProvider).isEmpty();
+        pendingClearKey = false;
+        fApiKey.setText(apiKeyOf(editingProvider));
+        refreshKeyRow();
+        if (deleteProviderBtn != null && !providerIsNew) {
+            deleteProviderBtn.setVisibility(View.VISIBLE);
+        }
+        titleView.setText(safe(editingProvider.name));
+        // A default model that is no longer in this provider's list
+        // (deleted by hand) must not linger and 404 on send: switch
+        // to the first remaining model and say so.
+        if (!providerIsNew
+                && safe(editingProvider.id).equals(
+                        safe(store.defaultProviderId()))) {
+            String def = safe(store.defaultModel()).trim();
+            if (!def.isEmpty() && !workingModels.contains(def)) {
+                String first = workingModels.isEmpty()
+                        ? "" : workingModels.get(0);
+                store.setDefault(editingProvider.id, first);
+                if (!first.isEmpty()) {
+                    Ui.notice(this, "原默认模型已不在列表，已自动切换到 "
+                            + first);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean validProxy(String proxy) {
+        String p = proxy.trim();
+        int scheme = p.indexOf("://");
+        if (scheme >= 0) p = p.substring(scheme + 3);
+        int colon = p.lastIndexOf(':');
+        if (colon <= 0 || colon == p.length() - 1) return false;
+        try {
+            int port = Integer.parseInt(p.substring(colon + 1).trim());
+            return port > 0 && port <= 65535;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private String modelForClient() {
+        if (!providerIsNew
+                && safe(editingProvider.id).equals(safe(store.defaultProviderId()))
+                && !safe(store.defaultModel()).isEmpty()) {
+            return store.defaultModel();
+        }
+        return workingModels.isEmpty() ? "" : workingModels.get(0);
+    }
+
+    private void testProvider() {
+        if (busy) return;
+        if (!saveProviderForm()) return;
+        busy = true;
+        Ui.notice(this, "正在测试连接…");
+        final Provider provider = editingProvider;
+        final String model = modelForClient();
+        exec.execute(() -> {
+            try {
+                List<String> models = new AiClient(store, provider, model).fetchModels();
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    StringBuilder msg = new StringBuilder("接口可用，有 ")
+                            .append(models.size())
+                            .append(" 个可用模型，在模型页点「添加新模型」勾选添加；已添加的模型不会被刷新覆盖。");
+                    if (safe(store.defaultModel()).isEmpty()) {
+                        msg.append("还没选默认模型，在模型页长按任意模型设为默认。");
+                    }
+                    Ui.showInfoDialog(this, "连接成功", msg.toString());
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    Ui.showInfoDialog(this, "连接失败",
+                            AiClient.friendlyError(e));
+                });
+            }
+        });
+    }
+
+    private void setDefaultModel(String model) {
+        formEnabled = true;
+        if (!saveProviderForm()) return;
+        store.setDefault(editingProvider.id, model);
+        Ui.notice(this, "默认模型：" + safe(editingProvider.name) + " / " + model);
+        renderModelRows();
+    }
+
+
+    // ---------- Assistants ----------
+
+    private void buildAssistants() {
+        setTopAdd("新建助手", () -> show("assistant", ""));
+        List<Assistant> assistants = store.assistants();
+        String currentId = safe(store.currentAssistantId());
+        if (assistants.isEmpty()) {
+            list.addView(Ui.emptyState(this, R.drawable.ic_book, "还没有助手",
+                    "新建一个助手，写好系统提示词就能用。"));
+            list.addView(spacerH(10));
+        } else {
+            for (Assistant a : assistants) {
+                list.addView(assistantRow(a, safe(a.id).equals(currentId)));
+            }
+        }
+        TextView note = Ui.text(this, "点卡片设为当前助手，点右侧图标编辑名称与系统提示词。",
+                12, Ui.MUTED, false);
+        LinearLayout.LayoutParams np = matchWrap();
+        np.topMargin = Ui.dp(this, 12);
+        np.leftMargin = Ui.dp(this, 4);
+        list.addView(note, np);
+    }
+
+    private View assistantRow(Assistant a, boolean isCurrent) {
+        LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.flatBg(this));
+        Ui.addRipple(box, 0);
+        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setClickable(true);
+        box.addView(tile(R.drawable.ic_book), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(Ui.spacer(this, 10, 1));
+        LinearLayout texts = Ui.col(this);
+        LinearLayout nameRow = Ui.row(this);
+        TextView name = Ui.text(this, safe(a.name), 15, Ui.TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nameRow.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (isCurrent) {
+            nameRow.addView(tagView("当前", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+            nameRow.addView(Ui.spacer(this, 6, 1));
+        }
+        if (a.builtin) nameRow.addView(tagView("内置", Ui.TRACK, Ui.MUTED));
+        texts.addView(nameRow);
+        TextView sub = Ui.text(this, summary(a.systemPrompt, 56), 13, Ui.MUTED, false);
+        sub.setMaxLines(2);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setLineSpacing(0, 1.35f);
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 4);
+        texts.addView(sub, sp);
+        box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (isCurrent) {
+            ImageView check = new ImageView(this);
+            check.setImageResource(R.drawable.ic_check);
+            check.setColorFilter(Ui.BLUE);
+            int pad = Ui.dp(this, 7);
+            check.setPadding(pad, pad, pad, pad);
+            box.addView(check, Ui.lp(Ui.dp(this, 34), Ui.dp(this, 34)));
+        }
+        ImageView edit = Ui.iconBtn(this, R.drawable.ic_edit, "编辑助手");
+        edit.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        edit.setOnClickListener(v -> show("assistant", safe(a.id)));
+        box.addView(edit);
+        box.setOnClickListener(v -> {
+            store.setCurrentAssistantId(a.id);
+            Ui.notice(this, "当前助手：" + safe(a.name));
+            show("assistants", "");
+        });
+        box.setOnLongClickListener(v -> {
+            List<Ui.MenuItem> items = new ArrayList<>();
+            items.add(new Ui.MenuItem(R.drawable.ic_check, "设为当前助手", () -> {
+                store.setCurrentAssistantId(a.id);
+                show("assistants", "");
+            }));
+            items.add(new Ui.MenuItem(R.drawable.ic_edit, "编辑",
+                    () -> show("assistant", safe(a.id))));
+            items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除助手", true,
+                    () -> confirmDeleteAssistant(a, () -> show("assistants", ""))));
+            Ui.showMenu(this, v, safe(a.name), items, false);
+            return true;
+        });
+        Ui.pressable(box);
+        LinearLayout.LayoutParams lp = matchWrap();
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private void confirmDeleteAssistant(Assistant a, Runnable after) {
+        boolean isCurrent = safe(a.id).equals(safe(store.currentAssistantId()));
+        confirm("删除助手",
+                (a.builtin ? "这是内置助手，删除后不会自动恢复。" : "")
+                        + "删除「" + safe(a.name) + "」？"
+                        + (isCurrent ? "它当前正在使用，删除后需要重新选择助手。" : ""),
+                "删除", true, () -> {
+                    store.deleteAssistant(a.id);
+                    Ui.notice(this, "已删除助手");
+                    after.run();
+                });
+    }
+
+    private void buildAssistantEdit() {
+        Assistant found = pageId.isEmpty() ? null : store.assistant(pageId);
+        assistantIsNew = found == null;
+        editingAssistant = assistantIsNew ? new Assistant() : found;
+        if (assistantIsNew) {
+            editingAssistant.name = "";
+            editingAssistant.systemPrompt = "";
+            editingAssistant.builtin = false;
+        }
+        titleView.setText(assistantIsNew ? "新建助手" : safe(editingAssistant.name));
+        subtitleView.setText(editingAssistant.builtin
+                ? "内置助手 · 提示词可改，名称不可改" : "名称与系统提示词");
+
+        LinearLayout box = group();
+        aName = addField(box, "名称", "如 Python 老师 / 代码审查",
+                safe(editingAssistant.name), 0);
+        if (editingAssistant.builtin) {
+            aName.setEnabled(false);
+            aName.setTextColor(Ui.MUTED);
+        }
+        TextView promptLabel = Ui.text(this, "系统提示词", 12, Ui.MUTED, true);
+        LinearLayout.LayoutParams plp = matchWrap();
+        plp.topMargin = Ui.dp(this, 12);
+        plp.bottomMargin = Ui.dp(this, 6);
+        box.addView(promptLabel, plp);
+        aPrompt = Ui.input(this, "你是一个耐心的 Python 老师，回答简洁，先给结论再给代码…",
+                safe(editingAssistant.systemPrompt));
+        aPrompt.setSingleLine(false);
+        aPrompt.setMinLines(8);
+        aPrompt.setMaxLines(16);
+        aPrompt.setGravity(Gravity.TOP | Gravity.START);
+        aPrompt.setLineSpacing(0, 1.4f);
+        aPrompt.setSelection(aPrompt.getText().length());
+        box.addView(aPrompt, matchWrap());
+        list.addView(box);
+
+        TextView save = Ui.button(this, "保存助手", true);
+        save.setOnClickListener(v -> {
+            if (saveAssistantForm()) {
+                Ui.notice(this, "已保存");
+                show("assistants", "");
+            }
+        });
+        list.addView(save, matchWrap());
+
+        if (!assistantIsNew) {
+            boolean isCurrent = safe(editingAssistant.id)
+                    .equals(safe(store.currentAssistantId()));
+            if (!isCurrent) {
+                TextView setCurrent = Ui.button(this, "设为当前助手", false);
+                setCurrent.setOnClickListener(v -> {
+                    if (!saveAssistantForm()) return;
+                    store.setCurrentAssistantId(editingAssistant.id);
+                    Ui.notice(this, "当前助手：" + safe(editingAssistant.name));
+                    show("assistants", "");
+                });
+                LinearLayout.LayoutParams scp = matchWrap();
+                scp.topMargin = Ui.dp(this, 12);
+                list.addView(setCurrent, scp);
+            }
+            TextView delete = dangerButton("删除助手");
+            delete.setOnClickListener(v ->
+                    confirmDeleteAssistant(editingAssistant, () -> show("assistants", "")));
+            LinearLayout.LayoutParams dp = matchWrap();
+            dp.topMargin = Ui.dp(this, 12);
+            list.addView(delete, dp);
+        }
+    }
+
+    private boolean saveAssistantForm() {
+        String name = aName.getText().toString().trim();
+        String prompt = aPrompt.getText().toString().trim();
+        if (name.isEmpty()) {
+            Ui.notice(this, "先填助手名称");
+            aName.requestFocus();
+            return false;
+        }
+        if (prompt.isEmpty()) {
+            Ui.notice(this, "先写系统提示词");
+            aPrompt.requestFocus();
+            return false;
+        }
+        editingAssistant.name = name;
+        editingAssistant.systemPrompt = prompt;
+        store.saveAssistant(editingAssistant);
+        if (safe(editingAssistant.id).isEmpty()) {
+            for (Assistant a : store.assistants()) {
+                if (name.equals(safe(a.name)) && prompt.equals(safe(a.systemPrompt))) {
+                    editingAssistant = a;
+                }
+            }
+        }
+        assistantIsNew = safe(editingAssistant.id).isEmpty();
+        pageId = safe(editingAssistant.id);
+        return true;
+    }
+
+    // ---------- MCP servers ----------
+
+    private int mcpTab = 0;
+
+    private void buildMcpList() {
+        // Top capsule tabs: 全部 / 内置工具 / 外部服务器
+        LinearLayout tabBar = Ui.row(this);
+        tabBar.setBackground(Ui.flatBg(this));
+        tabBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        String[] tabNames = {"全部", "内置工具", "外部服务器"};
+        TextView[] tabViews = new TextView[3];
+        for (int i = 0; i < 3; i++) {
+            final int index = i;
+            TextView tab = Ui.text(this, tabNames[i], 14, Ui.MUTED, true);
+            tab.setGravity(Gravity.CENTER);
+            tab.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            tab.setMinHeight(Ui.dp(this, 40));
+            tab.setGravity(Gravity.CENTER);
+            tab.setClickable(true);
+            boolean active = i == mcpTab;
+            tab.setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+            tab.setBackground(active ? Ui.tabUnderline(this) : null);
+            tab.setOnClickListener(v -> {
+                mcpTab = index;
+                show("mcp", "");
+            });
+            tabViews[i] = tab;
+            tabBar.addView(tab, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        LinearLayout.LayoutParams tabP = matchWrap();
+        tabP.bottomMargin = Ui.dp(this, 8);
+        list.addView(tabBar, tabP);
+
+        if (mcpTab != 2) list.addView(builtinToolsSummaryRow());
+        if (mcpTab != 1) {
+            List<McpServer> servers = store.mcpServers();
+            if (servers.isEmpty()) {
+                list.addView(Ui.emptyState(this, R.drawable.ic_terminal,
+                        "还没有外部服务器",
+                        "添加一个 HTTP MCP 服务器，助手就能调用它提供的工具。"));
+                list.addView(spacerH(10));
+            } else {
+                for (McpServer s : servers) list.addView(mcpRow(s));
+            }
+        }
+        TextView add = Ui.button(this, "＋ 添加 MCP 服务器", true);
+        add.setOnClickListener(v -> show("mcpEdit", ""));
+        LinearLayout.LayoutParams ap = matchWrap();
+        ap.topMargin = Ui.dp(this, 4);
+        list.addView(add, ap);
+        list.addView(spacerH(24));
+    }
+
+    /** Collapsed entry row: icon, name, capability tags, dots menu. */
+    private View builtinToolsSummaryRow() {
+        int total = BuiltinTools.CATALOG.length;
+        int enabled = 0;
+        for (String[] tool : BuiltinTools.CATALOG) {
+            if (store.builtinToolEnabled(tool[0])) enabled++;
+        }
+        LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.flatBg(this));
+        Ui.addRipple(box, 0);
+        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setClickable(true);
+        box.addView(tile(R.drawable.ic_code), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(Ui.spacer(this, 10, 1));
+        LinearLayout texts = Ui.col(this);
+        texts.addView(Ui.text(this, "内置工具", 15, Ui.TEXT, true));
+        LinearLayout tagRow = Ui.row(this);
+        LinearLayout.LayoutParams tagP = matchWrap();
+        tagP.topMargin = Ui.dp(this, 6);
+        tagRow.addView(tagView(total + " 个工具", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        tagRow.addView(Ui.spacer(this, 5, 1));
+        tagRow.addView(tagView("已开启 " + enabled, Ui.TRACK, Ui.MUTED));
+        tagRow.addView(Ui.spacer(this, 5, 1));
+        tagRow.addView(tagView("文件·终端·Pip", Ui.TRACK, Ui.MUTED));
+        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
+        tagScroll.addView(tagRow);
+        texts.addView(tagScroll, tagP);
+        box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "内置工具操作");
+        dots.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        dots.setOnClickListener(v -> {
+            List<Ui.MenuItem> items = new ArrayList<>();
+            items.add(new Ui.MenuItem(R.drawable.ic_layers, "查看与开关",
+                    () -> show("builtinTools", "")));
+            items.add(new Ui.MenuItem(R.drawable.ic_lock, "工具权限",
+                    () -> show("permissions", "")));
+            items.add(new Ui.MenuItem(R.drawable.ic_history, "调用记录",
+                    () -> show("toollog", "")));
+            Ui.showMenu(this, v, "内置工具", items, false);
+        });
+        box.addView(dots);
+        box.setOnClickListener(v -> show("builtinTools", ""));
+        Ui.pressable(box);
+        LinearLayout.LayoutParams lp = matchWrap();
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private void buildBuiltinTools() {
+        list.addView(builtinToolsGroup());
+    }
+
+    private View builtinToolsGroup() {
+        LinearLayout box = Ui.col(this);
+        box.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.bottomMargin = Ui.dp(this, 8);
+        box.setLayoutParams(lp);
+        LinearLayout head = Ui.row(this);
+        head.addView(tile(R.drawable.ic_code), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        head.addView(Ui.spacer(this, 10, 1));
+        LinearLayout texts = Ui.col(this);
+        texts.addView(Ui.text(this, "内置工具", 15, Ui.TEXT, true));
+        TextView sub = Ui.text(this, "开关控制是否提供给模型，关闭的工具不会被调用",
+                12, Ui.MUTED, false);
+        sub.setLineSpacing(0, 1.35f);
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 2);
+        texts.addView(sub, sp);
+        head.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        box.addView(head);
+        for (int i = 0; i < BuiltinTools.CATALOG.length; i++) {
+            String[] tool = BuiltinTools.CATALOG[i];
+            if (i > 0) {
+                View divider = Ui.divider(this);
+                LinearLayout.LayoutParams dp = Ui.lp(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1)));
+                dp.topMargin = Ui.dp(this, 10);
+                box.addView(divider, dp);
+            }
+            LinearLayout row = Ui.row(this);
+            LinearLayout.LayoutParams rp = matchWrap();
+            rp.topMargin = Ui.dp(this, 10);
+            LinearLayout block = Ui.col(this);
+            TextView name = Ui.text(this, tool[1] + " · " + tool[0],
+                    13, Ui.BLUE_DARK, true);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            block.addView(name);
+            TextView desc = Ui.text(this, tool[2], 13, Ui.MUTED, false);
+            desc.setLineSpacing(0, 1.35f);
+            LinearLayout.LayoutParams dsp = matchWrap();
+            dsp.topMargin = Ui.dp(this, 4);
+            block.addView(desc, dsp);
+            row.addView(block, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            row.addView(Ui.spacer(this, 10, 1));
+            Switch sw = styledSwitch(store.builtinToolEnabled(tool[0]),
+                    checked -> store.setBuiltinToolEnabled(tool[0], checked));
+            row.addView(sw);
+            box.addView(row, rp);
+        }
+        return box;
+    }
+
+    private View mcpRow(McpServer s) {
+        LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.flatBg(this));
+        Ui.addRipple(box, 0);
+        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setClickable(true);
+        box.addView(tile(R.drawable.ic_terminal), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(Ui.spacer(this, 10, 1));
+        LinearLayout texts = Ui.col(this);
+        TextView name = Ui.text(this, safe(s.name), 15, Ui.TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(name);
+        LinearLayout tagRow = Ui.row(this);
+        LinearLayout.LayoutParams tagP = matchWrap();
+        tagP.topMargin = Ui.dp(this, 6);
+        tagRow.addView(tagView("HTTP MCP", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        if (s.toolCount >= 0) {
+            tagRow.addView(Ui.spacer(this, 5, 1));
+            tagRow.addView(tagView(s.toolCount + " 个工具", Ui.TRACK, Ui.MUTED));
+        }
+        if (s.lastStatus != null && !s.lastStatus.isEmpty()) {
+            tagRow.addView(Ui.spacer(this, 5, 1));
+            boolean okStatus = s.lastStatus.contains("成功");
+            tagRow.addView(tagView(s.lastStatus,
+                    okStatus ? Ui.BLUE_SOFT : Ui.RED_SOFT,
+                    okStatus ? Ui.BLUE_DARK : Ui.RED));
+        }
+        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
+        tagScroll.addView(tagRow);
+        texts.addView(tagScroll, tagP);
+        TextView sub = Ui.text(this, safe(s.url), 12, Ui.MUTED, false);
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 4);
+        texts.addView(sub, sp);
+        box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Switch sw = styledSwitch(s.enabled, checked -> {
+            s.enabled = checked;
+            store.saveMcpServer(s);
+            Ui.notice(this, safe(s.name) + (checked ? " 已启用" : " 已停用"));
+        });
+        box.addView(sw);
+        ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "服务器操作");
+        dots.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        dots.setOnClickListener(v -> showMcpMenu(v, s));
+        box.addView(dots);
+        box.setOnClickListener(v -> show("mcpEdit", safe(s.id)));
+        box.setOnLongClickListener(v -> {
+            showMcpMenu(v, s);
+            return true;
+        });
+        Ui.pressable(box);
+        LinearLayout.LayoutParams lp = matchWrap();
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private void showMcpMenu(View anchor, McpServer s) {
+        List<Ui.MenuItem> items = new ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_edit, "编辑",
+                () -> show("mcpEdit", safe(s.id))));
+        items.add(new Ui.MenuItem(R.drawable.ic_check, "测试连接",
+                () -> testMcp(s)));
+        items.add(new Ui.MenuItem(R.drawable.ic_layers, "查看工具列表",
+                () -> showMcpTools(s)));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除服务器", true,
+                () -> confirmDeleteMcp(s, () -> show("mcp", ""))));
+        Ui.showMenu(this, anchor, safe(s.name), items, false);
+    }
+
+    private void confirmDeleteMcp(McpServer s, Runnable after) {
+        confirm("删除 MCP 服务器", "删除「" + safe(s.name) + "」？助手将不能再调用它的工具。",
+                "删除", true, () -> {
+                    store.deleteMcpServer(s.id);
+                    Ui.notice(this, "已删除服务器");
+                    after.run();
+                });
+    }
+
+    private void buildMcpEdit() {
+        McpServer found = null;
+        if (!pageId.isEmpty()) {
+            for (McpServer s : store.mcpServers()) {
+                if (pageId.equals(safe(s.id))) found = s;
+            }
+        }
+        mcpIsNew = found == null;
+        editingMcp = mcpIsNew ? new McpServer() : found;
+        if (mcpIsNew) {
+            editingMcp.name = "";
+            editingMcp.url = "";
+            editingMcp.authHeader = "";
+            editingMcp.enabled = true;
+        }
+        mcpFormEnabled = editingMcp.enabled;
+        titleView.setText(mcpIsNew ? "添加 MCP 服务器" : safe(editingMcp.name));
+        subtitleView.setText("HTTP MCP · 配置只存本机");
+
+        LinearLayout box = group();
+        box.addView(switchRow("启用这个服务器", "停用后助手不会调用它的工具",
+                mcpFormEnabled, checked -> mcpFormEnabled = checked));
+        mName = addField(box, "名称", "如 文件工具 / 搜索服务", safe(editingMcp.name), 0);
+        mUrl = addField(box, "HTTP URL", "如 https://example.com/mcp",
+                safe(editingMcp.url),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        TextView authLabel = Ui.text(this, "鉴权头（可选）", 12, Ui.MUTED, true);
+        LinearLayout.LayoutParams alp = matchWrap();
+        alp.topMargin = Ui.dp(this, 12);
+        alp.bottomMargin = Ui.dp(this, 6);
+        box.addView(authLabel, alp);
+        LinearLayout authRow = Ui.row(this);
+        mAuth = Ui.input(this, "如 Authorization: Bearer …", safe(editingMcp.authHeader));
+        mAuth.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        authRow.addView(mAuth, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView showAuth = Ui.textBtn(this, "显示", "显示或隐藏鉴权头");
+        showAuth.setTextColor(Ui.BLUE_DARK);
+        showAuth.setOnClickListener(v -> {
+            boolean showing = (mAuth.getInputType() & InputType.TYPE_MASK_VARIATION)
+                    == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            int sel = mAuth.getSelectionStart();
+            mAuth.setInputType(InputType.TYPE_CLASS_TEXT | (showing
+                    ? InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    : InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD));
+            mAuth.setTypeface(Typeface.DEFAULT);
+            if (sel >= 0) mAuth.setSelection(Math.min(sel, mAuth.getText().length()));
+            showAuth.setText(showing ? "显示" : "隐藏");
+        });
+        authRow.addView(showAuth);
+        box.addView(authRow, matchWrap());
+        list.addView(box);
+
+        TextView save = Ui.button(this, "保存服务器", true);
+        save.setOnClickListener(v -> saveMcpWithConnectionCheck());
+        list.addView(save, matchWrap());
+
+        list.addView(sectionHeader("操作", null, null));
+        TextView test = Ui.button(this, "测试连接", false);
+        test.setOnClickListener(v -> {
+            McpServer probe = mcpFromForm();
+            if (probe != null) testMcp(probe);
+        });
+        list.addView(test, matchWrap());
+        TextView tools = Ui.button(this, "查看工具列表", false);
+        tools.setOnClickListener(v -> {
+            McpServer probe = mcpFromForm();
+            if (probe != null) showMcpTools(probe);
+        });
+        LinearLayout.LayoutParams tp = matchWrap();
+        tp.topMargin = Ui.dp(this, 12);
+        list.addView(tools, tp);
+        if (!mcpIsNew) {
+            TextView delete = dangerButton("删除服务器");
+            delete.setOnClickListener(v ->
+                    confirmDeleteMcp(editingMcp, () -> show("mcp", "")));
+            LinearLayout.LayoutParams dp = matchWrap();
+            dp.topMargin = Ui.dp(this, 12);
+            list.addView(delete, dp);
+        }
+    }
+
+    /** Validate the MCP form into a detached server object, or null. */
+    private McpServer mcpFromForm() {
+        String name = mName.getText().toString().trim();
+        String url = mUrl.getText().toString().trim();
+        if (name.isEmpty()) {
+            Ui.notice(this, "先填服务器名称");
+            mName.requestFocus();
+            return null;
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            Ui.notice(this, "URL 要以 http:// 或 https:// 开头");
+            mUrl.requestFocus();
+            return null;
+        }
+        McpServer s = new McpServer();
+        s.id = editingMcp.id;
+        s.name = name;
+        s.url = url;
+        s.authHeader = mAuth.getText().toString().trim();
+        s.enabled = mcpFormEnabled;
+        return s;
+    }
+
+    private boolean saveMcpForm() {
+        McpServer s = mcpFromForm();
+        if (s == null) return false;
+        editingMcp.name = s.name;
+        editingMcp.url = s.url;
+        editingMcp.authHeader = s.authHeader;
+        editingMcp.enabled = s.enabled;
+        store.saveMcpServer(editingMcp);
+        if (safe(editingMcp.id).isEmpty()) {
+            for (McpServer saved : store.mcpServers()) {
+                if (s.name.equals(safe(saved.name)) && s.url.equals(safe(saved.url))) {
+                    editingMcp = saved;
+                }
+            }
+        }
+        mcpIsNew = safe(editingMcp.id).isEmpty();
+        pageId = safe(editingMcp.id);
+        return true;
+    }
+
+    /**
+     * Adding/editing an external MCP server first proves the connection:
+     * success saves with the tool count shown; failure names the reason
+     * and only saves if the user explicitly chooses to keep it anyway.
+     */
+    private void saveMcpWithConnectionCheck() {
+        if (busy) return;
+        McpServer probe = mcpFromForm();
+        if (probe == null) return;
+        busy = true;
+        Ui.notice(this, "正在连接 " + safe(probe.name) + " 验证…");
+        exec.execute(() -> {
+            try {
+                List<String[]> tools = mcpTools(probe);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    persistMcp(probe, tools.size(), "连接成功");
+                    Ui.notice(this, "连接成功 · " + tools.size() + " 个工具，已保存");
+                    show("mcp", "");
+                });
+            } catch (Exception e) {
+                String reason = AiClient.friendlyError(e);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    confirm("连接失败",
+                            reason + "\n\n仍要保存吗？保存后助手调用时"
+                                    + "会再次尝试连接。",
+                            "仍要保存", false, () -> {
+                                persistMcp(probe, -1, "连接失败");
+                                Ui.notice(this, "已保存（未连接成功）");
+                                show("mcp", "");
+                            });
+                });
+            }
+        });
+    }
+
+    private void persistMcp(McpServer probe, int toolCount, String status) {
+        editingMcp.name = probe.name;
+        editingMcp.url = probe.url;
+        editingMcp.authHeader = probe.authHeader;
+        editingMcp.enabled = probe.enabled;
+        editingMcp.toolCount = toolCount;
+        editingMcp.lastStatus = status;
+        store.saveMcpServer(editingMcp);
+        if (safe(editingMcp.id).isEmpty()) {
+            for (McpServer saved : store.mcpServers()) {
+                if (probe.name.equals(safe(saved.name))
+                        && probe.url.equals(safe(saved.url))) {
+                    editingMcp = saved;
+                }
+            }
+        }
+        mcpIsNew = safe(editingMcp.id).isEmpty();
+        pageId = safe(editingMcp.id);
+    }
+
+    /** Record a connection verdict on an already-saved server. */
+    private void recordMcpStatus(McpServer server, int toolCount, String status) {
+        if (server == null || safe(server.id).isEmpty()) return;
+        for (McpServer saved : store.mcpServers()) {
+            if (safe(server.id).equals(safe(saved.id))) {
+                saved.toolCount = toolCount;
+                saved.lastStatus = status;
+                store.saveMcpServer(saved);
+                return;
+            }
+        }
+    }
+
+    private void testMcp(McpServer server) {
+        if (busy) return;
+        busy = true;
+        Ui.notice(this, "正在连接 " + safe(server.name) + "…");
+        exec.execute(() -> {
+            try {
+                List<String[]> tools = mcpTools(server);
+                StringBuilder summary = new StringBuilder("连接成功，共 ")
+                        .append(tools.size()).append(" 个工具");
+                if (!tools.isEmpty()) {
+                    summary.append("：");
+                    int showCount = Math.min(tools.size(), 8);
+                    for (int i = 0; i < showCount; i++) {
+                        if (i > 0) summary.append("、");
+                        summary.append(tools.get(i)[0]);
+                    }
+                    if (tools.size() > showCount) summary.append(" 等");
+                }
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    recordMcpStatus(server, tools.size(), "连接成功");
+                    Ui.showInfoDialog(this, "连接成功", summary.toString());
+                });
+            } catch (Exception e) {
+                String reason = AiClient.friendlyError(e);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    recordMcpStatus(server, -1, "连接失败");
+                    Ui.showInfoDialog(this, "连接失败", reason);
+                });
+            }
+        });
+    }
+
+    private void showMcpTools(McpServer server) {
+        if (busy) return;
+        busy = true;
+        Ui.notice(this, "正在拉取工具列表…");
+        exec.execute(() -> {
+            try {
+                List<String[]> tools = mcpTools(server);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    recordMcpStatus(server, tools.size(), "连接成功");
+                    showToolsDialog(server, tools);
+                });
+            } catch (Exception e) {
+                String reason = AiClient.friendlyError(e);
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    recordMcpStatus(server, -1, "连接失败");
+                    Ui.showInfoDialog(this, "拉取工具失败", reason);
+                });
+            }
+        });
+    }
+
+    private void showToolsDialog(McpServer server, List<String[]> tools) {
+        if (tools.isEmpty()) {
+            Ui.showInfoDialog(this, safe(server.name),
+                    "服务器没有返回任何工具。");
+            return;
+        }
+        LinearLayout content = Ui.col(this);
+        for (int i = 0; i < tools.size(); i++) {
+            String[] tool = tools.get(i);
+            TextView name = Ui.text(this, tool[0], 14, Ui.TEXT, true);
+            name.setTypeface(Typeface.MONOSPACE);
+            LinearLayout.LayoutParams np = matchWrap();
+            if (i > 0) np.topMargin = Ui.dp(this, 12);
+            content.addView(name, np);
+            if (tool[1] != null && !tool[1].isEmpty()) {
+                TextView desc = Ui.text(this, tool[1], 13, Ui.MUTED, false);
+                desc.setLineSpacing(0, 1.4f);
+                LinearLayout.LayoutParams dp = matchWrap();
+                dp.topMargin = Ui.dp(this, 4);
+                content.addView(desc, dp);
+            }
+        }
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setVerticalScrollBarEnabled(false);
+        scrollView.addView(content);
+        int height = tools.size() > 5
+                ? Math.min(Ui.dp(this, 380), (int) (getResources().getDisplayMetrics().heightPixels * 0.46f)) : ViewGroup.LayoutParams.WRAP_CONTENT;
+        scrollView.setLayoutParams(Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, height));
+        Ui.showDialog(this, safe(server.name) + " · " + tools.size() + " 个工具",
+                null, scrollView, new String[]{"知道了"}, null,
+                new Ui.DialogButton[]{null});
+    }
+
+    // ---------- McpClient ----------
+
+    private String mcpTestSummary(McpServer server) throws Exception {
+        return new McpClient(server).testConnection();
+    }
+
+    /** Tool list as {name, description} pairs (prefix stripped). */
+    private List<String[]> mcpTools(McpServer server) throws Exception {
+        JSONArray tools = new McpClient(server).listTools();
+        List<String[]> out = new ArrayList<>();
+        for (int i = 0; i < tools.length(); i++) {
+            JSONObject entry = tools.optJSONObject(i);
+            JSONObject fn = entry == null ? null : entry.optJSONObject("function");
+            if (fn == null) continue;
+            String prefixed = fn.optString("name", "");
+            String[] split = McpClient.splitToolName(prefixed);
+            String name = split != null ? split[1] : prefixed;
+            String desc = fn.optString("description", "");
+            // McpClient prefixes descriptions with "[server name] ".
+            if (desc.startsWith("[")) {
+                int close = desc.indexOf("] ");
+                if (close > 0) desc = desc.substring(close + 2);
+            }
+            if (desc.equals(name)) desc = "";
+            out.add(new String[]{name.isEmpty() ? "工具" : name, desc});
+        }
+        return out;
+    }
+}

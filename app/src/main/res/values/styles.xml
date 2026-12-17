@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.YuPy" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F4F6F9</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">#2F7CF6</item>
+        <item name="android:textColorHighlight">#8C7FB2FF</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowAnimationStyle">@style/AnimYuPy</item>
+    </style>
+    <style name="AnimYuPy">
+        <item name="android:activityOpenEnterAnimation">@anim/enter</item>
+        <item name="android:activityOpenExitAnimation">@anim/exit</item>
+        <item name="android:activityCloseEnterAnimation">@anim/enter_back</item>
+        <item name="android:activityCloseExitAnimation">@anim/exit_back</item>
+    </style>
+    <style name="Theme.YuPy.Sheet" parent="@style/Theme.YuPy">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@style/AnimSheet</item>
+    </style>
+    <style name="AnimSheet">
+        <item name="android:activityOpenEnterAnimation">@anim/sheet_enter</item>
+        <item name="android:activityOpenExitAnimation">@anim/exit</item>
+        <item name="android:activityCloseEnterAnimation">@anim/enter_back</item>
+        <item name="android:activityCloseExitAnimation">@anim/sheet_exit</item>
+    </style>
+</resources>

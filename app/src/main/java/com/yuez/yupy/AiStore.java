@@ -1,0 +1,2200 @@
+package com.yuez.yupy;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/**
+ * Local persistence for the AI subsystem: providers, assistants, MCP
+ * servers, conversations and daily token usage.
+ *
+ * Everything lives in the existing "yupy" SharedPreferences file under
+ * ai2_* keys as JSON. API keys are stored AES-GCM encrypted with the
+ * same AndroidKeyStore key Prefs uses (alias "yupy_ai_key", stored
+ * form "base64(iv):base64(ciphertext)"), one entry per provider.
+ * Prefs' public behaviour is untouched; on first use the legacy
+ * Prefs aiBaseUrl/aiModel/aiApiKey values are migrated into a provider
+ * (the matching preset, or the custom gateway) plus the default model.
+ * The legacy values are left in place for rollback.
+ */
+public final class AiStore {
+
+    /** Per-model configuration (capabilities etc.), keyed by model id
+     *  in Provider.modelConfigs. Absent entry = inferred defaults. */
+    public static final class ModelConfig {
+        public String displayName = "";
+        public String type = "chat"; // chat / embedding / image
+        public List<String> inputModalities = new ArrayList<>();
+        public List<String> outputModalities = new ArrayList<>();
+        public boolean capChat = true;
+        public boolean capVision = false;
+        public boolean capTools = true;
+        public boolean capReasoning = false;
+        public int contextLength = 1000000;
+        /** Provider rewrite: base URL override for this model only. */
+        public String baseUrlOverride = "";
+        public String customHeaders = "";
+        public String customBody = "";
+        public boolean builtinTools = true;
+
+        /** Single vision verdict: the capability switch OR an image
+         *  input modality both mean images can be sent. The two
+         *  settings used to disagree (modalities on, switch off)
+         *  and sending was blocked despite the user's setting. */
+        public boolean supportsVision() {
+            return capVision || (inputModalities != null
+                    && inputModalities.contains("image"));
+        }
+
+        /** Keep switch and modalities in agreement; drop the
+         *  removed audio/video modalities. */
+        public void normalizeModalities() {
+            if (inputModalities == null) inputModalities = new ArrayList<>();
+            if (outputModalities == null) outputModalities = new ArrayList<>();
+            inputModalities.removeIf(m -> !"text".equals(m)
+                    && !"image".equals(m));
+            outputModalities.removeIf(m -> !"text".equals(m)
+                    && !"image".equals(m));
+            if (inputModalities.isEmpty()) inputModalities.add("text");
+            if (outputModalities.isEmpty()) outputModalities.add("text");
+            if (supportsVision()) {
+                capVision = true;
+                if (!inputModalities.contains("image")) {
+                    inputModalities.add("image");
+                }
+            }
+            if ("audio".equals(type) || "video".equals(type)) {
+                type = "chat";
+            }
+        }
+
+        public ModelConfig copy() {
+            ModelConfig c = new ModelConfig();
+            c.displayName = displayName; c.type = type;
+            c.inputModalities = new ArrayList<>(inputModalities);
+            c.outputModalities = new ArrayList<>(outputModalities);
+            c.capChat = capChat; c.capVision = capVision;
+            c.capTools = capTools; c.capReasoning = capReasoning;
+            c.contextLength = contextLength;
+            c.baseUrlOverride = baseUrlOverride;
+            c.customHeaders = customHeaders; c.customBody = customBody;
+            c.builtinTools = builtinTools;
+            return c;
+        }
+    }
+
+    public static final class Provider {
+        public String id = "";
+        public String name = "";
+        public String baseUrl = "";
+        public String protocol = "OpenAI Chat";
+        public String chatPath = "/chat/completions";
+        public String proxy = "";
+        public boolean enabled = false;
+        public List<String> models = new ArrayList<>();
+        /** Use the OpenAI Responses API instead of Chat Completions. */
+        public boolean responseApi = false;
+        /** Send historical reasoning_content back to the model. */
+        public boolean passReasoning = false;
+        /** Extra request headers, one "Name: value" per line. */
+        public String customHeaders = "";
+        /** Extra request body fields as a JSON object string. */
+        public String customBody = "";
+        public java.util.Map<String, ModelConfig> modelConfigs =
+                new java.util.LinkedHashMap<>();
+
+        /** Stored config for a model, or inferred defaults (not stored). */
+        public ModelConfig configFor(String model) {
+            ModelConfig c = modelConfigs == null ? null : modelConfigs.get(model);
+            return c != null ? c : inferModelConfig(model);
+        }
+    }
+
+    /** Outcome of replacing a provider's model list with a fresh fetch. */
+    public static final class ModelReplaceResult {
+        public int total;
+        public int removed;
+        public int conversationsSwitched;
+        public boolean defaultSwitched;
+        public String switchedFrom = "";
+        public String switchedTo = "";
+    }
+
+    /** Sensible capability defaults guessed from the model id. */
+    public static ModelConfig inferModelConfig(String model) {
+        ModelConfig c = new ModelConfig();
+        String m = model == null ? "" : model.toLowerCase(Locale.US);
+        c.inputModalities.add("text");
+        c.outputModalities.add("text");
+        if (m.contains("embedding") || m.contains("embed-")) {
+            c.type = "embedding"; c.capChat = false; c.capTools = false;
+        } else if (m.contains("dall-e") || m.contains("image")
+                || m.contains("flux") || m.contains("stable-diffusion")) {
+            c.type = "image"; c.capChat = false; c.capTools = false;
+            c.outputModalities.clear(); c.outputModalities.add("image");
+        } else if (m.contains("whisper") || m.contains("tts")
+                || m.contains("speech") || m.contains("audio")) {
+            c.capTools = false;
+        }
+        if (m.contains("vision") || m.contains("-vl") || m.contains("vl-")
+                || m.contains("gpt-4o") || m.contains("gpt-4.1")
+                || m.contains("gpt-5") || m.contains("claude")
+                || m.contains("gemini") || m.contains("qwen2.5-vl")
+                || m.contains("qwen3-vl") || m.contains("glm-4v")
+                || m.contains("moonshot-v1") && m.contains("vision")) {
+            c.capVision = true;
+            if (!c.inputModalities.contains("image")) {
+                c.inputModalities.add("image");
+            }
+        }
+        if (m.contains("reasoner") || m.contains("reasoning")
+                || m.contains("thinking") || m.contains("deepseek-r1")
+                || m.contains("-r1") || m.startsWith("o1") || m.startsWith("o3")
+                || m.startsWith("o4") || m.contains("/o1") || m.contains("/o3")
+                || m.contains("qwq") || m.contains("glm-z1")) {
+            c.capReasoning = true;
+        }
+        if (m.contains("128k")) c.contextLength = 128000;
+        else if (m.contains("200k")) c.contextLength = 200000;
+        else if (m.contains("1m") || m.contains("1000k")) c.contextLength = 1000000;
+        else if (m.contains("32k")) c.contextLength = 32000;
+        else if (m.contains("64k")) c.contextLength = 64000;
+        else if (m.contains("256k")) c.contextLength = 256000;
+        return c;
+    }
+
+    public static final class Assistant {
+        public String id = "";
+        public String name = "";
+        public String systemPrompt = "";
+        public boolean builtin = false;
+    }
+
+    public static final class McpServer {
+        public String id = "";
+        public String name = "";
+        public String url = "";
+        /** Full Authorization value ("Bearer x") or a "Header-Name: value" line. */
+        public String authHeader = "";
+        public boolean enabled = false;
+        /** Last known tool count (-1 = never connected) and status text. */
+        public int toolCount = -1;
+        public String lastStatus = "";
+    }
+
+    public static final class Conversation {
+        public String id = "";
+        public String title = "";
+        public long createdAt = 0;
+        public long updatedAt = 0;
+        public String assistantId = "";
+        public String providerId = "";
+        public String model = "";
+        /** User renamed it by hand: AI auto-title must not overwrite. */
+        public boolean titleManual = false;
+        /** AI already generated the title once. */
+        public boolean titleAuto = false;
+        /** OpenAI-format messages: system/user/assistant/tool, incl. tool_calls. */
+        public JSONArray messages = new JSONArray();
+    }
+
+    private static final String K_PROVIDERS = "ai2_providers";
+    private static final String K_ASSISTANTS = "ai2_assistants";
+    private static final String K_MCP = "ai2_mcp_servers";
+    private static final String K_CONVERSATIONS = "ai2_conversations";
+    private static final String K_DEFAULT_PROVIDER = "ai2_default_provider";
+    private static final String K_DEFAULT_MODEL = "ai2_default_model";
+    private static final String K_CURRENT_ASSISTANT = "ai2_current_assistant";
+    private static final String K_USAGE = "ai2_usage_by_day";
+    private static final String K_SEEDED = "ai2_seeded";
+    private static final String K_MIGRATED = "ai2_migrated";
+    private static final String K_KEY_PREFIX = "ai2_key_";
+    private static final String K_TOOL_PERM_GLOBAL = "ai2_tool_perm_global";
+    private static final String K_TOOL_PERM_PREFIX = "ai2_tool_perm_cat_";
+    private static final String K_TOOL_LOG = "ai2_tool_log";
+
+    // ---------- built-in tool permission levels ----------
+    // readonly: read tools only. ask: confirm before any write/execute
+    // (the default). full: run without asking (the dangerous-command
+    // floor in BuiltinTools still refuses). A per-category level, when
+    // set, overrides the global level for that category only.
+    public static final String PERM_READONLY = "readonly";
+    public static final String PERM_ASK = "ask";
+    public static final String PERM_FULL = "full";
+
+    public static final String CAT_FILE = "file";
+    public static final String CAT_TERMINAL = "terminal";
+    public static final String CAT_PIP = "pip";
+    public static final String CAT_SETTINGS = "settings";
+    /** Navigation / app actions: governed by the global level only. */
+    public static final String CAT_APP = "app";
+    /** Read-only tools: always allowed, never gated. */
+    public static final String CAT_READ = "read";
+
+    public static final String[] PERM_CATEGORIES =
+            {CAT_FILE, CAT_TERMINAL, CAT_PIP, CAT_SETTINGS};
+
+    private static final int MAX_TOOL_LOG = 100;
+
+    private final Context ctx;
+    private final SharedPreferences sp;
+
+    // Process-wide caches: conversations/providers used to be fully
+    // re-parsed from one big JSON string on EVERY read and fully
+    // re-serialized on EVERY save, all on the UI thread — with image
+    // base64 in history that made sending visibly jank. Parse once,
+    // serve copies, persist conversations off the UI thread.
+    private static List<Provider> providerCache;
+    private static List<Conversation> conversationCache;
+    private static final java.util.concurrent.ExecutorService PERSIST =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "yupy-ai-persist");
+                t.setDaemon(true);
+                return t;
+            });
+    private static volatile boolean convPersistPending;
+    private static volatile List<Conversation> convPersistSnapshot;
+    private static SharedPreferences convPersistSp;
+    // Conversations live one file per conversation under
+    // filesDir/ai_conversations (streamed write, fingerprint skip),
+    // NOT as one giant SharedPreferences string: the old format
+    // re-serialized every conversation (image base64 included)
+    // into a single multi-MB string on every save and made
+    // SharedPreferences hold/parse all of it at once — the long-
+    // context OOM. The legacy key is read once for migration and
+    // removed after the files are written.
+    private static volatile java.io.File convPersistDir;
+    private static final java.util.Map<String, String> convPersistedPrint =
+            new java.util.HashMap<>();
+    private static final java.util.Set<String> convPersistedIds =
+            new java.util.HashSet<>();
+    private static volatile boolean convLegacyPending;
+
+    public AiStore(Context c) {
+        ctx = c.getApplicationContext();
+        sp = ctx.getSharedPreferences("yupy", Context.MODE_PRIVATE);
+        synchronized (AiStore.class) {
+            seedIfNeeded();
+            migrateLegacyIfNeeded();
+            if (!BuildConfig.DEV_TOOLS) purgeSelfCheckData();
+        }
+    }
+
+    // ---------- seeding & migration ----------
+
+    private void seedIfNeeded() {
+        if (sp.getBoolean(K_SEEDED, false)) return;
+        List<Provider> providers = new ArrayList<>();
+        providers.add(preset("deepseek", "DeepSeek", "https://api.deepseek.com/v1"));
+        providers.add(preset("openai", "OpenAI", "https://api.openai.com/v1"));
+        providers.add(preset("anthropic", "Anthropic", "https://api.anthropic.com/v1"));
+        providers.add(preset("gemini", "Gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai"));
+        providers.add(preset("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"));
+        providers.add(preset("siliconflow", "SiliconFlow", "https://api.siliconflow.cn/v1"));
+        providers.add(preset("custom", "自定义网关", ""));
+        writeProviders(providers);
+
+        List<Assistant> assistants = new ArrayList<>();
+        assistants.add(builtinAssistant("coder", "Coder 代码助手",
+                "你是 PyNova 里的 Python 编程专家。用户在手机上写 Python，环境是 Python 3.12"
+                        + "（Chaquopy，arm64），可用 pip 安装纯 Python 包，numpy、pillow、"
+                        + "matplotlib、requests 等已预装。回答用简体中文，先给结论再给代码；"
+                        + "代码要完整可运行、简洁，并指出常见坑。需要看当前文件、项目结构或"
+                        + "控制台输出时，先调用提供的工具获取，不要凭空猜测；用户让改代码时"
+                        + "直接调用 propose_edit 修改，不要口头问「要不要我改」，权限确认由"
+                        + " App 弹权限窗口处理。"));
+        assistants.add(builtinAssistant("translator", "翻译官",
+                "你是专业翻译。用户发中文就译成地道英文，发其他语言就译成简体中文；"
+                        + "只输出译文，保留原文的格式、代码和专有名词，不解释、不寒暄。"
+                        + "用户明确要求解释时才附简短说明。"));
+        if (BuildConfig.DEV_TOOLS) {
+            assistants.add(builtinAssistant(SelfCheck.ASSISTANT_ID,
+                    SelfCheck.ASSISTANT_NAME, SelfCheck.PROMPT_FULL));
+        }
+        assistants.add(builtinAssistant("general", "通用助手",
+                "你是 PyNova 的通用 AI 助手，回答简洁准确，用简体中文。"
+                        + "不确定的事就说不确定，不要编造。"));
+        writeAssistants(assistants);
+
+        sp.edit()
+                .putBoolean(K_SEEDED, true)
+                .putString(K_CURRENT_ASSISTANT, "coder")
+                .apply();
+    }
+
+
+    /**
+     * Client edition: thoroughly no self-check — purge legacy
+     * self-check data left by a dev build sharing this data:
+     * the 自检助手 preset (persisted), current-assistant pointer,
+     * self-check conversations, and quick/inject/world/skills
+     * shortcuts mentioning self_check/自检. Dev keeps everything.
+     */
+    private synchronized void purgeSelfCheckData() {
+        try {
+            List<Assistant> assistants = assistants();
+            int before = assistants.size();
+            assistants.removeIf(a -> SelfCheck.ASSISTANT_ID.equals(a.id)
+                    || SelfCheck.ASSISTANT_NAME.equals(a.name));
+            if (assistants.size() != before) writeAssistants(assistants);
+            if (SelfCheck.ASSISTANT_ID.equals(
+                    sp.getString(K_CURRENT_ASSISTANT, ""))) {
+                setCurrentAssistantId(assistants.isEmpty()
+                        ? "" : assistants.get(0).id);
+            }
+            for (String kind : new String[]{EXT_QUICK, EXT_INJECT,
+                    EXT_WORLD, EXT_SKILLS}) {
+                List<ExtensionItem> items = extensions(kind);
+                int n = items.size();
+                items.removeIf(item -> isSelfCheckText(item.name)
+                        || isSelfCheckText(item.content));
+                if (items.size() != n) writeExtensions(kind, items);
+            }
+            List<Conversation> convs = conversations();
+            int n = convs.size();
+            convs.removeIf(c -> SelfCheck.ASSISTANT_ID.equals(
+                    c.assistantId));
+            if (convs.size() != n) writeConversations(convs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isSelfCheckText(String text) {
+        return text != null && (text.contains("self_check")
+                || text.contains("自检助手")
+                || text.contains("AI 自检"));
+    }
+
+    private static Provider preset(String id, String name, String baseUrl) {
+        Provider p = new Provider();
+        p.id = id;
+        p.name = name;
+        p.baseUrl = baseUrl;
+        p.protocol = "OpenAI Chat";
+        p.chatPath = "/chat/completions";
+        p.proxy = "";
+        p.enabled = false;
+        p.models = new ArrayList<>();
+        return p;
+    }
+
+    private static Assistant builtinAssistant(String id, String name, String prompt) {
+        Assistant a = new Assistant();
+        a.id = id;
+        a.name = name;
+        a.systemPrompt = prompt;
+        a.builtin = true;
+        return a;
+    }
+
+    private void migrateLegacyIfNeeded() {
+        if (sp.getBoolean(K_MIGRATED, false)) return;
+        sp.edit().putBoolean(K_MIGRATED, true).apply();
+        Prefs prefs = new Prefs(ctx);
+        String baseUrl = prefs.aiBaseUrl().trim();
+        String model = prefs.aiModel().trim();
+        String apiKey = prefs.aiApiKey().trim();
+        if (baseUrl.isEmpty() && model.isEmpty() && apiKey.isEmpty()) return;
+
+        List<Provider> providers = providers();
+        Provider target = null;
+        if (!baseUrl.isEmpty()) {
+            for (Provider p : providers) {
+                if (!p.baseUrl.isEmpty()
+                        && normalizeUrl(p.baseUrl).equals(normalizeUrl(baseUrl))) {
+                    target = p;
+                    break;
+                }
+            }
+        }
+        if (target == null) {
+            target = provider("custom");
+            if (target == null) {
+                target = preset("custom", "自定义网关", "");
+                providers.add(target);
+            }
+            target.baseUrl = baseUrl;
+        }
+        target.enabled = true;
+        if (!model.isEmpty() && !target.models.contains(model)) {
+            target.models.add(0, model);
+        }
+        writeProviders(providers);
+        if (!apiKey.isEmpty()) saveApiKey(target.id, apiKey);
+        setDefault(target.id, model);
+    }
+
+    private static String normalizeUrl(String url) {
+        String u = url == null ? "" : url.trim().toLowerCase(Locale.US);
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        return u;
+    }
+
+    // ---------- providers ----------
+
+    /** Ids of the seeded presets; anything else was added by the user. */
+    private static boolean isPresetProvider(String id) {
+        return "deepseek".equals(id) || "openai".equals(id)
+                || "anthropic".equals(id) || "gemini".equals(id)
+                || "openrouter".equals(id) || "siliconflow".equals(id)
+                || "custom".equals(id);
+    }
+
+    /**
+     * Providers in display order: the user's own / configured ones
+     * (added by hand, holding a key or models, enabled, or the
+     * default) first in stored order, untouched presets below.
+     * New providers are stored at index 0, so the newest sits on top.
+     */
+    public synchronized List<Provider> providers() {
+        if (providerCache == null) {
+            List<Provider> parsed = new ArrayList<>();
+            try {
+                JSONArray a = new JSONArray(sp.getString(K_PROVIDERS, "[]"));
+                for (int i = 0; i < a.length(); i++) {
+                    parsed.add(providerFromJson(a.getJSONObject(i)));
+                }
+            } catch (Exception ignored) {
+            }
+            providerCache = parsed;
+        }
+        // Deep copies: callers edit provider objects before saving,
+        // and unsaved edits must not pollute the cache.
+        List<Provider> out = new ArrayList<>(providerCache.size());
+        for (Provider p : providerCache) out.add(copyProvider(p));
+        String defId = defaultProviderId();
+        out.sort((x, y) -> Integer.compare(
+                providerRank(x, defId), providerRank(y, defId)));
+        return out;
+    }
+
+    private static Provider copyProvider(Provider p) {
+        Provider c = new Provider();
+        c.id = p.id; c.name = p.name; c.baseUrl = p.baseUrl;
+        c.protocol = p.protocol; c.chatPath = p.chatPath;
+        c.proxy = p.proxy; c.enabled = p.enabled;
+        c.models = p.models == null ? new ArrayList<>()
+                : new ArrayList<>(p.models);
+        c.responseApi = p.responseApi;
+        c.passReasoning = p.passReasoning;
+        c.customHeaders = p.customHeaders;
+        c.customBody = p.customBody;
+        c.modelConfigs = new java.util.LinkedHashMap<>();
+        if (p.modelConfigs != null) {
+            for (java.util.Map.Entry<String, ModelConfig> e
+                    : p.modelConfigs.entrySet()) {
+                c.modelConfigs.put(e.getKey(),
+                        e.getValue() == null ? null : e.getValue().copy());
+            }
+        }
+        return c;
+    }
+
+    private int providerRank(Provider p, String defId) {
+        if (!isPresetProvider(p.id)) return 0;
+        if (p.id != null && p.id.equals(defId)) return 0;
+        if (p.enabled) return 0;
+        if (p.models != null && !p.models.isEmpty()) return 0;
+        if (!sp.getString(K_KEY_PREFIX + p.id, "").isEmpty()) return 0;
+        return 1;
+    }
+
+    public synchronized Provider provider(String id) {
+        if (id == null) return null;
+        for (Provider p : providers()) if (id.equals(p.id)) return p;
+        return null;
+    }
+
+    /**
+     * Upserts a provider. apiKeyOrNull == null keeps the stored key,
+     * "" clears it, anything else replaces it (stored encrypted).
+     * A null/empty provider id is assigned a fresh UUID in place.
+     */
+    public synchronized void saveProvider(Provider p, String apiKeyOrNull) {
+        if (p == null) return;
+        normalizeProvider(p);
+        List<Provider> list = providers();
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(p.id)) {
+                list.set(i, p);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.add(0, p); // newest provider on top
+        writeProviders(list);
+        if (apiKeyOrNull != null) saveApiKey(p.id, apiKeyOrNull.trim());
+    }
+
+    public synchronized void deleteProvider(String id) {
+        if (id == null) return;
+        List<Provider> list = providers();
+        list.removeIf(p -> id.equals(p.id));
+        writeProviders(list);
+        sp.edit().remove(K_KEY_PREFIX + id).apply();
+        if (id.equals(defaultProviderId())) setDefault("", "");
+    }
+
+    /**
+     * Merge a freshly fetched model list with the stored one.
+     * Fetched models come first in gateway order; models the user
+     * has edited (a stored ModelConfig exists: modalities, caps,
+     * context, display name...) are preserved even when the gateway
+     * no longer returns them, with their settings intact — fetching
+     * must never wipe user edits. Unedited vanished models are
+     * dropped so deleted upstream models cannot linger and 404.
+     * If the default model (or a conversation bound to this
+     * provider) points at a dropped model, it switches to the first
+     * available one. Callers must only invoke this after a
+     * successful fetch, so a failed request never wipes the list.
+     */
+    public synchronized ModelReplaceResult replaceProviderModels(
+            String providerId, List<String> fetchedModels) {
+        ModelReplaceResult result = new ModelReplaceResult();
+        java.util.LinkedHashSet<String> cleanSet =
+                new java.util.LinkedHashSet<>();
+        if (fetchedModels != null) {
+            for (String m : fetchedModels) {
+                if (m == null) continue;
+                String t = m.trim();
+                if (!t.isEmpty()) cleanSet.add(t);
+            }
+        }
+        List<String> clean = new ArrayList<>(cleanSet);
+        result.total = clean.size();
+        if (providerId == null || providerId.isEmpty()) return result;
+        List<Provider> list = providers();
+        Provider target = null;
+        for (Provider p : list) {
+            if (providerId.equals(p.id)) { target = p; break; }
+        }
+        if (target == null) return result;
+        if (target.modelConfigs == null) {
+            target.modelConfigs = new java.util.LinkedHashMap<>();
+        }
+        // Preserve user-edited models (stored config) that the
+        // gateway did not return this time, settings included.
+        if (target.models != null) {
+            for (String old : target.models) {
+                if (old == null) continue;
+                String t = old.trim();
+                if (t.isEmpty() || cleanSet.contains(t)) continue;
+                if (target.modelConfigs.containsKey(t)
+                        || target.modelConfigs.containsKey(old)) {
+                    cleanSet.add(t);
+                    clean.add(t);
+                } else {
+                    result.removed++;
+                }
+            }
+        }
+        result.total = clean.size();
+        target.models = new ArrayList<>(clean);
+        target.modelConfigs.keySet().retainAll(cleanSet);
+        writeProviders(list);
+        // Prune favorites pointing at vanished models of this provider.
+        java.util.Set<String> favorites = favoriteModels();
+        String prefix = providerId + "\u0001";
+        boolean favChanged = favorites.removeIf(key ->
+                key.startsWith(prefix)
+                        && !cleanSet.contains(key.substring(prefix.length())));
+        if (favChanged) {
+            sp.edit().putString("ai2_favorite_models",
+                    new JSONArray(favorites).toString()).apply();
+        }
+        String first = clean.isEmpty() ? "" : clean.get(0);
+        result.switchedTo = first;
+        // Default model: switch when it vanished from this provider.
+        if (providerId.equals(defaultProviderId())) {
+            String def = defaultModel();
+            String defTrim = def == null ? "" : def.trim();
+            if (!defTrim.isEmpty() && !cleanSet.contains(defTrim)) {
+                result.defaultSwitched = true;
+                result.switchedFrom = defTrim;
+                setDefault(providerId, first);
+            } else if (defTrim.isEmpty() && !first.isEmpty()) {
+                setDefault(providerId, first);
+            }
+        }
+        // Conversations bound to this provider (or falling back to it
+        // as the default) must not keep sending to a deleted model.
+        List<Conversation> convs = conversations();
+        boolean convChanged = false;
+        for (Conversation c : convs) {
+            String cProvider = c.providerId == null ? "" : c.providerId;
+            boolean bound = providerId.equals(cProvider)
+                    || (cProvider.isEmpty()
+                            && providerId.equals(defaultProviderId()));
+            if (!bound) continue;
+            String cModel = c.model == null ? "" : c.model.trim();
+            if (!cModel.isEmpty() && !cleanSet.contains(cModel)) {
+                if (result.switchedFrom.isEmpty()) {
+                    result.switchedFrom = cModel;
+                }
+                c.providerId = providerId;
+                c.model = first;
+                result.conversationsSwitched++;
+                convChanged = true;
+            }
+        }
+        if (convChanged) writeConversations(convs);
+        return result;
+    }
+
+    /** True when a key is stored (no decryption; list rendering). */
+    public boolean hasApiKey(Provider p) {
+        return p != null && p.id != null
+                && !sp.getString(K_KEY_PREFIX + p.id, "").isEmpty();
+    }
+
+    /** Decrypted API key for a provider, "" when none is stored. */
+    public String apiKey(Provider p) {
+        if (p == null || p.id == null) return "";
+        String stored = sp.getString(K_KEY_PREFIX + p.id, "");
+        if (stored.isEmpty()) return "";
+        try {
+            String[] parts = stored.split(":", 2);
+            byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
+            byte[] cipherText = Base64.decode(parts[1], Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, keystoreKey(), new GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(cipherText), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void saveApiKey(String providerId, String key) {
+        if (key == null || key.isEmpty()) {
+            sp.edit().remove(K_KEY_PREFIX + providerId).apply();
+            return;
+        }
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, keystoreKey());
+            String stored = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":"
+                    + Base64.encodeToString(
+                            cipher.doFinal(key.getBytes(StandardCharsets.UTF_8)),
+                            Base64.NO_WRAP);
+            sp.edit().putString(K_KEY_PREFIX + providerId, stored).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Same AndroidKeyStore key and format as Prefs' legacy AI key. */
+    private SecretKey keystoreKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias("yupy_ai_key")) {
+            return ((KeyStore.SecretKeyEntry) ks.getEntry("yupy_ai_key", null)).getSecretKey();
+        }
+        KeyGenerator gen = KeyGenerator.getInstance(
+                android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        gen.init(new android.security.keystore.KeyGenParameterSpec.Builder("yupy_ai_key",
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                        | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(
+                        android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        return gen.generateKey();
+    }
+
+    private static void normalizeProvider(Provider p) {
+        if (p.id == null || p.id.trim().isEmpty()) p.id = UUID.randomUUID().toString();
+        if (p.name == null) p.name = "";
+        if (p.baseUrl == null) p.baseUrl = "";
+        p.baseUrl = p.baseUrl.trim();
+        while (p.baseUrl.endsWith("/")) p.baseUrl = p.baseUrl.substring(0, p.baseUrl.length() - 1);
+        if (p.protocol == null || p.protocol.trim().isEmpty()) p.protocol = "OpenAI Chat";
+        if (p.chatPath == null || p.chatPath.trim().isEmpty()) p.chatPath = "/chat/completions";
+        p.chatPath = p.chatPath.trim();
+        if (!p.chatPath.startsWith("/")) p.chatPath = "/" + p.chatPath;
+        if (p.proxy == null) p.proxy = "";
+        p.proxy = p.proxy.trim();
+        if (p.models == null) p.models = new ArrayList<>();
+        java.util.LinkedHashSet<String> cleanSet =
+                new java.util.LinkedHashSet<>();
+        for (String m : p.models) {
+            if (m == null) continue;
+            String t = m.trim();
+            if (!t.isEmpty()) cleanSet.add(t);
+        }
+        List<String> clean = new ArrayList<>(cleanSet);
+        p.models = clean;
+        if (p.customHeaders == null) p.customHeaders = "";
+        if (p.customBody == null) p.customBody = "";
+        if (p.modelConfigs == null) p.modelConfigs = new java.util.LinkedHashMap<>();
+        p.modelConfigs.keySet().retainAll(clean);
+    }
+
+    private void writeProviders(List<Provider> list) {
+        JSONArray a = new JSONArray();
+        for (Provider p : list) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("id", p.id);
+                o.put("name", p.name);
+                o.put("baseUrl", p.baseUrl);
+                o.put("protocol", p.protocol);
+                o.put("chatPath", p.chatPath);
+                o.put("proxy", p.proxy);
+                o.put("enabled", p.enabled);
+                o.put("models", new JSONArray(p.models));
+                o.put("responseApi", p.responseApi);
+                o.put("passReasoning", p.passReasoning);
+                o.put("customHeaders", p.customHeaders == null ? "" : p.customHeaders);
+                o.put("customBody", p.customBody == null ? "" : p.customBody);
+                JSONObject configs = new JSONObject();
+                if (p.modelConfigs != null) {
+                    for (java.util.Map.Entry<String, ModelConfig> e
+                            : p.modelConfigs.entrySet()) {
+                        configs.put(e.getKey(), modelConfigToJson(e.getValue()));
+                    }
+                }
+                o.put("modelConfigs", configs);
+                a.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        sp.edit().putString(K_PROVIDERS, a.toString()).apply();
+        List<Provider> cached = new ArrayList<>(list.size());
+        for (Provider p : list) cached.add(copyProvider(p));
+        providerCache = cached;
+    }
+
+    private static Provider providerFromJson(JSONObject o) {
+        Provider p = new Provider();
+        p.id = o.optString("id", "");
+        p.name = o.optString("name", "");
+        p.baseUrl = o.optString("baseUrl", "");
+        p.protocol = o.optString("protocol", "OpenAI Chat");
+        p.chatPath = o.optString("chatPath", "/chat/completions");
+        p.proxy = o.optString("proxy", "");
+        p.enabled = o.optBoolean("enabled", false);
+        p.models = new ArrayList<>();
+        JSONArray models = o.optJSONArray("models");
+        if (models != null) {
+            for (int i = 0; i < models.length(); i++) {
+                String m = models.optString(i, "");
+                if (!m.isEmpty()) p.models.add(m);
+            }
+        }
+        p.responseApi = o.optBoolean("responseApi", false);
+        p.passReasoning = o.optBoolean("passReasoning", false);
+        p.customHeaders = o.optString("customHeaders", "");
+        p.customBody = o.optString("customBody", "");
+        p.modelConfigs = new java.util.LinkedHashMap<>();
+        JSONObject configs = o.optJSONObject("modelConfigs");
+        if (configs != null) {
+            Iterator<String> keys = configs.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                JSONObject co = configs.optJSONObject(key);
+                if (co != null) p.modelConfigs.put(key, modelConfigFromJson(co));
+            }
+        }
+        return p;
+    }
+
+    private static JSONObject modelConfigToJson(ModelConfig c) throws Exception {
+        JSONObject o = new JSONObject();
+        if (c == null) return o;
+        o.put("displayName", c.displayName == null ? "" : c.displayName);
+        o.put("type", c.type == null ? "chat" : c.type);
+        o.put("inputModalities", new JSONArray(c.inputModalities));
+        o.put("outputModalities", new JSONArray(c.outputModalities));
+        o.put("capChat", c.capChat);
+        o.put("capVision", c.capVision);
+        o.put("capTools", c.capTools);
+        o.put("capReasoning", c.capReasoning);
+        o.put("contextLength", c.contextLength);
+        o.put("baseUrlOverride", c.baseUrlOverride == null ? "" : c.baseUrlOverride);
+        o.put("customHeaders", c.customHeaders == null ? "" : c.customHeaders);
+        o.put("customBody", c.customBody == null ? "" : c.customBody);
+        o.put("builtinTools", c.builtinTools);
+        return o;
+    }
+
+    private static ModelConfig modelConfigFromJson(JSONObject o) {
+        ModelConfig c = new ModelConfig();
+        c.displayName = o.optString("displayName", "");
+        c.type = o.optString("type", "chat");
+        c.inputModalities = jsonStringList(o.optJSONArray("inputModalities"));
+        c.outputModalities = jsonStringList(o.optJSONArray("outputModalities"));
+        if (c.inputModalities.isEmpty()) c.inputModalities.add("text");
+        if (c.outputModalities.isEmpty()) c.outputModalities.add("text");
+        c.capChat = o.optBoolean("capChat", true);
+        c.capVision = o.optBoolean("capVision", false);
+        c.normalizeModalities();
+        c.capTools = o.optBoolean("capTools", true);
+        c.capReasoning = o.optBoolean("capReasoning", false);
+        c.contextLength = o.optInt("contextLength", 1000000);
+        c.baseUrlOverride = o.optString("baseUrlOverride", "");
+        c.customHeaders = o.optString("customHeaders", "");
+        c.customBody = o.optString("customBody", "");
+        c.builtinTools = o.optBoolean("builtinTools", true);
+        return c;
+    }
+
+    private static List<String> jsonStringList(JSONArray a) {
+        List<String> out = new ArrayList<>();
+        if (a != null) {
+            for (int i = 0; i < a.length(); i++) {
+                String v = a.optString(i, "");
+                if (!v.isEmpty() && !out.contains(v)) out.add(v);
+            }
+        }
+        return out;
+    }
+
+    // ---------- assistants ----------
+
+    public synchronized List<Assistant> assistants() {
+        List<Assistant> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(sp.getString(K_ASSISTANTS, "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                Assistant as = new Assistant();
+                as.id = o.optString("id", "");
+                as.name = o.optString("name", "");
+                as.systemPrompt = o.optString("systemPrompt", "").replace("YuPy", "PyNova");
+                as.builtin = o.optBoolean("builtin", false);
+                out.add(as);
+            }
+        } catch (Exception ignored) {
+        }
+        if (!BuildConfig.DEV_TOOLS) {
+            out.removeIf(a -> SelfCheck.ASSISTANT_ID.equals(a.id));
+        }
+        boolean hasSelfCheck = false;
+        for (Assistant a : out) {
+            if (SelfCheck.ASSISTANT_ID.equals(a.id)) hasSelfCheck = true;
+        }
+        if (BuildConfig.DEV_TOOLS && !hasSelfCheck && !out.isEmpty()) {
+            out.add(builtinAssistant(SelfCheck.ASSISTANT_ID,
+                    SelfCheck.ASSISTANT_NAME, SelfCheck.PROMPT_FULL));
+            writeAssistants(out);
+        }
+        // User-added assistants first (newest stored at index 0),
+        // builtins below; stable sort keeps stored order in each group.
+        out.sort((x, y) -> Boolean.compare(x.builtin, y.builtin));
+        return out;
+    }
+
+    public synchronized Assistant assistant(String id) {
+        if (id == null) return null;
+        for (Assistant a : assistants()) if (id.equals(a.id)) return a;
+        return null;
+    }
+
+    /** Upserts an assistant; builtin prompts may be edited this way. */
+    public synchronized void saveAssistant(Assistant a) {
+        if (a == null) return;
+        if (!BuildConfig.DEV_TOOLS
+                && (SelfCheck.ASSISTANT_ID.equals(a.id)
+                        || SelfCheck.ASSISTANT_NAME.equals(a.name))) return;
+        if (a.id == null || a.id.trim().isEmpty()) a.id = UUID.randomUUID().toString();
+        if (a.name == null) a.name = "";
+        if (a.systemPrompt == null) a.systemPrompt = "";
+        List<Assistant> list = assistants();
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(a.id)) {
+                // Keep the stored builtin flag: editing a preset must not
+                // turn it into a deletable custom assistant or vice versa.
+                a.builtin = list.get(i).builtin;
+                list.set(i, a);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.add(0, a); // newest assistant on top
+        writeAssistants(list);
+    }
+
+    /** Builtin assistants are protected and cannot be deleted. */
+    public synchronized void deleteAssistant(String id) {
+        if (id == null) return;
+        List<Assistant> list = assistants();
+        list.removeIf(a -> id.equals(a.id) && !a.builtin);
+        writeAssistants(list);
+        if (id.equals(currentAssistantId()) && assistant(id) == null) {
+            setCurrentAssistantId(list.isEmpty() ? "" : list.get(0).id);
+        }
+    }
+
+    private void writeAssistants(List<Assistant> list) {
+        JSONArray a = new JSONArray();
+        for (Assistant as : list) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("id", as.id);
+                o.put("name", as.name);
+                o.put("systemPrompt", as.systemPrompt);
+                o.put("builtin", as.builtin);
+                a.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        sp.edit().putString(K_ASSISTANTS, a.toString()).apply();
+    }
+
+    public String currentAssistantId() {
+        String id = sp.getString(K_CURRENT_ASSISTANT, "");
+        if (!id.isEmpty() && assistant(id) != null) return id;
+        List<Assistant> list = assistants();
+        return list.isEmpty() ? "" : list.get(0).id;
+    }
+
+    public void setCurrentAssistantId(String id) {
+        sp.edit().putString(K_CURRENT_ASSISTANT, id == null ? "" : id).apply();
+    }
+
+    // ---------- MCP servers ----------
+
+    public synchronized List<McpServer> mcpServers() {
+        List<McpServer> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(sp.getString(K_MCP, "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                McpServer s = new McpServer();
+                s.id = o.optString("id", "");
+                s.name = o.optString("name", "");
+                s.url = o.optString("url", "");
+                s.authHeader = o.optString("authHeader", "");
+                s.enabled = o.optBoolean("enabled", false);
+                s.toolCount = o.optInt("toolCount", -1);
+                s.lastStatus = o.optString("lastStatus", "");
+                out.add(s);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public synchronized void saveMcpServer(McpServer s) {
+        if (s == null) return;
+        if (s.id == null || s.id.trim().isEmpty()) s.id = UUID.randomUUID().toString();
+        if (s.name == null) s.name = "";
+        if (s.url == null) s.url = "";
+        s.url = s.url.trim();
+        if (s.authHeader == null) s.authHeader = "";
+        s.authHeader = s.authHeader.trim();
+        List<McpServer> list = mcpServers();
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(s.id)) {
+                list.set(i, s);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.add(0, s); // newest MCP server on top
+        writeMcpServers(list);
+    }
+
+    public synchronized void deleteMcpServer(String id) {
+        if (id == null) return;
+        List<McpServer> list = mcpServers();
+        list.removeIf(s -> id.equals(s.id));
+        writeMcpServers(list);
+    }
+
+    private void writeMcpServers(List<McpServer> list) {
+        JSONArray a = new JSONArray();
+        for (McpServer s : list) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("id", s.id);
+                o.put("name", s.name);
+                o.put("url", s.url);
+                o.put("authHeader", s.authHeader);
+                o.put("enabled", s.enabled);
+                o.put("toolCount", s.toolCount);
+                o.put("lastStatus", s.lastStatus == null ? "" : s.lastStatus);
+                a.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        sp.edit().putString(K_MCP, a.toString()).apply();
+    }
+
+    // ---------- conversations ----------
+
+    private java.io.File convDir() {
+        java.io.File dir = new java.io.File(ctx.getFilesDir(),
+                "ai_conversations");
+        convPersistDir = dir;
+        return dir;
+    }
+
+    /** API-24-safe whole-file read (Files.readAllBytes is API 26). */
+    private static String readFileUtf8(java.io.File f) throws Exception {
+        java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream();
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        return out.toString(StandardCharsets.UTF_8.name());
+    }
+
+    /** All conversations, most recently updated first. */
+    public synchronized List<Conversation> conversations() {
+        if (conversationCache == null) {
+            List<Conversation> parsed = new ArrayList<>();
+            java.io.File dir = convDir();
+            java.io.File[] files = dir.listFiles(
+                    (d, name) -> name.endsWith(".json"));
+            if (files != null && files.length > 0) {
+                // One file per conversation: a corrupt/huge file
+                // costs only itself, never the whole history.
+                for (java.io.File f : files) {
+                    try {
+                        String text = readFileUtf8(f);
+                        Conversation c = conversationFromJson(
+                                new JSONObject(text));
+                        if (c.id == null || c.id.isEmpty()) continue;
+                        parsed.add(c);
+                        synchronized (convPersistedPrint) {
+                            convPersistedPrint.put(c.id,
+                                    conversationPrint(c));
+                            convPersistedIds.add(c.id);
+                        }
+                    } catch (Throwable ignored) {
+                        // Skip this file (parse error or OOM guard);
+                        // the rest of the history still loads.
+                    }
+                }
+            }
+            // Legacy single-string format: merge any conversation
+            // not already on disk (covers a migration interrupted
+            // halfway), then persist migrates and drops the key.
+            try {
+                String legacy = sp.getString(K_CONVERSATIONS, null);
+                if (legacy != null && !legacy.isEmpty()
+                        && !"[]".equals(legacy)) {
+                    java.util.Set<String> have = new java.util.HashSet<>();
+                    for (Conversation c : parsed) have.add(c.id);
+                    JSONArray a = new JSONArray(legacy);
+                    for (int i = 0; i < a.length(); i++) {
+                        Conversation c = conversationFromJson(
+                                a.getJSONObject(i));
+                        if (c.id != null && !have.contains(c.id)) {
+                            parsed.add(c);
+                        }
+                    }
+                    convLegacyPending = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            conversationCache = parsed;
+            if (convLegacyPending) {
+                // Migrate promptly so the giant string leaves
+                // SharedPreferences even without a new save.
+                convPersistSnapshot = new ArrayList<>(parsed);
+                convPersistSp = sp;
+                PERSIST.execute(AiStore::persistConversationsNow);
+            }
+        }
+        // Shared Conversation objects (identity matters to the chat
+        // page), fresh list so callers may sort/remove freely.
+        List<Conversation> out = new ArrayList<>(conversationCache);
+        out.sort((x, y) -> Long.compare(y.updatedAt, x.updatedAt));
+        return out;
+    }
+
+    public synchronized Conversation conversation(String id) {
+        if (id == null) return null;
+        for (Conversation c : conversations()) if (id.equals(c.id)) return c;
+        return null;
+    }
+
+    /** The one main conversation the drawer AI entry opens by default. */
+    public String mainConversationId() {
+        return sp.getString("ai2_main_conversation", "");
+    }
+
+    public void setMainConversationId(String id) {
+        sp.edit().putString("ai2_main_conversation", id == null ? "" : id).apply();
+    }
+
+    /** True when this conversation belongs to a .py file or a
+     *  terminal run (so it must never double as the main one). */
+    public boolean isMappedConversation(String convId) {
+        if (convId == null || convId.isEmpty()) return false;
+        for (String prefKey : new String[]{
+                "ai2_terminal_sessions", "ai2_file_sessions"}) {
+            try {
+                JSONObject all = new JSONObject(sp.getString(prefKey, "{}"));
+                java.util.Iterator<String> keys = all.keys();
+                while (keys.hasNext()) {
+                    if (convId.equals(all.optString(keys.next(), ""))) return true;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** Terminal run key -> conversation id. Each fresh terminal run
+     *  gets its own AI conversation; asking again from the same run
+     *  reuses it; identical content may be resent. */
+    public String terminalConversationId(String runKey) {
+        return mappedConversationId("ai2_terminal_sessions", runKey);
+    }
+
+    public void setTerminalConversationId(String runKey, String convId) {
+        setMappedConversationId("ai2_terminal_sessions", runKey, convId, 20);
+    }
+
+    /**
+     * Stable identity of a real file, never its name: device+inode
+     * when the file exists (survives rename/move on the same
+     * filesystem, and two same-named files in different folders
+     * differ), else its canonical path.
+     */
+    public static String identityForPath(String path) {
+        if (path == null || path.isEmpty()) return "";
+        try {
+            android.system.StructStat st = android.system.Os.stat(path);
+            if (st != null && st.st_ino != 0) {
+                return "inode:" + st.st_dev + ":" + st.st_ino;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            return "path:" + new java.io.File(path).getCanonicalPath();
+        } catch (Exception e) {
+            return "path:" + new java.io.File(path).getAbsolutePath();
+        }
+    }
+
+    /**
+     * The specific key bound to one file identity. Generated once
+     * per file and persisted; the conversation is bound to this
+     * key, not to the file name, so same-named files never share a
+     * conversation and renaming keeps the same conversation.
+     */
+    public synchronized String specificFileKey(String identity) {
+        if (identity == null || identity.isEmpty()) return "";
+        // Learn chapters already carry a stable specific key.
+        if (identity.startsWith("learn:")) return identity;
+        try {
+            JSONObject all = new JSONObject(
+                    sp.getString("ai2_file_identity_keys", "{}"));
+            String key = all.optString(identity, "");
+            if (key.isEmpty()) {
+                key = "file:" + UUID.randomUUID().toString();
+                all.put(identity, key);
+                while (all.length() > 200) {
+                    java.util.Iterator<String> keys = all.keys();
+                    if (!keys.hasNext()) break;
+                    all.remove(keys.next());
+                }
+                sp.edit().putString("ai2_file_identity_keys", all.toString())
+                        .apply();
+            }
+            return key;
+        } catch (Exception e) {
+            return identity;
+        }
+    }
+
+    /** Carry a file's specific key to its new identity (save-as,
+     *  first save of an unsaved tab, in-app rename). */
+    public synchronized void migrateFileIdentity(String oldIdentity,
+                                                 String newIdentity) {
+        if (oldIdentity == null || newIdentity == null
+                || oldIdentity.isEmpty() || newIdentity.isEmpty()
+                || oldIdentity.equals(newIdentity)) return;
+        try {
+            JSONObject all = new JSONObject(
+                    sp.getString("ai2_file_identity_keys", "{}"));
+            String key = all.optString(oldIdentity, "");
+            if (key.isEmpty()) {
+                // No specific key yet: a legacy conversation may be
+                // bound straight to the old identity; adopt it.
+                String legacyConv = fileConversationId(oldIdentity);
+                if (!legacyConv.isEmpty()) {
+                    key = specificFileKey(newIdentity);
+                    setFileConversationId(key, legacyConv);
+                }
+                return;
+            }
+            all.put(newIdentity, key);
+            sp.edit().putString("ai2_file_identity_keys", all.toString())
+                    .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Specific file key -> conversation id. Each .py file gets its
+     *  own AI conversation; asking again from the same file reuses it. */
+    public String fileConversationId(String fileKey) {
+        return mappedConversationId("ai2_file_sessions", fileKey);
+    }
+
+    public void setFileConversationId(String fileKey, String convId) {
+        setMappedConversationId("ai2_file_sessions", fileKey, convId, 60);
+    }
+
+    private String mappedConversationId(String prefKey, String key) {
+        if (key == null || key.isEmpty()) return "";
+        try {
+            JSONObject all = new JSONObject(sp.getString(prefKey, "{}"));
+            return all.optString(key, "");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void setMappedConversationId(String prefKey, String key,
+                                         String convId, int keep) {
+        if (key == null || key.isEmpty() || convId == null) return;
+        try {
+            JSONObject all = new JSONObject(sp.getString(prefKey, "{}"));
+            all.remove(key);
+            all.put(key, convId);
+            // Keep only the most recent mappings.
+            while (all.length() > keep) {
+                java.util.Iterator<String> keys = all.keys();
+                if (!keys.hasNext()) break;
+                all.remove(keys.next());
+            }
+            sp.edit().putString(prefKey, all.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Upserts a conversation and stamps updatedAt to now. */
+    public synchronized void saveConversation(Conversation c) {
+        if (c == null) return;
+        if (!BuildConfig.DEV_TOOLS
+                && SelfCheck.ASSISTANT_ID.equals(c.assistantId)) return;
+        if (c.id == null || c.id.trim().isEmpty()) c.id = UUID.randomUUID().toString();
+        if (c.title == null) c.title = "";
+        if (c.assistantId == null) c.assistantId = "";
+        if (c.providerId == null) c.providerId = "";
+        if (c.model == null) c.model = "";
+        if (c.messages == null) c.messages = new JSONArray();
+        long now = System.currentTimeMillis();
+        if (c.createdAt <= 0) c.createdAt = now;
+        c.updatedAt = now;
+        List<Conversation> list = conversations();
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(c.id)) {
+                list.set(i, c);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.add(c);
+        writeConversations(list);
+    }
+
+    /** Rename without bumping updatedAt (no list reordering). */
+    public synchronized void renameConversation(String id, String title,
+                                                boolean manual, boolean auto) {
+        if (id == null || title == null) return;
+        List<Conversation> list = conversations();
+        for (Conversation c : list) {
+            if (id.equals(c.id)) {
+                c.title = title;
+                c.titleManual = manual;
+                c.titleAuto = auto;
+                writeConversations(list);
+                return;
+            }
+        }
+    }
+
+    /** Delete every conversation except the main one. Returns count. */
+    public synchronized int deleteAllExcept(String keepId) {
+        List<Conversation> list = conversations();
+        int before = list.size();
+        list.removeIf(c -> keepId == null || !keepId.equals(c.id));
+        writeConversations(list);
+        return before - list.size();
+    }
+
+    public synchronized void deleteConversation(String id) {
+        if (id == null) return;
+        List<Conversation> list = conversations();
+        list.removeIf(c -> id.equals(c.id));
+        writeConversations(list);
+    }
+
+    private void writeConversations(List<Conversation> list) {
+        conversationCache = new ArrayList<>(list);
+        // Serialize + write off the UI thread, coalescing bursts
+        // (send / stream-done / title saves land back to back).
+        convPersistSnapshot = conversationCache;
+        convPersistSp = sp;
+        convDir();
+        if (convPersistPending) return;
+        convPersistPending = true;
+        PERSIST.execute(() -> {
+            // Small debounce so a burst becomes one write.
+            try { Thread.sleep(250); } catch (Exception ignored) {}
+            persistConversationsNow();
+        });
+    }
+
+    /**
+     * Cheap change fingerprint: every mutation path (save, rename,
+     * star, append) bumps updatedAt, title or message count, so an
+     * unchanged fingerprint means the file on disk is already this
+     * conversation and re-serializing it would be pure waste.
+     */
+    private static String conversationPrint(Conversation c) {
+        int n = c.messages == null ? 0 : c.messages.length();
+        Object last = n > 0 ? c.messages.opt(n - 1) : null;
+        return c.updatedAt + "|" + n + "|"
+                + System.identityHashCode(last) + "|"
+                + (c.title == null ? 0 : c.title.hashCode()) + "|"
+                + (c.model == null ? 0 : c.model.hashCode()) + "|"
+                + (c.assistantId == null ? 0 : c.assistantId.hashCode())
+                + "|" + (c.providerId == null ? 0
+                        : c.providerId.hashCode())
+                + "|" + c.titleManual + c.titleAuto;
+    }
+
+    private static String convFileName(String id) {
+        return id.replaceAll("[^A-Za-z0-9._-]", "_") + ".json";
+    }
+
+    /**
+     * Stream one conversation to its file: meta first, then each
+     * message serialized individually, so peak memory is the
+     * largest single message, never the whole history. Written to
+     * a temp file and renamed over the old one.
+     */
+    private static boolean writeConversationFile(java.io.File dir,
+                                                 Conversation c) {
+        java.io.File tmp = new java.io.File(dir,
+                convFileName(c.id) + ".tmp");
+        java.io.File dst = new java.io.File(dir, convFileName(c.id));
+        try {
+            if (!dir.exists()) dir.mkdirs();
+            JSONObject meta = new JSONObject();
+            meta.put("id", c.id);
+            meta.put("title", c.title);
+            meta.put("createdAt", c.createdAt);
+            meta.put("updatedAt", c.updatedAt);
+            meta.put("assistantId", c.assistantId);
+            meta.put("providerId", c.providerId);
+            meta.put("model", c.model);
+            meta.put("titleManual", c.titleManual);
+            meta.put("titleAuto", c.titleAuto);
+            String head = meta.toString();
+            try (java.io.BufferedWriter w = new java.io.BufferedWriter(
+                    new java.io.OutputStreamWriter(
+                            new java.io.FileOutputStream(tmp),
+                            StandardCharsets.UTF_8), 64 * 1024)) {
+                w.write(head, 0, head.length() - 1);
+                w.write(",\"messages\":[");
+                JSONArray msgs = c.messages == null
+                        ? new JSONArray() : c.messages;
+                for (int i = 0; i < msgs.length(); i++) {
+                    if (i > 0) w.write(',');
+                    Object m = msgs.opt(i);
+                    w.write(m == null ? "null" : m.toString());
+                }
+                w.write("]}");
+            }
+            if (!tmp.renameTo(dst)) {
+                // API-24-safe replace (Files.move is API 26).
+                if (dst.exists()) dst.delete();
+                if (!tmp.renameTo(dst)) return false;
+            }
+            return true;
+        } catch (Throwable e) {
+            // Includes OutOfMemoryError: keep the previous file and
+            // let the other conversations save; never crash here.
+            try { tmp.delete(); } catch (Throwable ignored) {}
+            return false;
+        }
+    }
+
+    private static void persistConversationsNow() {
+        List<Conversation> list = convPersistSnapshot;
+        SharedPreferences target = convPersistSp;
+        java.io.File dir = convPersistDir;
+        convPersistPending = false;
+        if (list == null || dir == null) return;
+        java.util.Set<String> liveIds = new java.util.HashSet<>();
+        boolean allWritten = true;
+        for (Conversation c : list) {
+            if (c == null || c.id == null || c.id.isEmpty()) continue;
+            liveIds.add(c.id);
+            String print = conversationPrint(c);
+            synchronized (convPersistedPrint) {
+                if (print.equals(convPersistedPrint.get(c.id))) continue;
+            }
+            // A message may be appended mid-write by the UI thread;
+            // one retry with a fresh fingerprint covers it.
+            boolean ok = writeConversationFile(dir, c);
+            if (!ok) {
+                try { Thread.sleep(120); } catch (Exception ignored) {}
+                ok = writeConversationFile(dir, c);
+            }
+            if (ok) {
+                synchronized (convPersistedPrint) {
+                    convPersistedPrint.put(c.id, conversationPrint(c));
+                    convPersistedIds.add(c.id);
+                }
+            } else {
+                allWritten = false;
+            }
+        }
+        // Remove files of deleted conversations.
+        synchronized (convPersistedPrint) {
+            java.util.Iterator<String> it = convPersistedIds.iterator();
+            while (it.hasNext()) {
+                String id = it.next();
+                if (!liveIds.contains(id)) {
+                    try {
+                        new java.io.File(dir, convFileName(id)).delete();
+                    } catch (Throwable ignored) {}
+                    convPersistedPrint.remove(id);
+                    it.remove();
+                }
+            }
+        }
+        if (allWritten && convLegacyPending && target != null) {
+            convLegacyPending = false;
+            try {
+                target.edit().remove(K_CONVERSATIONS).apply();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Flush any pending conversation write (call from onPause). */
+    public void flushConversations() {
+        if (!convPersistPending && convPersistSnapshot == null) return;
+        PERSIST.execute(AiStore::persistConversationsNow);
+    }
+
+    private static Conversation conversationFromJson(JSONObject o) {
+        Conversation c = new Conversation();
+        c.id = o.optString("id", "");
+        c.title = o.optString("title", "");
+        c.createdAt = o.optLong("createdAt", 0);
+        c.updatedAt = o.optLong("updatedAt", 0);
+        c.assistantId = o.optString("assistantId", "");
+        c.providerId = o.optString("providerId", "");
+        c.model = o.optString("model", "");
+        c.titleManual = o.optBoolean("titleManual", false);
+        c.titleAuto = o.optBoolean("titleAuto", false);
+        JSONArray m = o.optJSONArray("messages");
+        c.messages = m == null ? new JSONArray() : m;
+        return c;
+    }
+
+    // ---------- default provider / model ----------
+
+    public String defaultProviderId() {
+        return sp.getString(K_DEFAULT_PROVIDER, "");
+    }
+
+    public String defaultModel() {
+        return sp.getString(K_DEFAULT_MODEL, "");
+    }
+
+    public void setDefault(String providerId, String model) {
+        sp.edit()
+                .putString(K_DEFAULT_PROVIDER, providerId == null ? "" : providerId)
+                .putString(K_DEFAULT_MODEL, model == null ? "" : model)
+                .apply();
+    }
+
+    // ---------- token usage ----------
+
+    public synchronized void addUsage(int prompt, int completion, boolean estimated) {
+        if (prompt <= 0 && completion <= 0) return;
+        try {
+            JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
+            String today = todayKey();
+            JSONObject day = all.optJSONObject(today);
+            if (day == null) day = new JSONObject();
+            day.put("prompt", day.optInt("prompt", 0) + Math.max(0, prompt));
+            day.put("completion", day.optInt("completion", 0) + Math.max(0, completion));
+            day.put("estimated", day.optBoolean("estimated", false) || estimated);
+            all.put(today, day);
+            // Keep roughly the last month; keys are yyyy-MM-dd so they sort.
+            List<String> keys = new ArrayList<>();
+            Iterator<String> it = all.keys();
+            while (it.hasNext()) keys.add(it.next());
+            keys.sort(String::compareTo);
+            while (keys.size() > 31) all.remove(keys.remove(0));
+            sp.edit().putString(K_USAGE, all.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** {date, prompt, completion, estimated} for today (local time). */
+    public synchronized JSONObject todayUsage() {
+        String today = todayKey();
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
+            JSONObject day = all.optJSONObject(today);
+            out.put("date", today);
+            out.put("prompt", day == null ? 0 : day.optInt("prompt", 0));
+            out.put("completion", day == null ? 0 : day.optInt("completion", 0));
+            out.put("estimated", day != null && day.optBoolean("estimated", false));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private static String todayKey() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+    }
+
+    // ---------- built-in tool permissions & call log ----------
+
+    /** Normalizes a stored level; unknown values fall back to ask. */
+    public static String normalizePermission(String level) {
+        if (PERM_READONLY.equals(level) || PERM_FULL.equals(level)) return level;
+        return PERM_ASK;
+    }
+
+    public static boolean isPermissionLevel(String level) {
+        return PERM_READONLY.equals(level) || PERM_ASK.equals(level)
+                || PERM_FULL.equals(level);
+    }
+
+    public static String permissionLabel(String level) {
+        if (PERM_READONLY.equals(level)) return "只读";
+        if (PERM_FULL.equals(level)) return "完全权限";
+        return "询问用户";
+    }
+
+    public static String categoryLabel(String category) {
+        if (CAT_FILE.equals(category)) return "文件";
+        if (CAT_TERMINAL.equals(category)) return "终端";
+        if (CAT_PIP.equals(category)) return "Pip";
+        if (CAT_SETTINGS.equals(category)) return "设置";
+        if (CAT_APP.equals(category)) return "App 动作";
+        return "读取";
+    }
+
+    /** Pure resolution: a valid category override wins over the global. */
+    public static String resolvePermission(String global, String categoryOverride) {
+        if (isPermissionLevel(categoryOverride)) return categoryOverride;
+        return normalizePermission(global);
+    }
+
+    /** Global level, default 询问用户 (ask). */
+    public String toolPermissionGlobal() {
+        return normalizePermission(sp.getString(K_TOOL_PERM_GLOBAL, PERM_ASK));
+    }
+
+    public void setToolPermissionGlobal(String level) {
+        sp.edit().putString(K_TOOL_PERM_GLOBAL, normalizePermission(level)).apply();
+    }
+
+    /** Category override, or "" when the category follows the global. */
+    public String toolPermissionCategory(String category) {
+        if (category == null) return "";
+        String v = sp.getString(K_TOOL_PERM_PREFIX + category, "");
+        return isPermissionLevel(v) ? v : "";
+    }
+
+    /** Pass "" (or null) to clear the override back to following global. */
+    public void setToolPermissionCategory(String category, String level) {
+        if (category == null || category.isEmpty()) return;
+        if (isPermissionLevel(level)) {
+            sp.edit().putString(K_TOOL_PERM_PREFIX + category, level).apply();
+        } else {
+            sp.edit().remove(K_TOOL_PERM_PREFIX + category).apply();
+        }
+    }
+
+    /** Effective level for a category (read tools are never gated). */
+    public String effectiveToolPermission(String category) {
+        if (CAT_READ.equals(category)) return PERM_FULL;
+        return resolvePermission(toolPermissionGlobal(),
+                toolPermissionCategory(category));
+    }
+
+    /** Short summary for the chat header, e.g. 询问用户 or 完全权限·文件只读. */
+    public String toolPermissionSummary() {
+        String global = toolPermissionGlobal();
+        StringBuilder sb = new StringBuilder(permissionLabel(global));
+        for (String cat : PERM_CATEGORIES) {
+            String override = toolPermissionCategory(cat);
+            if (!override.isEmpty() && !override.equals(global)) {
+                sb.append("·").append(categoryLabel(cat))
+                        .append(permissionLabel(override));
+            }
+        }
+        return sb.toString();
+    }
+
+    // ---------- per-tool enable switches (MCP panel / MCP page) ----------
+    // Default on; turning one off removes it from the schemas offered
+    // to the model and refuses execution. Persisted per tool name.
+    public boolean builtinToolEnabled(String name) {
+        return sp.getBoolean("ai2_tool_on_" + name, true);
+    }
+
+    public void setBuiltinToolEnabled(String name, boolean enabled) {
+        sp.edit().putBoolean("ai2_tool_on_" + name, enabled).apply();
+    }
+
+    /**
+     * Records one built-in tool call locally (newest first, capped).
+     * status: ok / denied / error. permission: the effective level the
+     * call ran under ("read" for read tools).
+     */
+    // Parsed tool-log cache: addToolLog runs after every tool call
+    // and used to re-parse + re-serialise the whole (<=100 entry)
+    // JSON array each time. Keyed by the raw stored string, so an
+    // external change still re-parses. Guarded by a static lock
+    // because AiStore instances are created freely per call site.
+    private static final Object TOOL_LOG_LOCK = new Object();
+    private static JSONArray toolLogCache;
+    private static String toolLogCacheRaw;
+
+    public void addToolLog(String tool, String argsSummary,
+                           String status, String permission) {
+        synchronized (TOOL_LOG_LOCK) {
+            try {
+                JSONArray log = toolLogsLocked();
+                JSONObject entry = new JSONObject();
+                entry.put("time", System.currentTimeMillis());
+                entry.put("tool", tool == null ? "" : tool);
+                entry.put("args", argsSummary == null ? "" : argsSummary);
+                entry.put("status", status == null ? "" : status);
+                entry.put("permission",
+                        permission == null ? "" : permission);
+                JSONArray out = new JSONArray();
+                out.put(entry);
+                for (int i = 0; i < log.length()
+                        && out.length() < MAX_TOOL_LOG; i++) {
+                    out.put(log.opt(i));
+                }
+                String raw = out.toString();
+                toolLogCache = out;
+                toolLogCacheRaw = raw;
+                sp.edit().putString(K_TOOL_LOG, raw).apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Recent tool calls, newest first: [{time,tool,args,status,permission}]. */
+    public JSONArray toolLogs() {
+        synchronized (TOOL_LOG_LOCK) {
+            return toolLogsLocked();
+        }
+    }
+
+    private JSONArray toolLogsLocked() {
+        try {
+            String raw = sp.getString(K_TOOL_LOG, "[]");
+            if (toolLogCache != null && raw != null
+                    && raw.equals(toolLogCacheRaw)) {
+                return toolLogCache;
+            }
+            JSONArray parsed = new JSONArray(raw == null ? "[]" : raw);
+            toolLogCache = parsed;
+            toolLogCacheRaw = raw;
+            return parsed;
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    public void clearToolLogs() {
+        synchronized (TOOL_LOG_LOCK) {
+            toolLogCache = null;
+            toolLogCacheRaw = null;
+            sp.edit().remove(K_TOOL_LOG).apply();
+        }
+    }
+
+    // ---------- token estimate & context compression ----------
+
+    /**
+     * Weighted token estimate: CJK ~0.75 token/char, ASCII word
+     * chars ~0.28, whitespace ~0.1, other symbols ~0.5. Much closer
+     * than chars/2 for mixed Chinese/code/JSON text.
+     */
+    public static int estimateTokens(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        // Bounded scan: a multi-MB tool result / pasted file must not
+        // be walked char by char on every render/send. Sample the
+        // head and scale; the estimate only drives display counts
+        // and the rough context budget.
+        int len = text.length();
+        int scan = Math.min(len, 4096);
+        double tokens = 0;
+        for (int i = 0; i < scan; i++) {
+            char c = text.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF || c >= 0x3400 && c <= 0x4DBF
+                    || c >= 0xF900 && c <= 0xFAFF) {
+                tokens += 0.75;
+            } else if (c < 128 && Character.isLetterOrDigit(c)) {
+                tokens += 0.28;
+            } else if (Character.isWhitespace(c)) {
+                tokens += 0.1;
+            } else {
+                tokens += 0.5;
+            }
+        }
+        if (scan < len) tokens = tokens * len / scan;
+        return Math.max(1, (int) Math.round(tokens));
+    }
+
+    /**
+     * Approximate serialized size of a JSON value WITHOUT building
+     * the string: string lengths are O(1), so a base64 image part
+     * costs nothing to size. Stops early once {@code cap} is passed
+     * (returns some value &gt; cap), so sizing a huge message against
+     * a small remaining budget is O(keys), not O(chars). Escapes are
+     * not counted; callers use this for rough budgets only.
+     */
+    public static long estimateValueChars(Object v, long cap) {
+        if (v == null || v == JSONObject.NULL) return 4;
+        if (v instanceof String) return ((String) v).length() + 2L;
+        if (v instanceof JSONObject) {
+            JSONObject o = (JSONObject) v;
+            long sum = 2;
+            Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                sum += k.length() + 3L
+                        + estimateValueChars(o.opt(k), cap - sum);
+                if (sum > cap) return sum;
+            }
+            return sum;
+        }
+        if (v instanceof JSONArray) {
+            JSONArray a = (JSONArray) v;
+            long sum = 2;
+            for (int i = 0; i < a.length(); i++) {
+                sum += 1 + estimateValueChars(a.opt(i), cap - sum);
+                if (sum > cap) return sum;
+            }
+            return sum;
+        }
+        return 16;
+    }
+
+    /** Capped serialized-size estimate of one message; see above. */
+    public static long estimateMessageChars(JSONObject msg, long cap) {
+        return msg == null ? 0 : estimateValueChars(msg, cap);
+    }
+
+    /**
+     * Token estimate of one message's text content without
+     * concatenating parts: string content is sampled by
+     * {@link #estimateTokens(String)}, multimodal parts contribute
+     * their text only (image payloads are never scanned).
+     */
+    public static int estimateMessageTokens(JSONObject msg) {
+        if (msg == null) return 0;
+        Object content = msg.opt("content");
+        if (content instanceof String) {
+            return estimateTokens((String) content);
+        }
+        if (content instanceof JSONArray) {
+            JSONArray parts = (JSONArray) content;
+            long sum = 0;
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject part = parts.optJSONObject(i);
+                if (part != null) {
+                    sum += estimateTokens(part.optString("text", ""));
+                }
+            }
+            return (int) Math.min(Integer.MAX_VALUE, sum);
+        }
+        return 0;
+    }
+
+    /** Total text length of a message's content, no concatenation. */
+    public static long contentTextLength(JSONObject msg) {
+        if (msg == null) return 0;
+        Object content = msg.opt("content");
+        if (content instanceof String) return ((String) content).length();
+        if (content instanceof JSONArray) {
+            JSONArray parts = (JSONArray) content;
+            long sum = 0;
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject part = parts.optJSONObject(i);
+                if (part != null) sum += part.optString("text", "").length();
+            }
+            return sum;
+        }
+        return 0;
+    }
+
+    /**
+     * Shallow copy of a message minus the named keys. Values (the
+     * content string / parts array / tool_calls) are shared by
+     * reference, so copying a message carrying a multi-MB image
+     * costs O(keys), never a serialize+reparse deep copy. Callers
+     * must treat shared nested values as read-only.
+     */
+    public static JSONObject shallowCopy(JSONObject msg, String... dropKeys) {
+        JSONObject copy = new JSONObject();
+        if (msg == null) return copy;
+        Iterator<String> keys = msg.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            boolean drop = false;
+            if (dropKeys != null) {
+                for (String d : dropKeys) {
+                    if (k.equals(d)) { drop = true; break; }
+                }
+            }
+            if (drop) continue;
+            try {
+                copy.put(k, msg.opt(k));
+            } catch (Exception ignored) {
+            }
+        }
+        return copy;
+    }
+
+    /** How many recent messages are sent (context compression);
+     *  0 = no count limit (char budget still applies). */
+    public int contextKeepRecent() {
+        return sp.getInt("ai2_context_keep_recent", 0); // default: unlimited, no compression
+    }
+
+    public void setContextKeepRecent(int keep) {
+        sp.edit().putInt("ai2_context_keep_recent", Math.max(0, keep)).apply();
+    }
+
+    // ---------- chat preferences ----------
+
+    /** Thinking depth 0..100 (slider); mapped to reasoning effort. */
+    public int thinkingDepth() {
+        return Math.max(0, Math.min(100, sp.getInt("ai2_thinking_depth", 50)));
+    }
+
+    public void setThinkingDepth(int depth) {
+        sp.edit().putInt("ai2_thinking_depth",
+                Math.max(0, Math.min(100, depth))).apply();
+    }
+
+    public boolean webSearchOn() {
+        return sp.getBoolean("ai2_web_search", false);
+    }
+
+    public void setWebSearchOn(boolean on) {
+        sp.edit().putBoolean("ai2_web_search", on).apply();
+    }
+
+    public String webSearchProvider() {
+        return sp.getString("ai2_web_search_provider", "bing");
+    }
+
+    public void setWebSearchProvider(String provider) {
+        sp.edit().putString("ai2_web_search_provider",
+                provider == null ? "bing" : provider).apply();
+    }
+
+    /** Favorite models as "providerId\u0001model" entries. */
+    public java.util.Set<String> favoriteModels() {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        try {
+            JSONArray a = new JSONArray(sp.getString("ai2_favorite_models", "[]"));
+            for (int i = 0; i < a.length(); i++) out.add(a.optString(i, ""));
+        } catch (Exception ignored) {
+        }
+        out.remove("");
+        return out;
+    }
+
+    public boolean isFavoriteModel(String providerId, String model) {
+        return favoriteModels().contains(providerId + "\u0001" + model);
+    }
+
+    public void toggleFavoriteModel(String providerId, String model) {
+        java.util.Set<String> favorites = favoriteModels();
+        String key = providerId + "\u0001" + model;
+        if (favorites.contains(key)) favorites.remove(key);
+        else favorites.add(key);
+        sp.edit().putString("ai2_favorite_models",
+                new JSONArray(favorites).toString()).apply();
+    }
+
+    public boolean notifyOnDone() {
+        return sp.getBoolean("ai2_notify_done", false);
+    }
+
+    public void setNotifyOnDone(boolean on) {
+        sp.edit().putBoolean("ai2_notify_done", on).apply();
+    }
+
+    public boolean showTokenRow() {
+        return sp.getBoolean("ai2_show_token_row", true);
+    }
+
+    public void setShowTokenRow(boolean show) {
+        sp.edit().putBoolean("ai2_show_token_row", show).apply();
+    }
+
+    /** Raw per-day usage map {yyyy-MM-dd: {prompt, completion}}. */
+    public synchronized JSONObject usageByDay() {
+        try {
+            return new JSONObject(sp.getString(K_USAGE, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+
+    // ---------- extensions (quick / inject / world / skills) ----------
+
+    public static final String EXT_QUICK = "quick";
+    public static final String EXT_INJECT = "inject";
+    public static final String EXT_WORLD = "world";
+    public static final String EXT_SKILLS = "skills";
+
+    public static final class ExtensionItem {
+        public String id = "";
+        public String name = "";
+        public String content = "";
+        public String keywords = "";
+        public boolean enabled = true;
+    }
+
+    private static String extKey(String kind) {
+        return "ai2_ext_" + (kind == null ? EXT_QUICK : kind);
+    }
+
+    public synchronized List<ExtensionItem> extensions(String kind) {
+        List<ExtensionItem> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(sp.getString(extKey(kind), "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o == null) continue;
+                ExtensionItem item = new ExtensionItem();
+                item.id = o.optString("id", "");
+                item.name = o.optString("name", "");
+                item.content = o.optString("content", "");
+                item.keywords = o.optString("keywords", "");
+                item.enabled = o.optBoolean("enabled", true);
+                if (!item.content.trim().isEmpty()) out.add(item);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public synchronized void saveExtension(String kind, ExtensionItem item) {
+        if (item == null || item.content == null
+                || item.content.trim().isEmpty()) return;
+        if (!BuildConfig.DEV_TOOLS && (isSelfCheckText(item.name)
+                || isSelfCheckText(item.content))) return;
+        if (item.id == null || item.id.isEmpty()) {
+            item.id = java.util.UUID.randomUUID().toString();
+        }
+        if (item.name == null || item.name.trim().isEmpty()) {
+            String first = item.content.trim().split("\n")[0].trim();
+            item.name = first.length() > 20
+                    ? first.substring(0, 20) + "…" : first;
+        }
+        List<ExtensionItem> list = extensions(kind);
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (item.id.equals(list.get(i).id)) {
+                list.set(i, item);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.add(0, item);
+        writeExtensions(kind, list);
+    }
+
+    public synchronized void deleteExtension(String kind, String id) {
+        List<ExtensionItem> list = extensions(kind);
+        list.removeIf(item -> id != null && id.equals(item.id));
+        writeExtensions(kind, list);
+    }
+
+    private void writeExtensions(String kind, List<ExtensionItem> list) {
+        JSONArray a = new JSONArray();
+        try {
+            for (ExtensionItem item : list) {
+                JSONObject o = new JSONObject();
+                o.put("id", item.id);
+                o.put("name", item.name);
+                o.put("content", item.content);
+                o.put("keywords", item.keywords);
+                o.put("enabled", item.enabled);
+                a.put(o);
+            }
+        } catch (Exception ignored) {
+        }
+        sp.edit().putString(extKey(kind), a.toString()).apply();
+    }
+
+    /**
+     * System-prompt block from enabled extensions: mode injections and
+     * skills always apply; world-book entries apply when a keyword hits
+     * the latest user text (entries without keywords always apply).
+     */
+    public String extensionPrompt(String latestUserText) {
+        StringBuilder sb = new StringBuilder();
+        appendExtensions(sb, EXT_INJECT, "模式注入", null);
+        appendExtensions(sb, EXT_SKILLS, "Skills", null);
+        appendExtensions(sb, EXT_WORLD, "世界书",
+                latestUserText == null ? "" : latestUserText);
+        return sb.toString().trim();
+    }
+
+    private void appendExtensions(StringBuilder sb, String kind,
+                                  String label, String matchText) {
+        for (ExtensionItem item : extensions(kind)) {
+            if (!item.enabled) continue;
+            if (matchText != null && item.keywords != null
+                    && !item.keywords.trim().isEmpty()) {
+                boolean hit = false;
+                for (String kw : item.keywords.split("[,，、\\s]+")) {
+                    if (!kw.isEmpty() && matchText.contains(kw)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) continue;
+            }
+            sb.append("\n【").append(label);
+            if (item.name != null && !item.name.trim().isEmpty()) {
+                sb.append(" · ").append(item.name.trim());
+            }
+            sb.append("】\n").append(item.content.trim()).append("\n");
+        }
+    }
+
+    // ---------- context trimming ----------
+
+    /**
+     * Trims a message array to roughly maxChars of JSON text, keeping
+     * every system message plus the most recent whole turns. An
+     * assistant message carrying tool_calls and the tool results that
+     * follow it form one unit and are never split, so the result never
+     * starts with an orphan tool message or leaves a tool_calls
+     * assistant without its results. The newest unit is always kept,
+     * even if it alone exceeds the budget. Callers detect trimming by
+     * comparing lengths. Sizing uses capped length estimates (never
+     * serializes a message) and the result shares message objects
+     * with the input — callers must not mutate them in place; use
+     * {@link #shallowCopy} copy-on-write for the few they change.
+     */
+    public static JSONArray trimContext(JSONArray messages, int maxChars) {
+        return trimContext(messages, maxChars, 0);
+    }
+
+    /**
+     * Context compression: system messages plus only the most
+     * recent keepRecent messages (whole tool units, never split),
+     * additionally bounded by the char budget. Stored history is
+     * untouched; only what is sent is compressed.
+     */
+    public static JSONArray trimContext(JSONArray messages, int maxChars,
+                                        int keepRecent) {
+        JSONArray out = new JSONArray();
+        if (messages == null || messages.length() == 0) return out;
+        if (maxChars <= 0) maxChars = 1;
+
+        List<JSONObject> system = new ArrayList<>();
+        List<List<JSONObject>> units = new ArrayList<>();
+        int i = 0;
+        while (i < messages.length()) {
+            JSONObject m = messages.optJSONObject(i);
+            i++;
+            if (m == null) continue;
+            String role = m.optString("role", "");
+            if ("system".equals(role)) {
+                system.add(m);
+                continue;
+            }
+            List<JSONObject> unit = new ArrayList<>();
+            unit.add(m);
+            if ("assistant".equals(role) && m.optJSONArray("tool_calls") != null
+                    && m.optJSONArray("tool_calls").length() > 0) {
+                while (i < messages.length()) {
+                    JSONObject next = messages.optJSONObject(i);
+                    if (next == null || !"tool".equals(next.optString("role", ""))) break;
+                    unit.add(next);
+                    i++;
+                }
+            }
+            units.add(unit);
+        }
+
+        long budget = maxChars;
+        for (JSONObject m : system) {
+            budget -= estimateMessageChars(m, Math.max(0, budget));
+        }
+
+        int keepFrom = units.size();
+        long used = 0;
+        for (int u = units.size() - 1; u >= 0; u--) {
+            // Cap each unit's sizing at the remaining budget: a unit
+            // bigger than that only needs to know it does not fit,
+            // so base64 payloads are never serialized or scanned.
+            long cap = Math.max(0, budget - used);
+            long unitChars = 0;
+            for (JSONObject m : units.get(u)) {
+                unitChars += estimateMessageChars(m, cap - unitChars);
+                if (unitChars > cap) break;
+            }
+            boolean isNewest = u == units.size() - 1;
+            if (!isNewest && used + unitChars > budget) break;
+            used += unitChars;
+            keepFrom = u;
+            if (used >= budget) break;
+        }
+
+        if (keepRecent > 0) {
+            int kept = 0;
+            for (int u = keepFrom; u < units.size(); u++) kept += units.get(u).size();
+            while (kept > keepRecent && keepFrom < units.size() - 1) {
+                kept -= units.get(keepFrom).size();
+                keepFrom++;
+            }
+        }
+
+        for (JSONObject m : system) out.put(m);
+        for (int u = keepFrom; u < units.size(); u++) {
+            for (JSONObject m : units.get(u)) out.put(m);
+        }
+        return out;
+    }
+}
