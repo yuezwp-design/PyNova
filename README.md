@@ -53,6 +53,14 @@ AI 通过内置 MCP 工具真正操作 App 与项目，共 **86 个**（客户�
 | --- | --- | --- |
 | ![控制台](docs/screenshots/04-console.jpg) | ![AI 助手](docs/screenshots/05-ai.jpg) | ![设置](docs/screenshots/06-settings.jpg) |
 
+| 编辑器工具 | 功能窗口 | 文件管理 |
+| --- | --- | --- |
+| ![编辑器工具](docs/screenshots/07-editor-tools.jpg) | ![功能窗口](docs/screenshots/08-function-window.jpg) | ![文件管理](docs/screenshots/09-file-manager.jpg) |
+
+| AI 添加 | Pip 方案与库包 |  |
+| --- | --- | --- |
+| ![AI 添加](docs/screenshots/10-ai-add.jpg) | ![Pip 方案与库包](docs/screenshots/11-pip-packs.jpg) |  |
+
 ### 更新日志
 
 见 [CHANGELOG.md](CHANGELOG.md)，v2.0.0 相对 v1.9.8 的更新内容在其中。
@@ -132,6 +140,14 @@ The AI operates the app and your project through built-in MCP tools — **86** i
 | Console | AI Assistant | Settings |
 | --- | --- | --- |
 | ![Console](docs/screenshots/04-console.jpg) | ![AI Assistant](docs/screenshots/05-ai.jpg) | ![Settings](docs/screenshots/06-settings.jpg) |
+
+| Editor Tools | Function Window | File Manager |
+| --- | --- | --- |
+| ![Editor Tools](docs/screenshots/07-editor-tools.jpg) | ![Function Window](docs/screenshots/08-function-window.jpg) | ![File Manager](docs/screenshots/09-file-manager.jpg) |
+
+| AI Add | Pip Plans & Packs |  |
+| --- | --- | --- |
+| ![AI Add](docs/screenshots/10-ai-add.jpg) | ![Pip Plans & Packs](docs/screenshots/11-pip-packs.jpg) |  |
 
 ### Notes
 
