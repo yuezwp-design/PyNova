@@ -4,6 +4,36 @@
 
 [中文](#中文) · [English](#english)
 
+## v2.0.0 更新介绍
+
+相对 v1.9.8 的大版本更新：
+
+- **文件管理重做**：左侧抽屉文件管理（面包屑路径、点击路径输入跳转、书签菜单、返回上一级，范围不离开 `/storage/emulated/0`），长按多选批量压缩/解压，可放大为全屏并与抽屉实时同步；打开文件夹即项目。
+- **编辑器**：底部/右侧空白真修（悬浮球直接浮在编辑器上），功能窗口只保留常用项且不可用变灰，底栏快捷键可自定义，代码整理、标签长按菜单，弹窗与布局全面扁平美化。
+- **AI 助手**：工具/思考低高度时间线（就地展开、显示时长，生成完与中断后不消失），点底部 token 行弹用量窗，代码框与来源胶囊美化，深色模式白底白字修复，长会话只渲染最近消息解决卡顿，MCP 工具增至 86 个（客户端）。
+- **Pip 与预制库包**：新增「方案」标签（5 个预制方案 + 自建方案，点方案查看全部库），GitHub 预制库包共 29 个原生库（sha256 校验，Releases 的 `packs-v1` 下载），Flask+MarkupSafe 整链预置。
+- **关于页**：新增开源地址、GitHub 检测更新、预制库包列表。包名与签名不变，可覆盖安装 v1.9.8，数据不丢。
+
+完整更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 界面预览
+
+| 编辑器 | 终端 | 解释器 |
+| --- | --- | --- |
+| ![编辑器](docs/screenshots/01-editor.jpg) | ![终端](docs/screenshots/02-terminal.jpg) | ![解释器](docs/screenshots/03-interpreter.jpg) |
+
+| 控制台 | AI 助手 | 设置 |
+| --- | --- | --- |
+| ![控制台](docs/screenshots/04-console.jpg) | ![AI 助手](docs/screenshots/05-ai.jpg) | ![设置](docs/screenshots/06-settings.jpg) |
+
+| 编辑器工具 | 功能窗口 | 文件管理 |
+| --- | --- | --- |
+| ![编辑器工具](docs/screenshots/07-editor-tools.jpg) | ![功能窗口](docs/screenshots/08-function-window.jpg) | ![文件管理](docs/screenshots/09-file-manager.jpg) |
+
+| AI 添加 | Pip 方案与库包 |  |
+| --- | --- | --- |
+| ![AI 添加](docs/screenshots/10-ai-add.jpg) | ![Pip 方案与库包](docs/screenshots/11-pip-packs.jpg) |  |
+
 ## 中文
 
 ### 功能
@@ -43,24 +73,6 @@ AI 通过内置 MCP 工具真正操作 App 与项目，共 **86 个**（客户�
 
 **用法**：设置 → AI 助手，添加供应商填地址与 Key → 获取模型勾选添加 → 回到 AI 页直接提问，例如「读一下当前文件并修掉报错」「给这个项目加一个计算器模块并运行测试」，AI 会调用工具完成并汇报结果。
 
-### 界面预览
-
-| 编辑器 | 终端 | 解释器 |
-| --- | --- | --- |
-| ![编辑器](docs/screenshots/01-editor.jpg) | ![终端](docs/screenshots/02-terminal.jpg) | ![解释器](docs/screenshots/03-interpreter.jpg) |
-
-| 控制台 | AI 助手 | 设置 |
-| --- | --- | --- |
-| ![控制台](docs/screenshots/04-console.jpg) | ![AI 助手](docs/screenshots/05-ai.jpg) | ![设置](docs/screenshots/06-settings.jpg) |
-
-| 编辑器工具 | 功能窗口 | 文件管理 |
-| --- | --- | --- |
-| ![编辑器工具](docs/screenshots/07-editor-tools.jpg) | ![功能窗口](docs/screenshots/08-function-window.jpg) | ![文件管理](docs/screenshots/09-file-manager.jpg) |
-
-| AI 添加 | Pip 方案与库包 |  |
-| --- | --- | --- |
-| ![AI 添加](docs/screenshots/10-ai-add.jpg) | ![Pip 方案与库包](docs/screenshots/11-pip-packs.jpg) |  |
-
 ### 更新日志
 
 见 [CHANGELOG.md](CHANGELOG.md)，v2.0.0 相对 v1.9.8 的更新内容在其中。
@@ -93,6 +105,11 @@ gradle :app:assembleDebug
 ## English
 
 PyNova is a Python interpreter and code editor for Android (arm64), with Python 3.12 built in.
+
+### What's new in v2.0.0
+
+A major update over v1.9.8: redesigned drawer file manager (breadcrumb path, tap-to-jump path input, bookmarks, multi-select zip/unzip, full-screen sync; open a folder as a project), editor blank-area fixes with floating buttons over the editor, customizable bottom shortcut bar, AI tool/thinking timeline with token usage popup and long-chat rendering fix, 86 client MCP tools, Pip plans plus 29 GitHub native library packs, and an About page with open-source link, GitHub update check, and pack list. Same package and signature — installs over v1.9.8 without losing data. See [CHANGELOG.md](CHANGELOG.md) and the screenshots above.
+
 
 ### Features
 
@@ -130,24 +147,6 @@ The AI operates the app and your project through built-in MCP tools — **86** i
 - **External MCP**: connect external MCP servers (validated on save); their tools join the built-in set under the same permission and toggle controls.
 
 **Usage**: Settings → AI Assistant, add a provider with its endpoint and key → fetch models and tick the ones to add → ask in the AI tab, e.g. "read the current file and fix the errors" or "add a calculator module to this project and run the tests"; the AI calls tools to do the work and reports back.
-
-### Screenshots
-
-| Editor | Terminal | Interpreter |
-| --- | --- | --- |
-| ![Editor](docs/screenshots/01-editor.jpg) | ![Terminal](docs/screenshots/02-terminal.jpg) | ![Interpreter](docs/screenshots/03-interpreter.jpg) |
-
-| Console | AI Assistant | Settings |
-| --- | --- | --- |
-| ![Console](docs/screenshots/04-console.jpg) | ![AI Assistant](docs/screenshots/05-ai.jpg) | ![Settings](docs/screenshots/06-settings.jpg) |
-
-| Editor Tools | Function Window | File Manager |
-| --- | --- | --- |
-| ![Editor Tools](docs/screenshots/07-editor-tools.jpg) | ![Function Window](docs/screenshots/08-function-window.jpg) | ![File Manager](docs/screenshots/09-file-manager.jpg) |
-
-| AI Add | Pip Plans & Packs |  |
-| --- | --- | --- |
-| ![AI Add](docs/screenshots/10-ai-add.jpg) | ![Pip Plans & Packs](docs/screenshots/11-pip-packs.jpg) |  |
 
 ### Notes
 
