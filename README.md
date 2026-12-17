@@ -16,6 +16,33 @@
 6. 学习章节：讲解、示例、练习，进度本地保存
 7. 扁平简约界面，浅色/深色主题，编辑器主题可切换
 
+### AI 助手
+
+- **供应商与模型**：OpenAI 兼容接口，预置 DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter、SiliconFlow 与自定义网关；获取模型后勾选添加，已添加模型不会被刷新覆盖；上下文长度默认 1M，支持视觉（图片输入）、思考深度、自定义 Headers/Body。API Key 只存本机，AndroidKeyStore 加密。
+- **聊天体验**：流式逐字输出、思考过程就地展开、Markdown 实时渲染（表格真网格、代码块一键运行/保存）、图片附件与全屏查看、引用回复、导出对话为 Markdown、收藏消息、长按选择复制；回复末尾小灰字显示步数、tok/s 与上下文用量（来自供应商真实 usage，含缓存量）。
+- **直接改代码**：AI 可读取当前文件与项目、提出修改并写回编辑器（未保存文件同步），写前自动备份，可撤销 AI 修改；编辑器内「AI 辅助」提供解释 / 修改 / 生成，错误栏可一键 AI 分析。
+- **联网搜索**：内置 `web_search`，结果注入上下文并标注来源。
+- **历史与压缩**：聊天实时保存，杀进程可恢复；历史压缩默认无限，可按需设置。
+
+### MCP 工具
+
+AI 通过内置 MCP 工具真正操作 App 与项目，共 **74 个**（客户端），按分类可在设置中逐项开关：
+
+| 分类 | 工具 |
+| --- | --- |
+| 文件 | `list_project_files`、`read_project_file`、`read_file_range`、`read_external_file`、`read_binary`、`file_info`、`create_file`、`write_file`、`delete_file`、`rename_file`、`move_file`、`mkdir`、`zip_project`、`unzip_file`、`list_backups`、`restore_backup`、`cleanup_backups` |
+| 编辑 | `get_current_code`、`patch_file`、`edit_lines`、`apply_multi_edits`、`preview_edit`、`propose_edit`、`format_code`、`search_project`、`outline`、`project_outline`、`editor_reveal`、`add_snippet`、`delete_snippet`、`project_notes` |
+| 运行 | `run_current_file`、`run_python_file`、`run_python_code`、`run_python_image`、`run_and_locate`、`run_lint`、`run_tests`、`check_import`、`get_console_output`、`repl_start`、`repl_send`、`repl_close`、`start_process`、`poll_process`、`kill_process`、`run_terminal_command` |
+| Pip | `pip_list`、`pip_probe`、`pip_install`、`pip_install_requirements`、`pip_uninstall`、`pip_backup`、`pip_rollback`、`pip_uninstall_backup`、`pip_install_log`、`list_installed_packages`、`export_requirements` |
+| Git | `git_init`、`git_status`、`git_log`、`git_diff`、`git_commit`（基于 dulwich，纯 Python） |
+| 系统 | `get_runtime_info`、`get_settings`、`set_setting`、`get_permission_level`、`get_audit_log`、`read_crash_log`、`read_clipboard`、`write_clipboard`、`show_image`、`open_page`、`web_search` |
+
+- **权限三级**：只读 / 询问用户（默认，写文件、运行、装包等先弹确认）/ 完全权限；可按分类单独设置，工具调用有审计日志。
+- **工具展示**：连续工具调用就地折叠，点任意工具打开底部窗口看参数与结果 JSON，可复制/下载；失败结果回传模型自动续跑修正。
+- **外部 MCP**：可接入外部 MCP server（保存时先连接验证），其工具与内置工具一起供 AI 调用，同样受权限与开关控制。
+
+**用法**：设置 → AI 助手，添加供应商填地址与 Key → 获取模型勾选添加 → 回到 AI 页直接提问，例如「读一下当前文件并修掉报错」「给这个项目加一个计算器模块并运行测试」，AI 会调用工具完成并汇报结果。
+
 ### 界面预览
 
 | 编辑器 | 终端 | 解释器 |
@@ -64,6 +91,33 @@ PyNova is a Python interpreter and code editor for Android (arm64), with Python 
 5. AI assistant: locally configured OpenAI-compatible providers and models, streaming chat, tool calling, and external MCP server support
 6. Built-in learning chapters with explanations, examples, and exercises; progress saved locally
 7. Flat, minimal UI with light/dark themes and switchable editor themes
+
+### AI Assistant
+
+- **Providers & models**: OpenAI-compatible API with presets for DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, SiliconFlow, and custom gateways. Fetch models and tick the ones to add; added models are never overwritten by a refresh. Context length defaults to 1M, with vision (image input), thinking depth, and custom Headers/Body. API keys stay on-device, encrypted with AndroidKeyStore.
+- **Chat experience**: streaming output, thinking expandable in place, live Markdown rendering (real table grids, one-tap run/save on code blocks), image attachments with full-screen view, quote-reply, export conversation as Markdown, favorite messages, long-press to select and copy. A small grey line under each reply shows steps, tok/s, and context usage from the provider's real usage data, including cached tokens.
+- **Edits your code directly**: the AI reads the current file and project, proposes changes, and writes them back into the editor (unsaved files stay in sync), with automatic backup before writing and undo for AI edits. In-editor "AI Assist" offers Explain / Modify / Generate, and the error bar has one-tap AI analysis.
+- **Web search**: built-in `web_search` injects results into context with sources cited.
+- **History**: chats are saved in real time and survive process death; history compression is unlimited by default and configurable.
+
+### MCP Tools
+
+The AI operates the app and your project through built-in MCP tools — **74** in the client build — each toggleable by category in settings:
+
+| Category | Tools |
+| --- | --- |
+| Files | `list_project_files`, `read_project_file`, `read_file_range`, `read_external_file`, `read_binary`, `file_info`, `create_file`, `write_file`, `delete_file`, `rename_file`, `move_file`, `mkdir`, `zip_project`, `unzip_file`, `list_backups`, `restore_backup`, `cleanup_backups` |
+| Editing | `get_current_code`, `patch_file`, `edit_lines`, `apply_multi_edits`, `preview_edit`, `propose_edit`, `format_code`, `search_project`, `outline`, `project_outline`, `editor_reveal`, `add_snippet`, `delete_snippet`, `project_notes` |
+| Running | `run_current_file`, `run_python_file`, `run_python_code`, `run_python_image`, `run_and_locate`, `run_lint`, `run_tests`, `check_import`, `get_console_output`, `repl_start`, `repl_send`, `repl_close`, `start_process`, `poll_process`, `kill_process`, `run_terminal_command` |
+| Pip | `pip_list`, `pip_probe`, `pip_install`, `pip_install_requirements`, `pip_uninstall`, `pip_backup`, `pip_rollback`, `pip_uninstall_backup`, `pip_install_log`, `list_installed_packages`, `export_requirements` |
+| Git | `git_init`, `git_status`, `git_log`, `git_diff`, `git_commit` (pure Python, via dulwich) |
+| System | `get_runtime_info`, `get_settings`, `set_setting`, `get_permission_level`, `get_audit_log`, `read_crash_log`, `read_clipboard`, `write_clipboard`, `show_image`, `open_page`, `web_search` |
+
+- **Three permission levels**: Read-only / Ask user (default; writes, runs, and installs prompt first) / Full access, configurable per category, with an audit log of tool calls.
+- **Tool display**: consecutive calls fold in place; tap any tool to see its parameters and result JSON in a bottom sheet, with copy/download. Failures are fed back to the model so it can correct itself and continue.
+- **External MCP**: connect external MCP servers (validated on save); their tools join the built-in set under the same permission and toggle controls.
+
+**Usage**: Settings → AI Assistant, add a provider with its endpoint and key → fetch models and tick the ones to add → ask in the AI tab, e.g. "read the current file and fix the errors" or "add a calculator module to this project and run the tests"; the AI calls tools to do the work and reports back.
 
 ### Screenshots
 
