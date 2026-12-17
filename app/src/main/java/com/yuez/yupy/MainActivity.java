@@ -982,13 +982,11 @@ public class MainActivity extends Activity {
         editor.setTypeface(Typeface.MONOSPACE);
         editor.setGravity(Gravity.TOP | Gravity.START);
         editor.setBackground(null);
-        // Bottom padding is dynamic (updateEditorBottomPadding):
-        // 18dp normally so no blank tail under the last line,
-        // run-FAB height + 8dp (60dp) only when a last line runs
-        // under the FABs. Right padding is FAB width + 8dp so a
-        // long line's end can scroll clear of the FABs sideways.
+        // FABs float directly over the editor (root FrameLayout
+        // overlay). No avoidance padding on right/bottom: uniform
+        // 12dp text inset only, so no blank strip on either edge.
         editor.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
-                Ui.dp(this, 60), Ui.dp(this, 18));
+                Ui.dp(this, 12), Ui.dp(this, 12));
         editor.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
             if (r - l != orr - ol) scheduleEditorBottomPadding();
             if (b - t != ob - ot) {
@@ -4649,16 +4647,9 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Editor bottom padding, sized to what the FABs actually cover.
-     * The FABs occupy the right 120dp and overlap the editor's
-     * bottom corner, so only a line running into that corner
-     * needs tail clearance of run-FAB height + 8dp (60dp) to
-     * scroll above the FABs; when the last lines end before the
-     * corner, 18dp (~one line) is enough and no blank tail shows
-     * under the last line. The last five lines are checked
-     * because those are the ones the FABs can cover at maximum
-     * scroll. Right padding stays FAB width + 8dp so long lines
-     * can also scroll clear sideways.
+     * No FAB-avoidance padding: the run/function FABs float over
+     * the editor. Keep the uniform 12dp inset on right/bottom so
+     * neither edge shows a blank strip (Yue, repeatedly).
      */
     private void scheduleEditorBottomPadding() {
         if (editor == null || editorPaddingPending) return;
@@ -4670,28 +4661,12 @@ public class MainActivity extends Activity {
     }
 
     private void updateEditorBottomPadding() {
-        if (editor == null || editor.getLayout() == null
-                || editor.getWidth() <= 0) return;
-        Layout layout = editor.getLayout();
-        int fabLeft = editor.getWidth() - Ui.dp(this, 132);
-        boolean wide = false;
-        int last = layout.getLineCount() - 1;
-        for (int line = Math.max(0, last - 4); line <= last; line++) {
-            if (editor.getPaddingLeft() + layout.getLineRight(line) > fabLeft) {
-                wide = true;
-                break;
-            }
-        }
-        int fabH = runFab != null && runFab.getHeight() > 0
-                ? runFab.getHeight() : Ui.dp(this, 52);
-        int fabW = runFab != null && runFab.getWidth() > 0
-                ? runFab.getWidth() : Ui.dp(this, 52);
-        int target = wide ? fabH + Ui.dp(this, 8) : Ui.dp(this, 18);
-        int targetRight = fabW + Ui.dp(this, 8);
-        if (editor.getPaddingBottom() != target
-                || editor.getPaddingRight() != targetRight) {
+        if (editor == null) return;
+        int inset = Ui.dp(this, 12);
+        if (editor.getPaddingRight() != inset
+                || editor.getPaddingBottom() != inset) {
             editor.setPadding(editor.getPaddingLeft(), editor.getPaddingTop(),
-                    targetRight, target);
+                    inset, inset);
             clampEditorScroll();
             editor.post(this::clampEditorScroll);
         }
