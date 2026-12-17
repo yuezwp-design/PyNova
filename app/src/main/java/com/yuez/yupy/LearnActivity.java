@@ -173,7 +173,7 @@ public class LearnActivity extends Activity {
         int total = LearnData.CHAPTERS.length;
 
         LinearLayout bar = Ui.topBar(this, "学习",
-                "Python 程序设计项目化教程 · 已学 " + done + "/" + total + " 章", true);
+                "已学 " + done + "/" + total + " 章", true);
         ImageView searchBtn = Ui.iconBtn(this, R.drawable.ic_search, "搜索章节");
         searchBtn.setOnClickListener(v -> {
             searchOpen = !searchOpen;
@@ -304,12 +304,15 @@ public class LearnActivity extends Activity {
         LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 8));
         bp.topMargin = Ui.dp(this, 10);
         progress.addView(barBg, bp);
-        TextView psub = Ui.text(this, done == total ? "全部学完，继续刷练习和项目"
-                : "已学 " + done + " 章，还剩 " + (total - done) + " 章", 12, Ui.MUTED, false);
-        LinearLayout.LayoutParams psp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        psp.topMargin = Ui.dp(this, 6);
-        progress.addView(psub, psp);
+        if (done == total) {
+            TextView psub = Ui.text(this, "全部学完，继续刷练习和项目",
+                    12, Ui.MUTED, false);
+            LinearLayout.LayoutParams psp = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            psp.topMargin = Ui.dp(this, 6);
+            progress.addView(psub, psp);
+        }
         if (next >= 0) {
             TextView cont = Ui.button(this,
                     "继续学习 · 第 " + (next + 1) + " 章 " + LearnData.CHAPTERS[next].title, true);
@@ -371,9 +374,9 @@ public class LearnActivity extends Activity {
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(t);
         int sections = ch.sections.length + LearnData.EXTRA_SECTIONS[idx].length;
-        TextView sub = Ui.text(this, ch.sub + " · " + sections + " 节"
-                + (done ? " · 已学" : ""), 12, Ui.MUTED, false);
-        sub.setSingleLine(true);
+        TextView sub = Ui.text(this, sections + " 节"
+                + (done ? " · 已学 · " : " · ") + ch.sub, 12, Ui.MUTED, false);
+        sub.setMaxLines(2);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -517,7 +520,7 @@ public class LearnActivity extends Activity {
 
         root.removeAllViews();
         LinearLayout bar = Ui.topBar(this, ch.title,
-                "第 " + (idx + 1) + " 章 · " + ch.sub, true);
+                ch.sub, true);
         ImageView aiBtn = Ui.iconBtn(this, R.drawable.ic_sparkle, "AI 分析本章");
         aiBtn.setOnClickListener(v -> askAiChapter(idx, ch, sections));
         bar.addView(aiBtn);

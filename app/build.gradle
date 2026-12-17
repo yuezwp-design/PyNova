@@ -11,8 +11,8 @@ android {
         applicationId "com.yuez.yupy"
         minSdk 24
         targetSdk 34
-        versionCode 53
-        versionName "1.9.8"
+        versionCode 63
+        versionName "2.0.0"
         buildConfigField "boolean", "DEV_TOOLS", "false"
         buildConfigField "String", "EDITION", "\"客户端\""
         ndk {
@@ -50,6 +50,10 @@ chaquopy {
             install "tqdm"
             install "colorama"
             install "pyflakes"
+            // IDE tools (ide.py): all have py3-none-any wheels for
+            // Python 3.12 (verified on PyPI). black deps click /
+            // mypy-extensions / packaging / pathspec / platformdirs
+            // and jedi's parso and dulwich's urllib3 are pure too.
             install "black==24.10.0"
             install "jedi==0.19.2"
             install "dulwich==0.22.8"
@@ -57,6 +61,11 @@ chaquopy {
             install "pillow"
             install "pyparsing==3.1.2"
             install "matplotlib==3.8.2"
+            // Flask chain: MarkupSafe has no pure wheel (native
+            // speedups), so the whole chain is prebuilt here;
+            // Jinja2/Werkzeug/itsdangerous/blinker/click are pure.
+            install "flask==3.1.2"
+            install "markupsafe==3.0.3"
         }
     }
 }

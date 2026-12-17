@@ -152,6 +152,7 @@ public class TerminalActivity extends Activity {
     };
     private Runnable pendingPyStart;
     private String promptDir;
+    private boolean welcomed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -529,7 +530,7 @@ public class TerminalActivity extends Activity {
             case "--version":
             case "-V":
                 lastExit = 0;
-                printLine("pip (PyNova 内置 · " + core.sourceName() + ")");
+                printLine("pip (PyNova 内置 · " + core.sourceName() + ") · Python 3.12");
                 prompt();
                 break;
             case "list": {
@@ -537,7 +538,10 @@ public class TerminalActivity extends Activity {
                 printLine("Package        Version");
                 printLine("-------------- -------");
                 for (String[] row : core.listInstalled()) {
-                    printLine(String.format(java.util.Locale.US, "%-14s %s", row[0], row[1]));
+                    String ver = row[1];
+                    if ("内置".equals(ver) || "已禁用".equals(ver)
+                            || "库包".equals(ver)) ver = "-";
+                    printLine(String.format(java.util.Locale.US, "%-14s %s", row[0], ver));
                 }
                 prompt();
                 break;
@@ -741,6 +745,14 @@ public class TerminalActivity extends Activity {
             pending = "";
             promptDir = workDir.getAbsolutePath();
             if (!quiet) {
+                if (!welcomed) {
+                    welcomed = true;
+                    // One welcome line with cwd + Python version;
+                    // the prompt itself stays just "$" (Yue).
+                    termAppend("PyNova 终端 · Python 3.12\n当前目录："
+                            + workDir.getAbsolutePath()
+                            + "\n输入 help 查看可用命令\n");
+                }
                 termAppend(promptText());
                 console.flushOutput();
             }

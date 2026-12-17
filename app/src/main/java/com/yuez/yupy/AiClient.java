@@ -51,6 +51,9 @@ public final class AiClient {
         /** Tools rejected by the model/endpoint arrive prefixed with
          *  "TOOLS_UNSUPPORTED:" so the UI can retry without tools. */
         void onError(String message);
+        /** Full work array (incl. tool round-trips) on error, so
+         *  the UI can preserve the turn instead of dropping it. */
+        default void onErrorHistory(JSONArray work) {}
     }
 
     private static final int MAX_ROUNDS = 96;
@@ -60,6 +63,8 @@ public final class AiClient {
     private final String model;
 
     public volatile boolean cancelled = false;
+    /** Chars streamed in the current round (retry guard). */
+    private volatile int streamedThisRound;
     private volatile HttpURLConnection current;
 
     public AiClient(AiStore store, AiStore.Provider provider, String model) {
@@ -90,6 +95,13 @@ public final class AiClient {
 
     private AiStore.ModelConfig modelConfig() {
         return provider == null ? null : provider.configFor(model);
+    }
+
+    /** Model config 推理 switch: off means no reasoning params
+     *  sent and no thinking row shown/stored. */
+    boolean reasoningEnabled() {
+        AiStore.ModelConfig cfg = modelConfig();
+        return cfg != null && cfg.capReasoning;
     }
 
     private String baseUrl() {
@@ -181,7 +193,7 @@ public final class AiClient {
                 ? new URL(url).openConnection()
                 : new URL(url).openConnection(proxy));
         conn.setConnectTimeout(15000);
-        conn.setReadTimeout(180000);
+        conn.setReadTimeout(300000);
         // Never serve model lists / chat from an HTTP cache: gateways
         // and CDNs happily cache GET /models, which made "获取模型"
         // keep returning the old list.
@@ -1046,7 +1058,13 @@ public final class AiClient {
 
     public void chat(JSONArray messages, JSONArray toolsOrNull,
                      ToolExecutor exec, Callback cb) {
-        cancelled = false;
+        // Never reset cancelled here: a stop tapped before chat()
+        // entered must still stop this turn. Each turn gets a
+        // fresh AiClient, so the flag starts false anyway.
+        if (cancelled) {
+            finishCancelled(cb, new StringBuilder(), messages, "");
+            return;
+        }
         // Shallow array copy only: message objects are shared with
         // the caller's history (a serialize+reparse deep copy of a
         // long, image-carrying context was a multi-MB transient on
@@ -1063,7 +1081,8 @@ public final class AiClient {
             cb.onError("AI 未配置：先在设置里填供应商 Base URL 并选择模型");
             return;
         }
-        if (provider == null || !provider.passReasoning) {
+        if (provider == null || !provider.passReasoning
+                || !reasoningEnabled()) {
             stripReasoning(work);
         }
         boolean useTools = toolsOrNull != null && toolsOrNull.length() > 0;
@@ -1075,17 +1094,30 @@ public final class AiClient {
                     return;
                 }
                 JSONArray promptSnapshot = work;
+                streamedThisRound = 0;
                 RoundResult r;
                 try {
                     r = requestRound(work, useTools ? toolsOrNull : null, cb);
                 } catch (CancelledException | ToolsUnsupportedException e) {
                     throw e;
                 } catch (Exception e) {
-                    // A tool failure / transient gateway error must
-                    // not end the whole turn: retry the follow-up
-                    // round once with the tool results in context.
-                    if (round == 0 || cancelled) throw e;
-                    Thread.sleep(800);
+                    // Transient failures retry once automatically:
+                    // connection errors on any round (incl. the
+                    // first), other errors only on follow-up rounds
+                    // so a bad request is not sent twice.
+                    // Never retry after partial streaming: the
+                    // replay would duplicate text already shown.
+                    // The partial turn is preserved via
+                    // onErrorHistory instead.
+                    if (cancelled || streamedThisRound > 0
+                            || (round == 0 && !isConnectionError(e))) {
+                        throw e;
+                    }
+                    Thread.sleep(1200);
+                    if (cancelled) {
+                        finishCancelled(cb, fullText, work, "");
+                        return;
+                    }
                     r = requestRound(work, useTools ? toolsOrNull : null, cb);
                 }
                 fullText.append(r.content);
@@ -1093,8 +1125,12 @@ public final class AiClient {
                 JSONObject assistant = new JSONObject();
                 assistant.put("role", "assistant");
                 assistant.put("content", r.content);
-                if (provider != null && provider.passReasoning
-                        && !r.reasoning.isEmpty()) {
+                // Persist reasoning for display regardless of the
+                // pass-back switch: passReasoning only controls
+                // whether it is sent to the model next round.
+                // Gating storage on it made every thinking row
+                // vanish when generation finished (Yue).
+                if (!r.reasoning.isEmpty()) {
                     assistant.put("reasoning_content", r.reasoning);
                 }
                 if (!r.toolCalls.isEmpty()) {
@@ -1130,8 +1166,7 @@ public final class AiClient {
                         JSONObject retryAssistant = new JSONObject();
                         retryAssistant.put("role", "assistant");
                         retryAssistant.put("content", retry.content);
-                        if (provider != null && provider.passReasoning
-                                && !retry.reasoning.isEmpty()) {
+                        if (!retry.reasoning.isEmpty()) {
                             retryAssistant.put("reasoning_content", retry.reasoning);
                         }
                         if (!retry.toolCalls.isEmpty()) {
@@ -1187,6 +1222,7 @@ public final class AiClient {
                     String argsJson = fn == null ? "{}" : fn.optString("arguments", "{}");
                     if (argsJson == null || argsJson.trim().isEmpty()) argsJson = "{}";
                     cb.onToolCall(name, argsJson);
+                    long toolStartedAt = System.currentTimeMillis();
                     String result;
                     boolean ok = true;
                     if (cancelled) {
@@ -1216,6 +1252,8 @@ public final class AiClient {
                     toolMsg.put("role", "tool");
                     toolMsg.put("tool_call_id", call.optString("id", ""));
                     toolMsg.put("name", name);
+                    toolMsg.put("_tool_ms", Math.max(0,
+                            System.currentTimeMillis() - toolStartedAt));
                     // Image payloads (image:{...} / images:[...])
                     // never ride inside the tool message as base64
                     // text: that would blow up the context as raw
@@ -1259,8 +1297,7 @@ public final class AiClient {
                         JSONObject lastAssistant = new JSONObject();
                         lastAssistant.put("role", "assistant");
                         lastAssistant.put("content", last.content);
-                        if (provider != null && provider.passReasoning
-                                && !last.reasoning.isEmpty()) {
+                        if (!last.reasoning.isEmpty()) {
                             lastAssistant.put("reasoning_content", last.reasoning);
                         }
                         work.put(lastAssistant);
@@ -1279,6 +1316,7 @@ public final class AiClient {
             if (cancelled) {
                 finishCancelled(cb, fullText, work, "");
             } else {
+                try { cb.onErrorHistory(work); } catch (Exception ignored) {}
                 cb.onError(friendlyError(e));
             }
         }
@@ -1367,6 +1405,7 @@ public final class AiClient {
      */
     private RoundResult requestRound(JSONArray work, JSONArray tools,
                                      Callback cb) throws Exception {
+        if (cancelled) throw new CancelledException("");
         boolean includeUsage = true;
         boolean includeEffort = true;
         while (true) {
@@ -1388,7 +1427,7 @@ public final class AiClient {
                     payload.put("tool_choice", "auto");
                 }
             }
-            if (includeEffort && store != null) {
+            if (includeEffort && store != null && reasoningEnabled()) {
                 int depth = store.thinkingDepth();
                 payload.put("reasoning_effort",
                         depth < 25 ? "low" : depth < 60 ? "medium" : "high");
@@ -1458,7 +1497,7 @@ public final class AiClient {
             while ((line = reader.readLine()) != null) {
                 if (cancelled) throw new CancelledException(content.toString());
                 if (raw.length() < 200000) raw.append(line).append('\n');
-                String trimmed = line.trim();
+                String trimmed = Io.stripBom(line.trim());
                 if (!trimmed.startsWith("data:")) continue;
                 sawSse = true;
                 String data = trimmed.substring(5).trim();
@@ -1483,16 +1522,16 @@ public final class AiClient {
                 JSONObject delta = choice.optJSONObject("delta");
                 if (delta == null) delta = choice.optJSONObject("message");
                 if (delta == null) continue;
-                String reasoning = delta.optString("reasoning_content", "");
-                if (reasoning.isEmpty()) reasoning = delta.optString("reasoning", "");
+                String reasoning = optText(delta, "reasoning_content");
+                if (reasoning.isEmpty()) reasoning = optText(delta, "reasoning");
                 if (!reasoning.isEmpty()) {
                     reasoningAll.append(reasoning);
-                    cb.onReasoning(reasoning);
+                    emitReasoning(cb, reasoning);
                 }
                 String token = deltaText(delta);
                 if (!token.isEmpty()) {
                     content.append(token);
-                    cb.onToken(token);
+                    emitToken(cb, token);
                 }
                 JSONArray fragments = delta.optJSONArray("tool_calls");
                 if (fragments != null) mergeToolFragments(callsByIndex, fragments);
@@ -1508,7 +1547,8 @@ public final class AiClient {
             parseWholeJson(raw.toString(), result, content, callsByIndex, cb);
         }
         result.content = content.toString();
-        result.reasoning = reasoningAll.toString();
+        result.reasoning = reasoningEnabled()
+                ? reasoningAll.toString() : "";
         result.toolCalls = new ArrayList<>(callsByIndex.values());
         return result;
     }
@@ -1526,7 +1566,7 @@ public final class AiClient {
                 JSONObject item = new JSONObject();
                 item.put("type", "function_call_output");
                 item.put("call_id", m.optString("tool_call_id", ""));
-                item.put("output", m.optString("content", ""));
+                item.put("output", optText(m, "content"));
                 input.put(item);
                 continue;
             }
@@ -1566,7 +1606,7 @@ public final class AiClient {
                         content.put(ip);
                     } else if ("text".equals(type)
                             || "input_text".equals(type)) {
-                        String partText = part.optString("text", "");
+                        String partText = optText(part, "text");
                         if (partText.isEmpty()) continue;
                         JSONObject tp = new JSONObject();
                         tp.put("type", "input_text");
@@ -1636,16 +1676,16 @@ public final class AiClient {
         String type = chunk.optString("type", "");
         try {
             if ("response.output_text.delta".equals(type)) {
-                String delta = chunk.optString("delta", "");
+                String delta = optText(chunk, "delta");
                 if (!delta.isEmpty()) {
                     content.append(delta);
-                    cb.onToken(delta);
+                    emitToken(cb, delta);
                 }
             } else if (type.contains("reasoning") && type.endsWith(".delta")) {
-                String delta = chunk.optString("delta", "");
+                String delta = optText(chunk, "delta");
                 if (!delta.isEmpty()) {
                     reasoningAll.append(delta);
-                    cb.onReasoning(delta);
+                    emitReasoning(cb, delta);
                 }
             } else if ("response.output_item.done".equals(type)) {
                 JSONObject item = chunk.optJSONObject("item");
@@ -1677,7 +1717,7 @@ public final class AiClient {
                         String text = responsesOutputText(response);
                         if (!text.isEmpty()) {
                             content.append(text);
-                            cb.onToken(text);
+                            emitToken(cb, text);
                         }
                     }
                 }
@@ -1687,7 +1727,7 @@ public final class AiClient {
     }
 
     private static String responsesOutputText(JSONObject response) {
-        String direct = response.optString("output_text", "");
+        String direct = optText(response, "output_text");
         if (!direct.isEmpty()) return direct;
         StringBuilder sb = new StringBuilder();
         JSONArray output = response.optJSONArray("output");
@@ -1698,7 +1738,7 @@ public final class AiClient {
                 if (parts == null) continue;
                 for (int j = 0; j < parts.length(); j++) {
                     JSONObject part = parts.optJSONObject(j);
-                    if (part != null) sb.append(part.optString("text", ""));
+                    if (part != null) sb.append(optText(part, "text"));
                 }
             }
         }
@@ -1711,13 +1751,13 @@ public final class AiClient {
                                 TreeMap<Integer, JSONObject> callsByIndex,
                                 Callback cb) {
         try {
-            JSONObject json = new JSONObject(body.trim());
+            JSONObject json = new JSONObject(Io.stripBom(body.trim()));
             applyUsage(json, result);
             if (responseApi()) {
                 String text = responsesOutputText(json);
                 if (!text.isEmpty()) {
                     content.append(text);
-                    cb.onToken(text);
+                    emitToken(cb, text);
                 }
                 JSONArray output = json.optJSONArray("output");
                 if (output != null) {
@@ -1753,13 +1793,18 @@ public final class AiClient {
             if (choices == null || choices.length() == 0) return;
             JSONObject message = choices.getJSONObject(0).optJSONObject("message");
             if (message == null) return;
-            String reasoning = message.optString("reasoning_content", "");
-            if (reasoning.isEmpty()) reasoning = message.optString("reasoning", "");
-            if (!reasoning.isEmpty()) cb.onReasoning(reasoning);
+            String reasoning = optText(message, "reasoning_content");
+            if (reasoning.isEmpty()) reasoning = optText(message, "reasoning");
+            if (!reasoning.isEmpty()) {
+                // Persist too: emit-only reasoning vanished on
+                // reload for non-streaming gateways.
+                result.reasoning = reasoning;
+                emitReasoning(cb, reasoning);
+            }
             String text = deltaText(message);
             if (!text.isEmpty()) {
                 content.append(text);
-                cb.onToken(text);
+                emitToken(cb, text);
             }
             JSONArray calls = message.optJSONArray("tool_calls");
             if (calls != null) mergeToolFragments(callsByIndex, calls);
@@ -1778,7 +1823,7 @@ public final class AiClient {
             JSONArray parts = (JSONArray) content;
             for (int i = 0; i < parts.length(); i++) {
                 JSONObject part = parts.optJSONObject(i);
-                if (part != null) sb.append(part.optString("text", ""));
+                if (part != null) sb.append(optText(part, "text"));
                 else sb.append(parts.optString(i, ""));
             }
             return sb.toString();
@@ -1814,6 +1859,12 @@ public final class AiClient {
 
     private static void applyUsage(JSONObject chunk, RoundResult result) {
         JSONObject usage = chunk.optJSONObject("usage");
+        if (usage == null) {
+            // Anthropic native: message_start {message:{usage}},
+            // message_delta {usage} handled above.
+            JSONObject msg = chunk.optJSONObject("message");
+            if (msg != null) usage = msg.optJSONObject("usage");
+        }
         if (usage == null) return;
         int cached = cachedFromUsage(usage);
         if (cached >= 0) result.cachedTokens = cached;
@@ -1944,6 +1995,53 @@ public final class AiClient {
     }
 
     /** Map raw network exceptions to a Chinese explanation. */
+    /** optString returns the literal "null" for JSON null; never
+     *  let that leak into streamed reasoning/content. */
+    static String optText(JSONObject o, String key) {
+        if (o == null || o.isNull(key)) return "";
+        String v = o.optString(key, "");
+        return "null".equals(v) ? "" : v;
+    }
+
+    private void emitToken(Callback cb, String token) {
+        if (token != null) streamedThisRound += token.length();
+        cb.onToken(token);
+    }
+
+    private void emitReasoning(Callback cb, String token) {
+        if (!reasoningEnabled()) return;
+        if (token != null) streamedThisRound += token.length();
+        cb.onReasoning(token);
+    }
+
+    static boolean isConnectionError(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.net.UnknownHostException
+                    || t instanceof java.net.SocketTimeoutException
+                    || t instanceof java.net.ConnectException
+                    || t instanceof java.net.SocketException) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String low = m.toLowerCase(java.util.Locale.ROOT);
+                if (low.contains("unable to resolve host")
+                        || low.contains("failed to connect")
+                        || low.contains("connection refused")
+                        || low.contains("connection reset")
+                        || low.contains("timed out")
+                        || low.contains("no route to host")
+                        || low.contains("network is unreachable")
+                        || m.contains("连接超时") || m.contains("连不上")
+                        || m.contains("找不到这个地址")
+                        || m.contains("网络不通")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static String friendlyError(Exception e) {
         String m = messageOf(e);
         String low = m.toLowerCase(java.util.Locale.ROOT);

@@ -266,6 +266,7 @@ public class YuPyApp extends Application {
         // Python only starts in the :run process, so user code can be
         // hard-stopped by killing that process without touching the editor.
         if (isRunProcess()) {
+            preloadPackLibs();
             if (!Python.isStarted()) {
                 Python.start(new AndroidPlatform(this));
             }
@@ -314,6 +315,29 @@ public class YuPyApp extends Application {
                         trackDestroyed(activity);
                     }
                 });
+    }
+
+    /** Preload shared libs from downloaded GitHub packs
+     *  (site-packages/chaquopy/lib) so extension modules that need
+     *  libffi/libxml2/... find them already loaded. Two passes for
+     *  inter-library dependencies; failures are ignored here and
+     *  surface as a normal ImportError in user code. */
+    private void preloadPackLibs() {
+        try {
+            java.io.File dir = new java.io.File(
+                    new Prefs(this).sitePackagesDir(), "chaquopy/lib");
+            java.io.File[] libs = dir.listFiles(
+                    (d, name) -> name.endsWith(".so"));
+            if (libs == null) return;
+            java.util.Arrays.sort(libs);
+            for (int pass = 0; pass < 2; pass++) {
+                for (java.io.File lib : libs) {
+                    try {
+                        System.load(lib.getAbsolutePath());
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private boolean isRunProcess() {

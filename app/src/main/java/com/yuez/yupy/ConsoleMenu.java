@@ -72,27 +72,33 @@ public final class ConsoleMenu {
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setBackgroundColor(dark ? 0xFF121822 : 0xFFF0F3F8);
         LinearLayout row = Ui.row(a);
-        row.setPadding(Ui.dp(a, 4), Ui.dp(a, 1), Ui.dp(a, 4), Ui.dp(a, 1));
+        row.setPadding(Ui.dp(a, 2), 0, Ui.dp(a, 2), 0);
         scroll.addView(row);
-        addKey(a, row, dark, "Tab", () -> {
+        // Primary keys share exactly one screen width so End/清屏/粘贴
+        // are never cut off on narrow phones; symbols scroll after.
+        LinearLayout primary = Ui.row(a);
+        int screenW = a.getResources().getDisplayMetrics().widthPixels;
+        row.addView(primary, Ui.lp(screenW - Ui.dp(a, 4),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        addKey(a, primary, dark, "Tab", 1.1f, () -> {
             console.insertAtInput(tabText);
             console.focusAndShowKeyboard();
         });
-        addKey(a, row, dark, "Ctrl+C", () -> host.onControlKey("C"));
-        addKey(a, row, dark, "Ctrl+D", () -> host.onControlKey("D"));
-        addKey(a, row, dark, "↑", () -> host.onFnKey("↑"));
-        addKey(a, row, dark, "↓", () -> host.onFnKey("↓"));
-        addKey(a, row, dark, "←", () -> console.moveInputCursor(-1));
-        addKey(a, row, dark, "→", () -> console.moveInputCursor(1));
-        addKey(a, row, dark, "Home", console::inputCursorHome);
-        addKey(a, row, dark, "End", console::inputCursorEnd);
+        addKey(a, primary, dark, "Ctrl+C", 1.5f, () -> host.onControlKey("C"));
+        addKey(a, primary, dark, "Ctrl+D", 1.5f, () -> host.onControlKey("D"));
+        addKey(a, primary, dark, "↑", 1.1f, () -> host.onFnKey("↑"));
+        addKey(a, primary, dark, "↓", 1.1f, () -> host.onFnKey("↓"));
+        addKey(a, primary, dark, "←", 1.1f, () -> console.moveInputCursor(-1));
+        addKey(a, primary, dark, "→", 1.1f, () -> console.moveInputCursor(1));
+        addKey(a, primary, dark, "Home", 1.3f, console::inputCursorHome);
+        addKey(a, primary, dark, "End", 1.1f, console::inputCursorEnd);
         // Through the host (Ctrl+L) so the prompt ($ / >>>) is
         // reprinted after clearing instead of a blank screen.
-        addKey(a, row, dark, "清屏", () -> {
+        addKey(a, primary, dark, "清屏", 1.1f, () -> {
             host.onControlKey("L");
             console.focusAndShowKeyboard();
         });
-        addKey(a, row, dark, "粘贴", console::pasteFromClipboard);
+        addKey(a, primary, dark, "粘贴", 1.1f, console::pasteFromClipboard);
         for (String sym : new String[]{"(", ")", "[", "]", "{", "}", ":", ";",
                 "'", "\"", "=", "_", ".", ",", "+", "-", "*", "/", "#", "<", ">"}) {
             addKey(a, row, dark, sym, () -> {
@@ -105,18 +111,35 @@ public final class ConsoleMenu {
 
     private static void addKey(Activity a, LinearLayout row, boolean dark,
                                String label, Runnable action) {
+        addKey(a, row, dark, label, 1f, action);
+    }
+
+    private static void addKey(Activity a, LinearLayout row, boolean dark,
+                               String label, float weight,
+                               Runnable action) {
         // Flat low text key, no card chip; hairline divider after it.
-        TextView chip = Ui.text(a, label, 13, dark ? 0xFFD6DEE9 : 0xFF2A3646, false);
+        TextView chip = Ui.text(a, label, 12, dark ? 0xFFD6DEE9 : 0xFF2A3646, false);
         chip.setGravity(android.view.Gravity.CENTER);
         chip.setBackground(null);
-        chip.setPadding(Ui.dp(a, 8), 0, Ui.dp(a, 8), 0);
-        chip.setMinWidth(Ui.dp(a, 36));
-        chip.setMinHeight(Ui.dp(a, 30));
+        chip.setPadding(0, 0, 0, 0);
+        chip.setSingleLine(true);
+        chip.setEllipsize(null);
+        // Font shrinks to fit its slot width (Ctrl+C/Home never clip
+        // on narrow screens / large system font).
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            chip.setAutoSizeTextTypeUniformWithConfiguration(9, 12, 1,
+                    android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
+        chip.setMinHeight(Ui.dp(a, 44));
         Ui.addRipple(chip, 0);
         chip.setClickable(true);
         chip.setOnClickListener(v -> action.run());
-        row.addView(chip, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                Ui.dp(a, 30)));
+        boolean inPrimary = row.getLayoutParams() != null
+                && row.getLayoutParams().width > 0;
+        if (!inPrimary) chip.setMinWidth(Ui.dp(a, 44));
+        row.addView(chip, inPrimary
+                ? Ui.lp(0, Ui.dp(a, 44), weight)
+                : Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(a, 44)));
         View divider = new View(a);
         divider.setBackgroundColor(dark ? 0xFF232E3F : 0xFFE7EBF1);
         LinearLayout.LayoutParams dlp = Ui.lp(Math.max(1, Ui.dp(a, 1)),

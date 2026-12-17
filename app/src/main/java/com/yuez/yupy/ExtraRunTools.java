@@ -88,6 +88,7 @@ public final class ExtraRunTools {
             {"start_process", "启动长任务", "后台 sh 长任务，立即返回会话 id"},
             {"poll_process", "查看长任务输出", "按偏移取长任务新输出与状态"},
             {"kill_process", "终止长任务", "杀掉 start_process 的会话"},
+            {"write_stdin", "交互输入", "给 start_process 会话写 stdin（可关闭）"},
             {"check_import", "检查能否导入", "真 import 一个模块，看版本/路径/是否纯 Python（只读）"},
             {"pip_probe", "装包预检", "查候选版本、纯 wheel 与依赖可装性（只读）"},
             {"pip_install_log", "安装包并看日志", "pip 安装并返回完整安装日志"},
@@ -127,6 +128,7 @@ public final class ExtraRunTools {
             case "start_process":
             case "poll_process":
             case "kill_process":
+            case "write_stdin":
             case "run_python_image":
                 return AiStore.CAT_TERMINAL;
             case "pip_install_log":
@@ -198,7 +200,7 @@ public final class ExtraRunTools {
         startProcProps.put("command", stringProp(
                 "要后台长跑的 sh 命令，如 while true; do date; sleep 5; done；注意 python/pip/git 在 sh 子进程里无法真执行（会得到中文提示）"));
         startProcProps.put("stdin", stringProp(
-                "可选：启动时喂给命令标准输入的文本，多行用换行分隔；喂完即关闭 stdin"));
+                "可选：启动时喂给命令标准输入的文本；传了喂完即关闭，不传则保持打开可用 write_stdin 交互输入"));
         tools.put(tool("start_process",
                 "在项目目录（cwd，无项目用默认项目）后台启动一个长任务 sh 命令，立即返回 id，之后用 poll_process "
                         + "看输出、kill_process 终止。危险命令任何权限都拒绝；受终端权限等级控制",
@@ -218,6 +220,15 @@ public final class ExtraRunTools {
         tools.put(tool("kill_process",
                 "终止一个长任务会话（不重复弹权限确认，start 时已确认）",
                 killProps, new JSONArray().put("id")));
+
+        JSONObject stdinProps = new JSONObject();
+        stdinProps.put("id", stringProp("start_process 返回的 id"));
+        stdinProps.put("text", stringProp("要写入 stdin 的文本（需要换行自己带 \n）"));
+        stdinProps.put("close", boolProp("可选：true 写完关闭 stdin（EOF）"));
+        tools.put(tool("write_stdin",
+                "交互式给长任务写标准输入：start_process 不传 stdin 时 stdin 保持打开，"
+                        + "用本工具逐段喂输入，再 poll_process 看输出；close=true 发送 EOF",
+                stdinProps, new JSONArray().put("id")));
 
         JSONObject importProps = new JSONObject();
         importProps.put("name", stringProp("模块名，如 requests、numpy、PIL.Image"));
@@ -415,6 +426,10 @@ public final class ExtraRunTools {
                             args.has("offset") ? args.optInt("offset", -1) : -1);
                 case "kill_process":
                     return killProcess(args.optString("id", ""));
+                case "write_stdin":
+                    return writeStdin(args.optString("id", ""),
+                            args.optString("text", ""),
+                            args.optBoolean("close", false));
                 case "check_import":
                     return checkImport(app, args.optString("name", ""));
                 case "pip_probe":
@@ -766,6 +781,28 @@ public final class ExtraRunTools {
     static JSONObject runHeadless(Context ctx, File runFile, File work,
                                   String stdin, int timeoutSeconds,
                                   int captureCap, List<String> argv,
+                                  JSONObject env) throws Exception {
+        JSONObject o = runHeadlessOnce(ctx, runFile, work, stdin,
+                timeoutSeconds, captureCap, argv, env);
+        boolean died = "runner_unavailable".equals(o.optString("error", ""))
+                || (o.optInt("exitCode", 0) == -1
+                        && !o.optBoolean("timedOut", false)
+                        && !"repl_active".equals(o.optString("error", "")));
+        if (died) {
+            Thread.sleep(800);
+            JSONObject retry = runHeadlessOnce(ctx, runFile, work, stdin,
+                    timeoutSeconds, captureCap, argv, env);
+            retry.put("retriedAfterRunnerDeath", true);
+            retry.put("firstAttemptExitCode", o.optInt("exitCode", -1));
+            return retry;
+        }
+        return o;
+    }
+
+    private static JSONObject runHeadlessOnce(Context ctx, File runFile,
+                                  File work, String stdin,
+                                  int timeoutSeconds, int captureCap,
+                                  List<String> argv,
                                   JSONObject env) throws Exception {
         if (replSession != null) {
             JSONObject o = new JSONObject();
@@ -2436,18 +2473,21 @@ public final class ExtraRunTools {
                     String.valueOf(prefs.ompThreads()));
         }
         Process process = pb.start();
-        // Optional stdin, fed on a side thread, then closed (EOF).
-        Thread feeder = new Thread(() -> {
-            try (java.io.OutputStream out = process.getOutputStream()) {
-                if (stdin != null && !stdin.isEmpty()) {
-                    out.write(stdin.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
+        // Stdin: provided -> feed then close (EOF); absent -> keep
+        // open for interactive write_stdin.
+        if (stdin != null) {
+            Thread feeder = new Thread(() -> {
+                try (java.io.OutputStream out = process.getOutputStream()) {
+                    if (!stdin.isEmpty()) {
+                        out.write(stdin.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
-            }
-        });
-        feeder.setDaemon(true);
-        feeder.start();
+            });
+            feeder.setDaemon(true);
+            feeder.start();
+        }
         final ProcSession session = new ProcSession(
                 "proc-" + PROC_SEQ.incrementAndGet(), cmd,
                 work.getAbsolutePath(), process);
@@ -2499,6 +2539,37 @@ public final class ExtraRunTools {
         o.put("note", "用 poll_process(id) 看新输出，kill_process(id) 终止");
         String stubNote = ShellStubs.stubNoteFor(cmd);
         if (stubNote != null) o.put("stubNote", stubNote);
+        return o.toString();
+    }
+
+    private static String writeStdin(String id, String text, boolean close)
+            throws Exception {
+        ProcSession session = id == null ? null : PROCESSES.get(id.trim());
+        if (session == null) {
+            return errorJson("no_such_process",
+                    "没有这个长任务会话：" + id);
+        }
+        if (session.exitCodeOrNull() != null) {
+            return errorJson("process_exited", "进程已退出，无法再写 stdin");
+        }
+        try {
+            java.io.OutputStream out = session.process.getOutputStream();
+            if (text != null && !text.isEmpty()) {
+                out.write(text.getBytes(StandardCharsets.UTF_8));
+            }
+            out.flush();
+            if (close) out.close();
+        } catch (Exception e) {
+            return errorJson("stdin_closed",
+                    "stdin 已关闭或写入失败：" + e.getMessage()
+                            + "（start_process 传了 stdin 时喂完即关闭；"
+                            + "交互输入请不要传 stdin）");
+        }
+        JSONObject o = okJson();
+        o.put("id", session.id);
+        o.put("written", text == null ? 0 : text.length());
+        o.put("closed", close);
+        o.put("running", session.exitCodeOrNull() == null);
         return o.toString();
     }
 
@@ -2693,6 +2764,21 @@ public final class ExtraRunTools {
                     && releaseHasPureWheel(releases.optJSONArray(candidate));
         }
         o.put("pureWheel", pureWheel);
+        boolean sdist = false;
+        if (!pureWheel) {
+            JSONArray urls = json.optJSONArray("urls");
+            if (urls != null) {
+                for (int i = 0; i < urls.length(); i++) {
+                    JSONObject u = urls.optJSONObject(i);
+                    if (u != null && !u.optBoolean("yanked")
+                            && "sdist".equals(u.optString("packagetype"))) {
+                        sdist = true;
+                        break;
+                    }
+                }
+            }
+        }
+        o.put("sdist", sdist);
 
         JSONArray candidates = new JSONArray();
         if (releases != null) {
@@ -2712,7 +2798,10 @@ public final class ExtraRunTools {
         o.put("candidateVersions", candidates);
 
         JSONArray blockers = new JSONArray();
-        if (!pureWheel) {
+        if (!pureWheel && sdist) {
+            o.put("alternative", "只有源码包（sdist）：纯 Python 源码可直接"
+                    + "源码安装；若含原生扩展会在安装时明确报错。");
+        } else if (!pureWheel) {
             String alt = PipCore.nativeAlternative(pkg);
             blockers.put(pkg + " " + candidate
                     + " 没有纯 Python wheel（原生包需打包预置，装不了）"
@@ -2794,10 +2883,14 @@ public final class ExtraRunTools {
             o.put("dependenciesNote", "依赖按最新版 " + latest
                     + " 的元数据预检，指定版本 " + candidate + " 的依赖可能不同");
         }
-        boolean installable = pureWheel;
+        boolean installable = pureWheel || sdist;
         o.put("installable", installable);
         o.put("blockers", blockers);
-        o.put("verdict", !pureWheel
+        o.put("verdict", !pureWheel && sdist
+                ? pkg + " " + candidate
+                        + " 可尝试源码安装：只有 sdist，纯 Python 源码"
+                        + "可装，含原生扩展则安装时报错"
+                : !pureWheel
                 ? pkg + " " + candidate + " 装不了：没有纯 Python wheel。"
                         + o.optString("alternative", "")
                 : blockers.length() == 0
@@ -3018,7 +3111,8 @@ public final class ExtraRunTools {
         StringBuilder text = new StringBuilder();
         for (String[] row : pip.listInstalled()) {
             String version = row.length > 1 ? row[1] : "";
-            if ("内置".equals(version)) {
+            if ("内置".equals(version) || "已禁用".equals(version)
+                    || "库包".equals(version) || version.isEmpty()) {
                 builtinExcluded.put(row[0]);
                 continue;
             }

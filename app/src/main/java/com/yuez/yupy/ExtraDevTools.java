@@ -53,13 +53,24 @@ public final class ExtraDevTools {
 
     /** Display catalogue: {name, chinese label, description}. */
     public static final String[][] CATALOG = {
-            {"run_tests", "运行测试", "unittest discover / pytest 真跑测试，结构化结果，可带 coverage 未覆盖行"},
+            {"run_tests", "运行测试", "unittest discover 真跑测试（pytest 需先 pip_install），结构化结果，可带 coverage 未覆盖行"},
             {"git_status", "Git 状态", "dulwich 查分支/暂存/未暂存/未跟踪（只读）"},
             {"git_log", "Git 提交历史", "dulwich 查最近提交（只读）"},
             {"git_diff", "Git 差异", "dulwich 看已跟踪文件相对 HEAD 的 unified diff（只读）"},
             {"git_init", "初始化 Git 仓库", "dulwich 在项目目录建 .git"},
             {"git_commit", "Git 提交", "dulwich 暂存并提交（默认全部，可指定 paths）"},
             {"read_crash_log", "读崩溃日志", "读 App 最近崩溃/异常日志（已脱敏，只读）"},
+            {"fetch_url", "抓取 URL", "GET http/https 返回状态/类型/正文（截断保护）"},
+            {"insert_at_cursor", "插入到光标", "把文本插入编辑器光标处（回编辑器页生效）"},
+            {"replace_selection", "替换选区", "用文本替换编辑器当前选区（无选区不改）"},
+            {"data_preview", "数据预览", "csv/json/jsonl/txt 列名+前 N 行+总行数（只读）"},
+            {"apply_unified_diff", "应用 diff", "把 unified diff 应用到项目文件，上下文对不上不改"},
+            {"pip_check", "依赖检查", "按 dist-info 检查已装包缺失依赖（只读）"},
+            {"rename_symbol", "重命名符号", "项目 .py 内词边界重命名，可先 preview"},
+            {"list_conversations", "列会话", "AI 历史会话清单：标题/模型/条数/更新时间（只读）"},
+            {"read_conversation", "读会话", "读某个 AI 会话最近消息（截断保护，只读）"},
+            {"get_ai_settings", "读 AI 设置", "默认模型/思考深度/联网/保留条数等（不含 Key 与地址）"},
+            {"set_ai_settings", "改 AI 设置", "改思考深度/联网/保留条数/通知/token 行（不改供应商与 Key）"},
     };
 
     public static boolean isExtra(String name) {
@@ -78,7 +89,13 @@ public final class ExtraDevTools {
                 return AiStore.CAT_TERMINAL;
             case "git_init":
             case "git_commit":
+            case "insert_at_cursor":
+            case "replace_selection":
+            case "apply_unified_diff":
+            case "rename_symbol":
                 return AiStore.CAT_FILE;
+            case "set_ai_settings":
+                return AiStore.CAT_SETTINGS;
             default:
                 return AiStore.CAT_READ;
         }
@@ -106,7 +123,7 @@ public final class ExtraDevTools {
                 "真运行项目测试并返回结构化结果：passed/failed/errors/skipped/total、"
                         + "durationMs、details 每条含 name/status/message/durationMs、"
                         + "frameworkUsed 说明实际用的框架。unittest 走 discover，"
-                        + "pytest 已预置可直接跑 test_* 函数；coverage=true 附未覆盖行。"
+                        + "pytest/coverage 未预置，需先 pip_install 安装后才能跑 test_* 函数；未装时 auto 走 unittest。coverage=true 附未覆盖行（需已装 coverage）。"
                         + "改完代码验证、用户说跑测试时用它，不要只看代码猜结果。"
                         + "受终端权限等级控制",
                 testProps, new JSONArray()));
@@ -175,6 +192,60 @@ public final class ExtraDevTools {
                         + "message/stack。用户说 App 闪退/崩溃时先用它取证；没有记录时 count=0 并说明"
                         + "捕获范围，不要凭空猜崩溃原因",
                 crashProps, new JSONArray()));
+
+        JSONObject fetchProps = new JSONObject();
+        fetchProps.put("url", stringProp("http/https 地址"));
+        fetchProps.put("maxChars", intProp("可选：正文最多返回字符，默认 100000，上限 500000"));
+        tools.put(tool("fetch_url", "GET 抓取 URL 正文（状态码/contentType/text，超长截断）",
+                fetchProps, new JSONArray().put("url")));
+        JSONObject insertProps = new JSONObject();
+        insertProps.put("text", stringProp("要插入/替换的文本"));
+        tools.put(tool("insert_at_cursor", "把文本排队插入编辑器光标处，回到编辑器页自动插入",
+                insertProps, new JSONArray().put("text")));
+        tools.put(tool("replace_selection", "把文本排队替换编辑器当前选区，无选区时不改",
+                insertProps, new JSONArray().put("text")));
+        JSONObject dataProps = new JSONObject();
+        dataProps.put("path", stringProp("数据文件路径（项目内相对或绝对）"));
+        dataProps.put("rows", intProp("可选：预览行数，默认 20，上限 200"));
+        tools.put(tool("data_preview", "预览 csv/tsv/json/txt：列名、前 N 行、总行数/大小（只读）",
+                dataProps, new JSONArray().put("path")));
+        JSONObject diffProps = new JSONObject();
+        diffProps.put("path", stringProp("目标文件路径（项目内）"));
+        diffProps.put("diff", stringProp("unified diff 文本（@@ hunk）"));
+        tools.put(tool("apply_unified_diff", "应用 unified diff 到文件；任一 hunk 上下文对不上则整体不改",
+                diffProps, new JSONArray().put("path").put("diff")));
+        tools.put(tool("pip_check", "检查已安装包的依赖完整性（dist-info Requires-Dist），报告缺失依赖",
+                new JSONObject(), new JSONArray()));
+        JSONObject renameProps = new JSONObject();
+        renameProps.put("path", stringProp("文件或目录（项目内）；目录递归 .py"));
+        renameProps.put("oldName", stringProp("旧标识符"));
+        renameProps.put("newName", stringProp("新标识符"));
+        renameProps.put("preview", boolProp("可选：true 只统计不修改"));
+        tools.put(tool("rename_symbol", "词边界重命名标识符（字符串/注释内同名也会改），可 preview 先看影响",
+                renameProps, new JSONArray().put("path").put("oldName").put("newName")));
+        JSONObject convProps = new JSONObject();
+        convProps.put("limit", intProp("可选：返回最近多少个会话，默认 20，上限 100"));
+        tools.put(tool("list_conversations",
+                "列 AI 历史会话（只读）：id/title/model/messageCount/updatedAt，不含消息正文",
+                convProps, new JSONArray()));
+        JSONObject readConvProps = new JSONObject();
+        readConvProps.put("id", stringProp("会话 id（list_conversations 返回）"));
+        readConvProps.put("limit", intProp("可选：读最近多少条消息，默认 20，上限 100，每条截断 2000 字"));
+        tools.put(tool("read_conversation",
+                "读某个 AI 会话最近消息（只读，role+content 截断；不含系统提示与思考原文）",
+                readConvProps, new JSONArray().put("id")));
+        tools.put(tool("get_ai_settings",
+                "读 AI 设置（只读）：默认供应商名/模型、思考深度、联网开关、上下文保留条数、完成通知、token 行。不返回 API Key 与接口地址",
+                new JSONObject(), new JSONArray()));
+        JSONObject setAiProps = new JSONObject();
+        setAiProps.put("thinkingDepth", intProp("可选：思考深度 0-100"));
+        setAiProps.put("webSearchOn", boolProp("可选：联网搜索开关"));
+        setAiProps.put("contextKeepRecent", intProp("可选：上下文保留最近条数，0=不限（同时决定首屏渲染条数）"));
+        setAiProps.put("notifyOnDone", boolProp("可选：生成完成通知"));
+        setAiProps.put("showTokenRow", boolProp("可选：显示 token 行"));
+        tools.put(tool("set_ai_settings",
+                "改 AI 设置（思考深度/联网/保留条数/通知/token 行）；供应商、模型与 Key 不在此改。受设置权限等级控制",
+                setAiProps, new JSONArray()));
     }
 
     private static JSONObject argvProp() throws Exception {
@@ -285,6 +356,37 @@ public final class ExtraDevTools {
                     return git(app, confirmer, "commit", args);
                 case "read_crash_log":
                     return readCrashLog(app, args.optInt("limit", 3));
+                case "fetch_url":
+                    return fetchUrl(args.optString("url", ""),
+                            args.optInt("maxChars", 0));
+                case "insert_at_cursor":
+                case "replace_selection":
+                    return queueEditorInsert(app, confirmer, name,
+                            args.optString("text", ""));
+                case "data_preview":
+                    return dataPreview(app, args.optString("path", ""),
+                            args.optInt("rows", 0));
+                case "apply_unified_diff":
+                    return applyUnifiedDiff(app, confirmer,
+                            args.optString("path", ""),
+                            args.optString("diff", ""));
+                case "pip_check":
+                    return pipCheck(app);
+                case "list_conversations":
+                    return listConversations(app, args.optInt("limit", 20));
+                case "read_conversation":
+                    return readConversation(app, args.optString("id", ""),
+                            args.optInt("limit", 20));
+                case "get_ai_settings":
+                    return getAiSettings(app);
+                case "set_ai_settings":
+                    return setAiSettings(app, confirmer, args);
+                case "rename_symbol":
+                    return renameSymbol(app, confirmer,
+                            args.optString("path", ""),
+                            args.optString("oldName", ""),
+                            args.optString("newName", ""),
+                            args.optBoolean("preview", false));
                 default:
                     return errorJson("unknown_tool", "未知工具：" + name);
             }
@@ -294,6 +396,122 @@ public final class ExtraDevTools {
                     msg == null || msg.isEmpty()
                             ? e.getClass().getSimpleName() : msg);
         }
+    }
+
+    private static String listConversations(Context ctx, int limit)
+            throws Exception {
+        AiStore store = new AiStore(ctx);
+        java.util.List<AiStore.Conversation> all = store.conversations();
+        all.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
+        int n = Math.max(1, Math.min(100, limit <= 0 ? 20 : limit));
+        JSONArray rows = new JSONArray();
+        for (int i = 0; i < Math.min(n, all.size()); i++) {
+            AiStore.Conversation c = all.get(i);
+            JSONObject row = new JSONObject();
+            row.put("id", c.id);
+            row.put("title", c.title);
+            row.put("model", c.model);
+            row.put("messageCount",
+                    c.messages == null ? 0 : c.messages.length());
+            row.put("updatedAt", c.updatedAt);
+            rows.put(row);
+        }
+        JSONObject o = okJson();
+        o.put("total", all.size());
+        o.put("conversations", rows);
+        return o.toString();
+    }
+
+    private static String readConversation(Context ctx, String id,
+                                           int limit) throws Exception {
+        if (id == null || id.trim().isEmpty()) {
+            return errorJson("bad_id", "需要会话 id，先用 list_conversations 查");
+        }
+        AiStore store = new AiStore(ctx);
+        AiStore.Conversation c = store.conversation(id.trim());
+        if (c == null) return errorJson("not_found", "会话不存在：" + id);
+        int total = c.messages == null ? 0 : c.messages.length();
+        int n = Math.max(1, Math.min(100, limit <= 0 ? 20 : limit));
+        JSONArray rows = new JSONArray();
+        for (int i = Math.max(0, total - n); i < total; i++) {
+            JSONObject m = c.messages.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role", "");
+            if ("system".equals(role)) continue;
+            Object content = m.opt("content");
+            String text = content instanceof String ? (String) content
+                    : content == null ? "" : content.toString();
+            if (text.length() > 2000) {
+                text = text.substring(0, 2000) + "…（已截断）";
+            }
+            JSONObject row = new JSONObject();
+            row.put("role", role);
+            row.put("content", text);
+            rows.put(row);
+        }
+        JSONObject o = okJson();
+        o.put("id", c.id);
+        o.put("title", c.title);
+        o.put("total", total);
+        o.put("messages", rows);
+        return o.toString();
+    }
+
+    private static String getAiSettings(Context ctx) throws Exception {
+        AiStore store = new AiStore(ctx);
+        AiStore.Provider provider = store.provider(store.defaultProviderId());
+        JSONObject o = okJson();
+        o.put("defaultProvider", provider == null ? "" : provider.name);
+        o.put("defaultModel", store.defaultModel());
+        o.put("thinkingDepth", store.thinkingDepth());
+        o.put("webSearchOn", store.webSearchOn());
+        o.put("contextKeepRecent", store.contextKeepRecent());
+        o.put("notifyOnDone", store.notifyOnDone());
+        o.put("showTokenRow", store.showTokenRow());
+        return o.toString();
+    }
+
+    private static String setAiSettings(Context ctx,
+            BuiltinTools.ActionConfirmer confirmer, JSONObject args)
+            throws Exception {
+        String denied = ExtraRunTools.gate(ctx, confirmer,
+                "set_ai_settings", AiStore.CAT_SETTINGS,
+                "AI 想修改 AI 设置", "工具：set_ai_settings " + args.toString(), true);
+        if (denied != null) return denied;
+        AiStore store = new AiStore(ctx);
+        JSONObject changed = new JSONObject();
+        if (args.has("thinkingDepth")) {
+            int v = Math.max(0, Math.min(100, args.optInt("thinkingDepth", 50)));
+            store.setThinkingDepth(v);
+            changed.put("thinkingDepth", v);
+        }
+        if (args.has("webSearchOn")) {
+            boolean v = args.optBoolean("webSearchOn", false);
+            store.setWebSearchOn(v);
+            changed.put("webSearchOn", v);
+        }
+        if (args.has("contextKeepRecent")) {
+            int v = Math.max(0, args.optInt("contextKeepRecent", 0));
+            store.setContextKeepRecent(v);
+            changed.put("contextKeepRecent", v);
+        }
+        if (args.has("notifyOnDone")) {
+            boolean v = args.optBoolean("notifyOnDone", false);
+            store.setNotifyOnDone(v);
+            changed.put("notifyOnDone", v);
+        }
+        if (args.has("showTokenRow")) {
+            boolean v = args.optBoolean("showTokenRow", true);
+            store.setShowTokenRow(v);
+            changed.put("showTokenRow", v);
+        }
+        if (changed.length() == 0) {
+            return errorJson("no_change",
+                    "没有可改的字段：thinkingDepth/webSearchOn/contextKeepRecent/notifyOnDone/showTokenRow");
+        }
+        JSONObject o = okJson();
+        o.put("changed", changed);
+        return o.toString();
     }
 
     private static JSONObject okJson() {
@@ -485,6 +703,13 @@ public final class ExtraDevTools {
         JSONObject parsed = ExtraRunTools.runHelperScript(ctx, GIT_SCRIPT,
                 "__YUPY_GIT__", argv, action.equals("commit") ? 120 : 60,
                 repo.isDirectory() ? repo : null, rawOut);
+        if (parsed == null && !write) {
+            // First call can fail while the helper process cold-starts;
+            // read-only git actions retry once automatically.
+            parsed = ExtraRunTools.runHelperScript(ctx, GIT_SCRIPT,
+                    "__YUPY_GIT__", argv, 60,
+                    repo.isDirectory() ? repo : null, rawOut);
+        }
         if (parsed == null) {
             JSONObject raw = rawOut[0];
             if (raw != null && !raw.optBoolean("ok", false)) {
@@ -990,4 +1215,344 @@ public final class ExtraDevTools {
             + "except BaseException:\n"
             + "    out.update({\"ok\": False, \"error\": \"git_failed\",\n"
             + "                \"message\": traceback.format_exc()[-2000:]})\n"
-            + "print(\"__YUPY_GIT__\" + json.dumps(out, ensure_ascii=False))\n";}
+            + "print(\"__YUPY_GIT__\" + json.dumps(out, ensure_ascii=False))\n";
+    // ---------- fetch_url / data_preview / diff / pip_check /
+    // rename_symbol / editor insert ----------
+
+    private static String fetchUrl(String url, int maxChars) throws Exception {
+        if (url == null || !(url.startsWith("http://")
+                || url.startsWith("https://"))) {
+            return errorJson("bad_url", "只支持 http/https URL");
+        }
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                new java.net.URL(url).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(30000);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("User-Agent", "PyNova/"
+                + BuildConfig.VERSION_NAME);
+        int code = conn.getResponseCode();
+        String type = conn.getContentType();
+        java.io.InputStream in = code >= 400 ? conn.getErrorStream()
+                : conn.getInputStream();
+        String body = "";
+        if (in != null) {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int cap = Math.max(1000, Math.min(500000,
+                    maxChars <= 0 ? 100000 : maxChars)) * 3;
+            while ((n = in.read(buf)) > 0 && out.size() < cap) {
+                out.write(buf, 0, Math.min(n, cap - out.size()));
+            }
+            in.close();
+            body = out.toString("UTF-8");
+        }
+        conn.disconnect();
+        int limit = maxChars <= 0 ? 100000 : Math.min(500000, maxChars);
+        boolean truncated = body.length() > limit;
+        if (truncated) body = body.substring(0, limit);
+        JSONObject o = okJson();
+        o.put("url", url);
+        o.put("status", code);
+        o.put("contentType", type == null ? "" : type);
+        o.put("truncated", truncated);
+        o.put("text", body);
+        return o.toString();
+    }
+
+    private static String dataPreview(Context ctx, String path, int rows)
+            throws Exception {
+        String[] err = new String[1];
+        File f = resolveTarget(ctx, path, err);
+        if (f == null) return err[0];
+        if (!f.isFile()) return errorJson("not_found", "文件不存在：" + path);
+        String text = Io.read(f);
+        int limit = rows <= 0 ? 20 : Math.min(200, rows);
+        JSONObject o = okJson();
+        o.put("path", f.getAbsolutePath());
+        o.put("sizeBytes", f.length());
+        String lower = f.getName().toLowerCase(java.util.Locale.US);
+        if (lower.endsWith(".json")) {
+            Object parsed = new org.json.JSONTokener(text).nextValue();
+            if (parsed instanceof JSONArray) {
+                JSONArray arr = (JSONArray) parsed;
+                o.put("kind", "json-array");
+                o.put("totalRows", arr.length());
+                JSONArray head = new JSONArray();
+                for (int i = 0; i < Math.min(limit, arr.length()); i++) {
+                    head.put(arr.opt(i));
+                }
+                o.put("rows", head);
+                if (arr.length() > 0 && arr.optJSONObject(0) != null) {
+                    JSONArray cols = new JSONArray();
+                    java.util.Iterator<String> keys =
+                            arr.optJSONObject(0).keys();
+                    while (keys.hasNext()) cols.put(keys.next());
+                    o.put("columns", cols);
+                }
+            } else if (parsed instanceof JSONObject) {
+                o.put("kind", "json-object");
+                JSONArray cols = new JSONArray();
+                java.util.Iterator<String> keys =
+                        ((JSONObject) parsed).keys();
+                while (keys.hasNext()) cols.put(keys.next());
+                o.put("columns", cols);
+                o.put("preview", text.length() > 4000
+                        ? text.substring(0, 4000) : text);
+            }
+            return o.toString();
+        }
+        String[] lines = text.split("\n", -1);
+        o.put("totalLines", lines.length);
+        JSONArray head = new JSONArray();
+        for (int i = 0; i < Math.min(limit, lines.length); i++) {
+            head.put(lines[i]);
+        }
+        o.put("rows", head);
+        if (lower.endsWith(".csv") || lower.endsWith(".tsv")) {
+            o.put("kind", lower.endsWith(".tsv") ? "tsv" : "csv");
+            if (lines.length > 0) {
+                String sep = lower.endsWith(".tsv") ? "\t" : ",";
+                JSONArray cols = new JSONArray();
+                for (String c : lines[0].split(sep, -1)) cols.put(c.trim());
+                o.put("columns", cols);
+            }
+        } else {
+            o.put("kind", "text");
+        }
+        return o.toString();
+    }
+
+    private static String applyUnifiedDiff(Context ctx,
+            BuiltinTools.ActionConfirmer confirmer, String path,
+            String diff) throws Exception {
+        if (diff == null || diff.trim().isEmpty()) {
+            return errorJson("missing_arg", "缺少 diff");
+        }
+        String[] err = new String[1];
+        File f = resolveTarget(ctx, path, err);
+        if (f == null) return err[0];
+        if (!f.isFile()) return errorJson("not_found", "文件不存在：" + path);
+        String denied = ExtraRunTools.gate(ctx, confirmer,
+                "apply_unified_diff", AiStore.CAT_FILE, "AI 想应用 diff",
+                "工具：apply_unified_diff\n文件：" + f.getAbsolutePath()
+                        + "\ndiff " + diff.length() + " 字符", true);
+        if (denied != null) return denied;
+        java.util.List<String> lines = new ArrayList<>(
+                java.util.Arrays.asList(Io.read(f).split("\n", -1)));
+        // Drop trailing empty from final newline; re-added on write.
+        boolean trailingNl = !lines.isEmpty()
+                && lines.get(lines.size() - 1).isEmpty();
+        if (trailingNl) lines.remove(lines.size() - 1);
+        String[] dl = diff.split("\n", -1);
+        int i = 0;
+        int hunks = 0;
+        int offset = 0;
+        while (i < dl.length) {
+            String line = dl[i];
+            if (!line.startsWith("@@")) { i++; continue; }
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@")
+                    .matcher(line);
+            if (!m.find()) return errorJson("bad_diff", "hunk 头无法解析：" + line);
+            int oldStart = Integer.parseInt(m.group(1));
+            i++;
+            java.util.List<String> oldBlock = new ArrayList<>();
+            java.util.List<String> newBlock = new ArrayList<>();
+            while (i < dl.length && !dl[i].startsWith("@@")
+                    && !dl[i].startsWith("--- ")
+                    && !dl[i].startsWith("+++ ")) {
+                String l = dl[i++];
+                if (l.startsWith("\\")) continue;
+                if (l.startsWith("-")) oldBlock.add(l.substring(1));
+                else if (l.startsWith("+")) newBlock.add(l.substring(1));
+                else {
+                    String ctxLine = l.startsWith(" ") ? l.substring(1) : l;
+                    oldBlock.add(ctxLine);
+                    newBlock.add(ctxLine);
+                }
+            }
+            int at = oldStart - 1 + offset;
+            if (at < 0 || at + oldBlock.size() > lines.size()
+                    || !lines.subList(at, at + oldBlock.size())
+                            .equals(oldBlock)) {
+                return errorJson("diff_mismatch",
+                        "diff 与文件内容对不上（hunk @@ -" + oldStart
+                                + "），未修改任何内容");
+            }
+            lines.subList(at, at + oldBlock.size()).clear();
+            lines.addAll(at, newBlock);
+            offset += newBlock.size() - oldBlock.size();
+            hunks++;
+        }
+        if (hunks == 0) return errorJson("bad_diff", "diff 里没有 hunk");
+        StringBuilder sb = new StringBuilder();
+        for (String l : lines) sb.append(l).append('\n');
+        Io.write(f, sb.toString());
+        JSONObject o = okJson();
+        o.put("path", f.getAbsolutePath());
+        o.put("hunks", hunks);
+        o.put("lines", lines.size());
+        return o.toString();
+    }
+
+    private static String pipCheck(Context ctx) throws Exception {
+        PipCore core = new PipCore(ctx);
+        java.util.Map<String, String> installed =
+                new java.util.HashMap<>();
+        for (String[] row : core.listInstalled()) {
+            installed.put(PipCore.normalize(row[0]), row[1]);
+        }
+        File site = new Prefs(ctx).sitePackagesDir();
+        JSONArray problems = new JSONArray();
+        java.util.Set<String> reported = new java.util.HashSet<>();
+        File[] dists = site.listFiles((d, n) -> n.endsWith(".dist-info"));
+        int checked = 0;
+        if (dists != null) {
+            for (File dist : dists) {
+                File meta = new File(dist, "METADATA");
+                if (!meta.isFile()) continue;
+                checked++;
+                for (String line : Io.read(meta).split("\n")) {
+                    if (!line.startsWith("Requires-Dist:")) continue;
+                    String req = line.substring(14).trim();
+                    // Skip optional extras / non-matching env markers:
+                    // reporting them as missing was a false positive.
+                    String marker = req.contains(";")
+                            ? req.substring(req.indexOf(';') + 1) : "";
+                    String mk = marker.replace("'", "\"");
+                    if (mk.contains("extra ==") || mk.contains("extra !=")
+                            || mk.contains("win32") || mk.contains("darwin")
+                            || mk.contains("sys_platform == \"win")
+                            || mk.contains("sys_platform == \"darwin")
+                            || mk.contains("platform_system == \"Windows\"")
+                            || mk.contains("platform_system == \"Darwin\"")
+                            || mk.contains("os_name == \"nt\"")
+                            || mk.contains("python_version <")
+                            || mk.contains("python_full_version <")
+                            || mk.contains("implementation_name !=")) {
+                        continue;
+                    }
+                    String name = req.split("[\\s;(<>=!~\\[]")[0].trim();
+                    if (name.isEmpty()) continue;
+                    String key = PipCore.normalize(name);
+                    if (!installed.containsKey(key)
+                            && !core.packProvides(name)
+                            && !PipCore.BUILTIN.contains(key)
+                            && reported.add(key)) {
+                        JSONObject p = new JSONObject();
+                        p.put("package", dist.getName());
+                        p.put("missing", name);
+                        p.put("requirement", req);
+                        problems.put(p);
+                    }
+                }
+            }
+        }
+        JSONObject o = okJson();
+        o.put("installedCount", installed.size());
+        o.put("checkedDistInfo", checked);
+        o.put("problems", problems);
+        o.put("healthy", problems.length() == 0);
+        o.put("note", problems.length() == 0
+                ? "依赖完整（按 dist-info Requires-Dist 检查；版本范围未逐条校验）"
+                : "有缺失依赖，可用 pip_install 补装 missing 里的包");
+        return o.toString();
+    }
+
+    private static String renameSymbol(Context ctx,
+            BuiltinTools.ActionConfirmer confirmer, String path,
+            String oldName, String newName, boolean preview)
+            throws Exception {
+        if (oldName == null || !oldName.matches("[A-Za-z_\\u4e00-\\u9fff]"
+                + "[A-Za-z0-9_\\u4e00-\\u9fff]*")
+                || newName == null || !newName.matches(
+                        "[A-Za-z_\\u4e00-\\u9fff][A-Za-z0-9_\\u4e00-\\u9fff]*")) {
+            return errorJson("bad_name", "oldName/newName 必须是合法标识符");
+        }
+        String[] err = new String[1];
+        File target = resolveTarget(ctx, path, err);
+        if (target == null) return err[0];
+        java.util.List<File> files = new ArrayList<>();
+        collectPy(target, files);
+        java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
+                "(?<![A-Za-z0-9_])" + java.util.regex.Pattern.quote(oldName)
+                        + "(?![A-Za-z0-9_])");
+        JSONArray hits = new JSONArray();
+        int total = 0;
+        java.util.Map<File, String> rewritten =
+                new java.util.LinkedHashMap<>();
+        for (File f : files) {
+            String text = Io.read(f);
+            java.util.regex.Matcher m = pat.matcher(text);
+            int count = 0;
+            while (m.find()) count++;
+            if (count == 0) continue;
+            total += count;
+            JSONObject h = new JSONObject();
+            h.put("path", f.getAbsolutePath());
+            h.put("occurrences", count);
+            hits.put(h);
+            rewritten.put(f, m.replaceAll(
+                    java.util.regex.Matcher.quoteReplacement(newName)));
+        }
+        JSONObject o = okJson();
+        o.put("oldName", oldName);
+        o.put("newName", newName);
+        o.put("totalOccurrences", total);
+        o.put("files", hits);
+        o.put("preview", preview);
+        if (preview || total == 0) return o.toString();
+        String denied = ExtraRunTools.gate(ctx, confirmer,
+                "rename_symbol", AiStore.CAT_FILE, "AI 想重命名符号",
+                "工具：rename_symbol\n" + oldName + " → " + newName
+                        + "\n共 " + total + " 处、" + hits.length() + " 个文件",
+                true);
+        if (denied != null) return denied;
+        for (java.util.Map.Entry<File, String> e : rewritten.entrySet()) {
+            Io.write(e.getKey(), e.getValue());
+        }
+        o.put("renamed", true);
+        o.put("note", "按词边界文本替换（字符串/注释里的同名也会改），改完建议 run_lint 复查");
+        return o.toString();
+    }
+
+    private static void collectPy(File f, java.util.List<File> out) {
+        if (f.isFile()) {
+            if (f.getName().endsWith(".py")) out.add(f);
+            return;
+        }
+        File[] kids = f.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (k.isDirectory() && (k.getName().startsWith(".")
+                    || k.getName().equals("__pycache__"))) continue;
+            collectPy(k, out);
+            if (out.size() > 500) return;
+        }
+    }
+
+    private static String queueEditorInsert(Context ctx,
+            BuiltinTools.ActionConfirmer confirmer, String tool,
+            String text) throws Exception {
+        if (text == null || text.isEmpty()) {
+            return errorJson("missing_arg", "缺少 text");
+        }
+        String denied = ExtraRunTools.gate(ctx, confirmer, tool,
+                AiStore.CAT_FILE, "AI 想写入编辑器",
+                "工具：" + tool + "\n" + text.length() + " 字符", true);
+        if (denied != null) return denied;
+        String file = "replace_selection".equals(tool)
+                ? "pending_replace_selection.txt" : "pending_insert.txt";
+        Io.write(new File(ctx.getFilesDir(), file), text);
+        JSONObject o = okJson();
+        o.put("queued", true);
+        o.put("chars", text.length());
+        o.put("note", "回到编辑器页时自动"
+                + ("replace_selection".equals(tool)
+                        ? "替换当前选区（无选区则不改）" : "插入到光标处"));
+        return o.toString();
+    }
+}

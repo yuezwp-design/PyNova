@@ -680,8 +680,53 @@ def _setup(bridge, work_dir, site_packages, omp_threads=0, env=None,
         except Exception:
             pass
     builtins.input = _input
+    _apply_disabled_builtins(site_packages)
     _patch_os()
     _install_lazy_hooks()
+
+
+_BUILTIN_MODULES = {
+    "requests": ["requests"], "tqdm": ["tqdm"],
+    "colorama": ["colorama"], "numpy": ["numpy"],
+    "pillow": ["PIL"], "matplotlib": ["matplotlib"],
+    "flask": ["flask"], "markupsafe": ["markupsafe"],
+}
+
+
+def _apply_disabled_builtins(site_packages):
+    """User-deleted builtin libraries: block their imports unless a
+    user-installed copy exists in site-packages."""
+    try:
+        if not site_packages:
+            return
+        meta = os.path.join(os.path.dirname(
+            os.path.abspath(site_packages)), "disabled-builtins.json")
+        with open(meta, encoding="utf-8") as fh:
+            disabled = json.load(fh)
+        blocked = set()
+        for name in disabled or []:
+            for mod in _BUILTIN_MODULES.get(str(name).lower(), []):
+                if not (os.path.isdir(os.path.join(site_packages, mod))
+                        or os.path.isfile(os.path.join(
+                            site_packages, mod + ".py"))):
+                    blocked.add(mod)
+        if not blocked:
+            return
+        for mod in list(sys.modules):
+            if mod.split(".")[0] in blocked:
+                del sys.modules[mod]
+
+        class _Blocker(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split(".")[0] in blocked:
+                    raise ImportError(
+                        "内置库 %s 已被删除（Pip 页可恢复）"
+                        % fullname.split(".")[0])
+                return None
+
+        sys.meta_path.insert(0, _Blocker())
+    except Exception:
+        pass
 
 
 def _to_str_list(value):

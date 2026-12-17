@@ -92,6 +92,8 @@ public class AiActivity extends Activity {
      * Written on the tool thread, read on the UI thread.
      */
     private volatile boolean navigatedAwayThisTurn;
+    /** Work array handed over on error so tool history survives. */
+    private volatile JSONArray pendingErrorWork;
     /** Foreground state: permission dialogs wait for resume. */
     private volatile boolean resumed;
     private AiClient client;
@@ -135,6 +137,13 @@ public class AiActivity extends Activity {
     private long lastStreamRenderAt;
     private long lastReasoningRenderAt;
     private String lastThinkShown = "";
+    /** Current live thinking segment's shown text / open state. */
+    private String[] thinkShownHolder = {""};
+    private boolean[] thinkOpenHolder = {false};
+    /** Sealed thinking segments' total seconds this turn. */
+    private long thinkSealedSeconds;
+    private final java.util.List<Long> thinkSegmentSeconds =
+            new java.util.ArrayList<>();
     private boolean cursorOn = true;
     private int streamGen;
     private String trimNotedConvId = "";
@@ -170,7 +179,10 @@ public class AiActivity extends Activity {
     // Speed: only the latest window of messages is rendered; older
     // ones load on demand instead of rebuilding hundreds of views
     // (and re-decoding every image) on open/send/finish.
-    private int renderWindow = 60;
+    private int renderWindow = 30;
+    private boolean loadingEarlier;
+    private boolean preserveScrollOnce;
+    private int renderedStart;
     // Signature of what messagesView currently shows, so returning
     // to the chat (turn-finished auto-return, re-entry) does not
     // rebuild the whole long-context history when nothing changed.
@@ -201,6 +213,7 @@ public class AiActivity extends Activity {
     private String modelSheetProviderFilter = "";
     private static final int MODEL_SHEET_PAGE_SIZE = 30;
     private int modelSheetGen;
+    private Dialog modelSheetDialog;
     private Runnable pendingModelSearch;
     private static final int REQ_CAMERA = 41;
     private static final int REQ_PHOTO = 42;
@@ -213,13 +226,21 @@ public class AiActivity extends Activity {
     private LinearLayout drawerList;
     private int drawerRenderLimit = 60;
     private TextView usageText;
-    private long turnPromptTokens;
-    private long turnCompletionTokens;
-    private long turnCachedTokens;
-    private long turnContextTokens;
-    private int turnSteps;
-    private long turnStartedAt;
-    private boolean turnUsageEstimated;
+    // Turn usage is process-wide session state like the buffers:
+    // a swapped-in instance must keep counting the same turn for
+    // the live 步数/token line and the final usage row.
+    private static volatile long turnPromptTokens;
+    private static volatile long turnCompletionTokens;
+    private static volatile long turnCachedTokens;
+    private static volatile long turnContextTokens;
+    private static volatile int turnSteps;
+    private static volatile long turnStartedAt;
+    private static volatile boolean turnUsageEstimated;
+    /** Live step shown while streaming (usage rounds lag a step). */
+    private static volatile int liveSteps = 1;
+    private static volatile boolean awaitingNextStep;
+    /** Estimated prompt tokens of the payload sent this turn. */
+    private static volatile long liveContextBase;
     private LinearLayout streamCard;
     private LinearLayout streamBody;
     // Current streaming text segment: a column of blocks (rich
@@ -229,7 +250,13 @@ public class AiActivity extends Activity {
     private LinearLayout streamSeg;
     private final List<StreamBlock> streamBlocks = new ArrayList<>();
     private TextView streamSpeed;
-    private long streamFirstTokenAt;
+    private static volatile long streamFirstTokenAt;
+    // User tapped a think/tool/fold row to read in place: auto
+    // follow must not yank the scroll away until they return to
+    // the bottom themselves (Yue: 点击展开会滑动到其他地方).
+    private boolean followSuspended;
+    private boolean anchorRestoring;
+    private boolean userTouchingScroll;
     private View fab;
     private boolean nearBottom = true;
     private TextToSpeech tts;
@@ -246,7 +273,6 @@ public class AiActivity extends Activity {
     private TextView thinkBody;
     private long thinkStartAt;
     private boolean thinkDone;
-    private boolean thinkUserOpen;
     private TextView thinkChevron;
     // Session-wide: a swapped-in chat instance rebuilds the
     // live tool rows from this list (views are recreated).
@@ -278,6 +304,9 @@ public class AiActivity extends Activity {
         TextView chevron;
         boolean expanded;
         boolean done;
+        long startedAt;
+        long elapsedMs;
+        Runnable ticker;
         /** Thumbnail strip inside the card (tool image results). */
         View imageStrip;
         LinearLayout imageRow;
@@ -564,6 +593,9 @@ public class AiActivity extends Activity {
             reasoningSegStart = reasoningBuf.length();
         }
         thinkCard = null;
+        lastThinkShown = "";
+        thinkShownHolder = new String[]{""};
+        thinkOpenHolder = new boolean[]{false};
         thinkTitle = null;
         thinkBody = null;
         thinkChevron = null;
@@ -581,7 +613,7 @@ public class AiActivity extends Activity {
         streamCard.addView(Ui.spacer(this, 8, 1));
         streamBody = Ui.col(this);
         streamBody.addView(aiHeaderRow());
-        streamSpeed = null;
+        streamSpeed = newStreamSpeedView();
         List<ToolCard> carried = new ArrayList<>(pendingToolCards);
         pendingToolCards.clear();
         for (ToolCard old : carried) {
@@ -595,11 +627,76 @@ public class AiActivity extends Activity {
         foldToolCards(streamBody);
         streamSeg = newStreamSeg();
         streamBody.addView(streamSeg);
+        streamBody.addView(streamSpeed);
+        updateStreamSpeed();
         streamCard.addView(streamBody, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         messagesView.addView(streamCard);
         updateSendButton();
         scrollToBottom();
+    }
+
+    /** Status bar matches this page's top bar (BG), not CARD. */
+    private void applyAiStatusBar() {
+        try {
+            if (getWindow() != null) {
+                getWindow().setStatusBarColor(Ui.BG);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static int warningColor() {
+        return Ui.dark ? Ui.YELLOW : 0xFFB26A00;
+    }
+
+    /**
+     * Expand/collapse in place (Yue): the tapped row's head keeps
+     * its exact screen position. Focus-driven requestRectangle
+     * scrolling and layout clamping otherwise slide the chat to
+     * somewhere else when a tall think/tool body opens or closes.
+     * Also suspends stream auto-follow until the user is back at
+     * the bottom, so the next paint cannot yank them away.
+     */
+    private int contentTopOf(View view) {
+        int top = 0;
+        View current = view;
+        while (current != null && current != messagesView) {
+            top += current.getTop();
+            if (!(current.getParent() instanceof View)) return -1;
+            current = (View) current.getParent();
+        }
+        return current == messagesView ? top : -1;
+    }
+
+    private void toggleInPlace(View anchor, Runnable change) {
+        if (change == null) return;
+        if (scroll == null || anchor == null
+                || contentTopOf(anchor) < 0) {
+            change.run();
+            return;
+        }
+        int offset = contentTopOf(anchor) - scroll.getScrollY();
+        followSuspended = true;
+        change.run();
+        anchorRestoring = true;
+        Runnable restore = () -> {
+            if (scroll == null || messagesView == null
+                    || userTouchingScroll) return;
+            int nowTop = contentTopOf(anchor);
+            if (nowTop < 0) return;
+            int max = Math.max(0, messagesView.getHeight()
+                    - scroll.getHeight());
+            int want = Math.max(0, Math.min(max, nowTop - offset));
+            if (Math.abs(scroll.getScrollY() - want) > 1) {
+                scroll.scrollTo(0, want);
+            }
+        };
+        scroll.post(restore);
+        // Focus/layout scrolling can land a frame later than the
+        // first restore; one short second pass pins the head.
+        scroll.postDelayed(restore, 90);
+        scroll.postDelayed(() -> anchorRestoring = false, 160);
     }
 
     @Override
@@ -608,11 +705,16 @@ public class AiActivity extends Activity {
         resumed = true;
         aiSwapInFlight = false;
         liveAiActivity = new WeakReference<>(this);
-        // Recreating for a theme change destroys this instance;
-        // never do it mid-generation (the turn now survives it,
-        // but the streaming UI would be rebuilt from scratch).
-        if (!busy && !generationBusy
-                && Ui.recreateIfThemeStale(this)) return;
+        // Theme change must rebuild even mid-generation: the
+        // turn survives recreate (process-wide session), but
+        // skipping it left new messages rendered with the dark
+        // palette's white text on the old white background.
+        if (Ui.recreateIfThemeStale(this)) return;
+        // Generation may have ended while another page/instance
+        // was in front: never leave a stale 停止 button behind.
+        if (!generationBusy) busy = false;
+        applyAiStatusBar();
+        updateSendButton();
         // Provider/model/assistant may have changed in AI settings.
         ensureConvDefaults();
         refreshHeader();
@@ -709,6 +811,7 @@ public class AiActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void buildUi() {
+        applyAiStatusBar();
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Ui.BG);
 
@@ -744,7 +847,7 @@ public class AiActivity extends Activity {
         titles.addView(subtitleView, subP);
         // Whole title block (>=44dp) is the tap target: shows the
         // full assistant/model/permission line when ellipsized.
-        titles.setMinimumHeight(Ui.dp(this, 40));
+        titles.setMinimumHeight(Ui.dp(this, 44));
         titles.setGravity(Gravity.CENTER_VERTICAL);
         titles.setClickable(true);
         Ui.addRipple(titles, 8);
@@ -769,12 +872,14 @@ public class AiActivity extends Activity {
 
         // Not-configured guidance banner
         banner = Ui.row(this);
-        banner.setBackground(Ui.flatBg(this));
+        // Warning strip: not-configured must read as a warning,
+        // not as another flat hairline row.
+        banner.setBackground(Ui.flatTint(this, Ui.RED_SOFT));
         int bp = Ui.dp(this, 16);
         banner.setPadding(bp, Ui.dp(this, 6), bp, Ui.dp(this, 6));
         ImageView bannerIcon = new ImageView(this);
         bannerIcon.setImageResource(R.drawable.ic_info);
-        bannerIcon.setColorFilter(Ui.BLUE_DARK);
+        bannerIcon.setColorFilter(warningColor());
         banner.addView(bannerIcon, Ui.lp(Ui.dp(this, 18), Ui.dp(this, 18)));
         banner.addView(Ui.spacer(this, 8, 1));
         bannerText = Ui.text(this, "", 13, Ui.TEXT, false);
@@ -784,7 +889,7 @@ public class AiActivity extends Activity {
         TextView goSettings = Ui.text(this, "去设置", 13, Ui.BLUE_DARK, true);
         goSettings.setGravity(Gravity.CENTER);
         goSettings.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        goSettings.setMinHeight(Ui.dp(this, 36));
+        goSettings.setMinHeight(Ui.dp(this, 44));
         goSettings.setBackground(null);
         Ui.addRipple(goSettings, 0);
         goSettings.setClickable(true);
@@ -806,7 +911,26 @@ public class AiActivity extends Activity {
         // behind the floating button.
         messagesView.setPadding(pad, Ui.dp(this, 6), pad, Ui.dp(this, 60));
         scroll.addView(messagesView);
-        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> updateFab());
+        scroll.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN
+                    || action == android.view.MotionEvent.ACTION_MOVE) {
+                userTouchingScroll = true;
+            } else if (action == android.view.MotionEvent.ACTION_UP
+                    || action == android.view.MotionEvent.ACTION_CANCEL) {
+                userTouchingScroll = false;
+            }
+            return false;
+        });
+        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+            updateFab();
+            // Lazy render: scrolling near the top loads older
+            // messages into the view; the full context data is
+            // untouched and still sent to the model. Never while
+            // an expand/collapse anchor restore is in flight.
+            if (!anchorRestoring && y < Ui.dp(this, 160)
+                    && y < oldY) loadEarlierMessages();
+        });
         FrameLayout scrollWrap = new FrameLayout(this);
         scrollWrap.addView(scroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -815,26 +939,36 @@ public class AiActivity extends Activity {
         fabIcon.setRotation(90f);
         fabIcon.setColorFilter(Ui.BLUE_DARK);
         int fabPad = Ui.dp(this, 10);
-        fabIcon.setPadding(fabPad, fabPad, fabPad, fabPad);
-        fabIcon.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER, 999, this));
+        fabIcon.setPadding(fabPad + Ui.dp(this, 4),
+                fabPad + Ui.dp(this, 4), fabPad + Ui.dp(this, 4),
+                fabPad + Ui.dp(this, 4));
+        fabIcon.setBackground(insetCircle(
+                Ui.bgStroke(Ui.CARD, Ui.BORDER, 999, this)));
         fabIcon.setElevation(Ui.dp(this, 6));
         fabIcon.setContentDescription("回到底部");
         fabIcon.setClickable(true);
         Ui.addRipple(fabIcon, 999);
         Ui.pressable(fabIcon);
-        fabIcon.setOnClickListener(v -> scrollToBottom());
+        fabIcon.setOnClickListener(v -> {
+            followSuspended = false;
+            scrollToBottom();
+        });
         fabIcon.setVisibility(View.GONE);
         fabIcon.setAlpha(0f);
+        // 44dp touch target, 36dp visual circle (inset bg).
         FrameLayout.LayoutParams fabP = new FrameLayout.LayoutParams(
-                Ui.dp(this, 40), Ui.dp(this, 40), Gravity.BOTTOM | Gravity.END);
-        fabP.rightMargin = Ui.dp(this, 16);
-        fabP.bottomMargin = Ui.dp(this, 16);
+                Ui.dp(this, 44), Ui.dp(this, 44), Gravity.BOTTOM | Gravity.END);
+        fabP.rightMargin = Ui.dp(this, 14);
+        fabP.bottomMargin = Ui.dp(this, 14);
+        scrollWrap.setClipChildren(true);
+        scrollWrap.setClipToPadding(true);
         scrollWrap.addView(fabIcon, fabP);
         fab = fabIcon;
         main.addView(scrollWrap, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        // Bottom input card: attachments, input, controls row
-        main.addView(Ui.divider(this));
+        // Bottom input card: attachments, input, controls row.
+        // No divider here: the input box border 6dp below drew a
+        // second line across the whole page bottom.
         // Hard-capped: the bottom bar can never take the whole screen,
         // whatever measurement does on device (see Ui.BoundedCol).
         LinearLayout bottom = Ui.boundedCol(this, Math.max(180,
@@ -887,7 +1021,7 @@ public class AiActivity extends Activity {
         quoteRow.addView(quoteText, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         ImageView quoteClose = Ui.iconBtn(this, R.drawable.ic_close, "取消引用");
-        quoteClose.setLayoutParams(Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        quoteClose.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         quoteClose.setOnClickListener(v -> setQuote(""));
         quoteRow.addView(quoteClose);
         LinearLayout.LayoutParams quoteP = Ui.lp(
@@ -918,7 +1052,6 @@ public class AiActivity extends Activity {
             cursor.setSize(Math.max(2, Ui.dp(this, 2)), Ui.dp(this, 20));
             input.setTextCursorDrawable(cursor);
         }
-        input.setOnClickListener(v -> focusInput());
         input.setOnFocusChangeListener((v, hasFocus) -> {
             if (hasFocus && messagesView.getChildCount() > 1) scroll.postDelayed(this::scrollToBottom, 260);
         });
@@ -940,7 +1073,7 @@ public class AiActivity extends Activity {
         plusBtn.setImageResource(R.drawable.ic_plus);
         plusBtn.setColorFilter(Ui.MUTED);
         plusBtn.setContentDescription("更多功能");
-        int pp = Ui.dp(this, 8);
+        int pp = Ui.dp(this, 12);
         plusBtn.setPadding(pp, pp, pp, pp);
         plusBtn.setBackground(null);
         Ui.addRipple(plusBtn, 999);
@@ -948,7 +1081,7 @@ public class AiActivity extends Activity {
         Ui.pressable(plusBtn);
         plusBtn.setOnClickListener(v -> showPlusPanel());
         controls.setGravity(Gravity.CENTER_VERTICAL);
-        controls.addView(plusBtn, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        controls.addView(plusBtn, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 2, 1));
         // No horizontal scroll here: a scrolling chip row clipped the
         // capsule beside send into a flat cut edge. Model chip flexes
@@ -966,7 +1099,7 @@ public class AiActivity extends Activity {
                     m.isEmpty() ? "还没有选择模型" : m);
             return true;
         });
-        controls.addView(modelChip, Ui.lp(0, Ui.dp(this, 36), 1));
+        controls.addView(modelChip, Ui.lp(0, Ui.dp(this, 44), 1));
         controls.addView(Ui.spacer(this, 2, 1));
         thinkingChip = Ui.chip(this, "思考·中", false);
         thinkingChip.setSingleLine(true);
@@ -974,7 +1107,7 @@ public class AiActivity extends Activity {
         thinkingChip.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         thinkingChip.setOnClickListener(v -> showThinkingSheet());
         controls.addView(thinkingChip, Ui.lp(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 36)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 2, 1));
         webChip = Ui.chip(this, "联网", false);
         webChip.setSingleLine(true);
@@ -989,29 +1122,29 @@ public class AiActivity extends Activity {
                     : "联网搜索已关闭");
         });
         controls.addView(webChip, Ui.lp(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 36)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 2, 1));
         ImageView expandBtn = new ImageView(this);
         expandBtn.setImageResource(R.drawable.ic_expand);
         expandBtn.setColorFilter(Ui.MUTED);
         expandBtn.setContentDescription("全屏编辑");
-        int ep = Ui.dp(this, 9);
+        int ep = Ui.dp(this, 13);
         expandBtn.setPadding(ep, ep, ep, ep);
         expandBtn.setBackground(null);
         Ui.addRipple(expandBtn, 999);
         expandBtn.setClickable(true);
         Ui.pressable(expandBtn);
         expandBtn.setOnClickListener(v -> showFullscreenEditor());
-        controls.addView(expandBtn, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        controls.addView(expandBtn, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 4, 1));
         sendBtn = new ImageView(this);
         sendBtn.setContentDescription("发送");
-        int sp = Ui.dp(this, 10);
+        int sp = Ui.dp(this, 14);
         sendBtn.setPadding(sp, sp, sp, sp);
         sendBtn.setClickable(true);
         Ui.pressable(sendBtn);
         sendBtn.setOnClickListener(v -> {
-            if (busy) {
+            if (busy || generationBusy) {
                 stopGeneration();
             } else {
                 String text = input.getText().toString().trim();
@@ -1022,9 +1155,9 @@ public class AiActivity extends Activity {
                 }
             }
         });
-        controls.addView(sendBtn, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        controls.addView(sendBtn, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         inputCard.addView(controls, Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 36)));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
         bottom.addView(inputCard, Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1161,6 +1294,11 @@ public class AiActivity extends Activity {
         return a;
     }
 
+    private boolean reasoningEnabledForCurrentModel() {
+        AiStore.Provider p = currentProvider();
+        return p != null && p.configFor(currentModel()).capReasoning;
+    }
+
     private AiStore.Provider currentProvider() {
         AiStore.Provider p = null;
         if (conv != null && conv.providerId != null && !conv.providerId.isEmpty()) {
@@ -1287,8 +1425,12 @@ public class AiActivity extends Activity {
         AiStore.Provider p = currentProvider();
         String model = currentModel();
         subtitleFull = fullPermissionDetail(model, p);
+        // Model already shows on the chip below the input;
+        // repeating it here ellipsized the permission line.
+        // Full model + permission stays in the tap dialog and
+        // the content description.
         String shortLine = shortPermissionSummary()
-                + (model.isEmpty() ? " · 未配置模型" : " · " + model)
+                + (model.isEmpty() ? " · 未配置模型" : "")
                 + " ›";
         showSubtitle(shortLine);
         titleView.setContentDescription(titleView.getText());
@@ -1363,6 +1505,17 @@ public class AiActivity extends Activity {
         }
     }
 
+    /** 36dp visual circle inside a 44dp touch target. */
+    private android.graphics.drawable.Drawable insetCircle(
+            android.graphics.drawable.Drawable circle) {
+        android.graphics.drawable.LayerDrawable layers =
+                new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{circle});
+        int inset = Ui.dp(this, 4);
+        layers.setLayerInset(0, inset, inset, inset, inset);
+        return layers;
+    }
+
     private void updateSendButton() {
         if (sendBtn == null) return;
         // Theme changed mid-generation: rebuild once generation ends
@@ -1377,12 +1530,12 @@ public class AiActivity extends Activity {
         if (busy || generationBusy) {
             sendBtn.setImageResource(R.drawable.ic_stop);
             sendBtn.setColorFilter(Color.WHITE);
-            sendBtn.setBackground(Ui.bg(Ui.RED, 999, this));
+            sendBtn.setBackground(insetCircle(Ui.bg(Ui.RED, 999, this)));
             sendBtn.setContentDescription("停止生成");
         } else {
             sendBtn.setImageResource(R.drawable.ic_send);
             sendBtn.setColorFilter(Color.WHITE);
-            sendBtn.setBackground(Ui.bg(Ui.BLUE, 999, this));
+            sendBtn.setBackground(insetCircle(Ui.bg(Ui.BLUE, 999, this)));
             sendBtn.setContentDescription("发送");
         }
         Ui.addRipple(sendBtn, 999);
@@ -1535,7 +1688,25 @@ public class AiActivity extends Activity {
 
     private void resizeInputToContent() {
         if (input == null || input.getLayoutParams() == null) return;
-        int lines = Math.max(1, input.getLineCount());
+        // Measure fresh: getLineCount() is stale right after deleting
+        // text (layout not yet recomputed), so height never fell back.
+        int lines = 1;
+        int width = input.getWidth() - input.getPaddingLeft()
+                - input.getPaddingRight();
+        if (width > 0) {
+            CharSequence text = input.getText();
+            android.text.StaticLayout layout =
+                    android.text.StaticLayout.Builder.obtain(
+                            text == null ? "" : text, 0,
+                            text == null ? 0 : text.length(),
+                            input.getPaint(), width)
+                            .setLineSpacing(input.getLineSpacingExtra(),
+                                    input.getLineSpacingMultiplier())
+                            .build();
+            lines = Math.max(1, layout.getLineCount());
+        } else {
+            lines = Math.max(1, input.getLineCount());
+        }
         int desired = lines * input.getLineHeight()
                 + input.getPaddingTop() + input.getPaddingBottom();
         int target = Ui.clampHeightPx(desired, Ui.dp(this, 40), Ui.dp(this, 96));
@@ -1547,8 +1718,11 @@ public class AiActivity extends Activity {
 
     private void focusInput() {
         if (input == null) return;
+        boolean wasFocused = input.hasFocus();
         input.requestFocus();
-        input.setSelection(input.getText().length());
+        // Only move to end when newly focusing; tapping inside the
+        // text must place the cursor where tapped.
+        if (!wasFocused) input.setSelection(input.getText().length());
         android.view.inputmethod.InputMethodManager imm =
                 (android.view.inputmethod.InputMethodManager)
                         getSystemService(INPUT_METHOD_SERVICE);
@@ -1685,13 +1859,11 @@ public class AiActivity extends Activity {
                     dismissSafely(dialogRef[0]);
                     runSafely("MCP 服务器", this::showMcpPanel);
                 }));
-        entries.addView(sheetDivider());
         entries.addView(sheetItem(null, R.drawable.ic_layers, "扩展管理",
                 "快捷消息、模式注入、世界书、Skills", false, () -> {
                     dismissSafely(dialogRef[0]);
                     runSafely("扩展管理", this::showExtensionSheet);
                 }));
-        entries.addView(sheetDivider());
         entries.addView(sheetItem(null, R.drawable.ic_history, "压缩历史",
                 "保留最近消息数", false, () -> {
                     dismissSafely(dialogRef[0]);
@@ -2054,42 +2226,76 @@ public class AiActivity extends Activity {
         int total = conv == null || conv.messages == null
                 ? 0 : conv.messages.length();
         TextView info = Ui.text(this,
-                "当前对话共 " + total + " 条。压缩只影响发送给模型的上下文，"
-                        + "完整记录仍保存在本机。",
+                "附加说明：保留条数同时决定首屏渲染条数（不限时渲染最近 30 条，可加载更早），完整记录仍保存在本机。"
+                        + "保留条数越少，发送越快、越省 token；不限则发送全部历史。"
+                        + "当前对话共 " + total + " 条。",
                 13, Ui.MUTED, false);
-        info.setLineSpacing(0, 1.4f);
+        info.setLineSpacing(0, 1.45f);
         content.addView(info);
-        TextView value = Ui.text(this, "", 15, Ui.TEXT, true);
-        LinearLayout.LayoutParams vp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        vp.topMargin = Ui.dp(this, 12);
-        content.addView(value, vp);
-        android.widget.SeekBar slider = new android.widget.SeekBar(this);
-        slider.setMax(100);
+        final int[] steps = {2, 5, 10, 20, 30, 50, 80, 100, 0};
+        final int[] idx = {steps.length - 1};
         int current = store.contextKeepRecent();
-        slider.setProgress(current == 0 ? 100 : Math.min(100, current));
+        for (int i = 0; i < steps.length; i++) {
+            if (steps[i] == current) idx[0] = i;
+        }
+        if (current > 0 && steps[idx[0]] != current) {
+            for (int i = 0; i < steps.length - 1; i++) {
+                if (current <= steps[i]) { idx[0] = i; break; }
+            }
+        }
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.topMargin = Ui.dp(this, 16);
+        row.setLayoutParams(rp);
+        row.addView(Ui.text(this, "保留最近消息数", 15, Ui.TEXT, true),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView minus = Ui.text(this, "−", 20, Ui.BLUE_DARK, true);
+        minus.setGravity(Gravity.CENTER);
+        minus.setMinWidth(Ui.dp(this, 44));
+        minus.setMinHeight(Ui.dp(this, 44));
+        minus.setClickable(true);
+        Ui.addRipple(minus, 8);
+        TextView value = Ui.text(this, "", 15, Ui.TEXT, true);
+        value.setGravity(Gravity.CENTER);
+        value.setMinWidth(Ui.dp(this, 72));
+        TextView plus = Ui.text(this, "＋", 18, Ui.BLUE_DARK, true);
+        plus.setGravity(Gravity.CENTER);
+        plus.setMinWidth(Ui.dp(this, 44));
+        plus.setMinHeight(Ui.dp(this, 44));
+        plus.setClickable(true);
+        Ui.addRipple(plus, 8);
         Runnable update = () -> {
-            int progress = slider.getProgress();
-            value.setText(progress >= 100 ? "保留最近消息数：不限"
-                    : "保留最近消息数：" + Math.max(2, progress) + " 条");
+            int v = steps[idx[0]];
+            value.setText(v == 0 ? "不限" : v + " 条");
+            minus.setTextColor(idx[0] == 0 ? Ui.FAINT : Ui.BLUE_DARK);
+            plus.setTextColor(idx[0] == steps.length - 1
+                    ? Ui.FAINT : Ui.BLUE_DARK);
         };
-        update.run();
-        slider.setOnSeekBarChangeListener(new android.widget.SeekBar
-                .OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(
-                    android.widget.SeekBar bar, int progress, boolean fromUser) {
-                update.run();
-            }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
-            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {
-                int progress = bar.getProgress();
-                store.setContextKeepRecent(progress >= 100 ? 0
-                        : Math.max(2, progress));
-                refreshUsage();
-            }
+        minus.setOnClickListener(v -> {
+            if (idx[0] > 0) idx[0]--;
+            store.setContextKeepRecent(steps[idx[0]]);
+            update.run();
+            refreshUsage();
+            renderWindow = initialRenderWindow();
+            renderMessages();
         });
-        content.addView(slider);
-        showBottomSheet("压缩历史", content);
+        plus.setOnClickListener(v -> {
+            if (idx[0] < steps.length - 1) idx[0]++;
+            store.setContextKeepRecent(steps[idx[0]]);
+            update.run();
+            refreshUsage();
+            renderWindow = initialRenderWindow();
+            renderMessages();
+        });
+        update.run();
+        row.addView(minus);
+        row.addView(value);
+        row.addView(plus);
+        content.addView(row);
+        showBottomSheet("压缩对话历史", content);
     }
 
     // ---------- Attachments ----------
@@ -2538,9 +2744,16 @@ public class AiActivity extends Activity {
      * "显示更多" appends instead of rebuilding the whole list.
      */
     private void showModelMenu(View anchor) {
+        // Never stack two provider sheets (overlay freeze).
+        if (modelSheetDialog != null && modelSheetDialog.isShowing()) return;
         final int gen = ++modelSheetGen;
         LinearLayout content = Ui.col(this);
         Dialog dialog = showBottomSheet("选择模型", content);
+        modelSheetDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (modelSheetDialog == dialog) modelSheetDialog = null;
+            modelSheetGen++;
+        });
         EditText search = Ui.input(this, "搜索模型或供应商", "");
         search.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
                 Ui.dp(this, 14), Ui.dp(this, 10));
@@ -3295,10 +3508,19 @@ public class AiActivity extends Activity {
 
     /** Drop the partial placeholder before the real tail lands. */
     private void clearPartialStream() {
-        if (partialStreamMsg != null && conv != null) {
+        if (conv != null) {
+            // Identity first, then sweep any trailing _partial
+            // placeholder (a swapped-in instance may not hold the
+            // identity; leaving it would duplicate the reply and
+            // corrupt the history tail).
             for (int i = conv.messages.length() - 1; i >= 0; i--) {
-                if (conv.messages.optJSONObject(i) == partialStreamMsg) {
+                JSONObject m = conv.messages.optJSONObject(i);
+                if (m == partialStreamMsg
+                        || (m != null && m.optBoolean("_partial", false)
+                                && i == conv.messages.length() - 1)) {
                     conv.messages.remove(i);
+                } else if (m != null
+                        && !m.optBoolean("_partial", false)) {
                     break;
                 }
             }
@@ -3309,7 +3531,7 @@ public class AiActivity extends Activity {
 
     private void newConversation() {
         stopGeneration();
-        renderWindow = 60;
+        renderWindow = initialRenderWindow();
         conv = freshConversation();
         convPersisted = false;
         ensureConvDefaults();
@@ -3325,7 +3547,7 @@ public class AiActivity extends Activity {
             return;
         }
         stopGeneration();
-        renderWindow = 60;
+        renderWindow = initialRenderWindow();
         AiStore.Conversation c = store.conversation(id);
         if (c == null) {
             Ui.toast(this, "这个对话已经不存在了");
@@ -3851,6 +4073,37 @@ public class AiActivity extends Activity {
      * rendered message view on the main thread — the click lag.
      * Never skips while a generation/stream card is live.
      */
+    /** Initial render window: the compression keep-count also
+     *  bounds rendering (Yue); unlimited keep still renders only
+     *  the latest 30 so long histories open without jank. Older
+     *  messages load via 加载更早 / scroll-to-top. Context sent
+     *  to the model is unaffected by the render window. */
+    private int initialRenderWindow() {
+        int keep = store == null ? 0 : store.contextKeepRecent();
+        return keep > 0 ? Math.max(10, keep) : 30;
+    }
+
+    private void loadEarlierMessages() {
+        if (loadingEarlier || busy || generationBusy
+                || renderedStart <= 0 || scroll == null
+                || messagesView == null) return;
+        loadingEarlier = true;
+        int beforeHeight = messagesView.getHeight();
+        int beforeScroll = scroll.getScrollY();
+        renderWindow += 20;
+        // renderMessages() normally ends with scrollToBottom();
+        // during lazy-load that posted fullScroll raced the
+        // position restore below and bounced the user back to
+        // the bottom (Yue video). Suppress it for this render.
+        preserveScrollOnce = true;
+        renderMessages();
+        scroll.post(() -> {
+            scroll.scrollTo(0, Math.max(0, beforeScroll
+                    + messagesView.getHeight() - beforeHeight));
+            loadingEarlier = false;
+        });
+    }
+
     private void renderMessagesIfUnchanged() {
         if (!busy && !generationBusy && streamCard == null
                 && conv != null && conv.messages != null
@@ -3874,8 +4127,12 @@ public class AiActivity extends Activity {
         streamCard = null;
         streamBody = null;
         streamSeg = null;
+        streamSpeed = null;
         streamBlocks.clear();
         thinkCard = null;
+        lastThinkShown = "";
+        thinkShownHolder = new String[]{""};
+        thinkOpenHolder = new boolean[]{false};
         thinkTitle = null;
         thinkBody = null;
         JSONArray messages = conv == null ? new JSONArray() : conv.messages;
@@ -3890,19 +4147,19 @@ public class AiActivity extends Activity {
         // chars of Markdown/tool cards on the main thread was the
         // click/entry jank with long context. 加载更早 grows the
         // budget by 120k chars per tap (renderWindow += 60).
-        long renderBudget = 72_000L
-                + Math.max(0, renderWindow - 60) * 2_000L;
-        int renderStart = messages.length();
-        long renderUsed = 0;
-        while (renderStart > 0
-                && messages.length() - renderStart < renderWindow) {
-            JSONObject m = messages.optJSONObject(renderStart - 1);
-            long size = m == null ? 0 : AiStore.estimateMessageChars(
-                    m, Math.max(0, renderBudget - renderUsed));
-            int included = messages.length() - renderStart;
-            if (included >= 6 && renderUsed + size > renderBudget) break;
-            renderUsed += size;
-            renderStart--;
+        if (renderWindow <= 0) renderWindow = initialRenderWindow();
+        int renderStart = Math.max(0, messages.length() - renderWindow);
+        renderedStart = renderStart;
+        if (renderStart > 0) {
+            TextView earlier = Ui.text(this,
+                    "加载更早的消息（还有 " + renderStart + " 条）",
+                    13, Ui.BLUE_DARK, true);
+            earlier.setGravity(Gravity.CENTER);
+            earlier.setMinHeight(Ui.dp(this, 44));
+            earlier.setClickable(true);
+            Ui.addRipple(earlier, 8);
+            earlier.setOnClickListener(v -> loadEarlierMessages());
+            messagesView.addView(earlier);
         }
         // Prefix token estimates are filled lazily by
         // estimatePromptBefore (only old replies without real
@@ -3929,36 +4186,6 @@ public class AiActivity extends Activity {
         }
         prefixCacheConvId = convId;
         prefixCacheLastId = lastId;
-        if (renderStart > 0) {
-            final int earlier = renderStart;
-            TextView loadEarlier = Ui.text(this,
-                    "加载更早的 " + earlier + " 条消息", 13, Ui.BLUE_DARK, true);
-            loadEarlier.setGravity(Gravity.CENTER);
-            loadEarlier.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
-                    Ui.dp(this, 14), Ui.dp(this, 9));
-            loadEarlier.setBackground(Ui.flatBg(this));
-            Ui.addRipple(loadEarlier, 0);
-            loadEarlier.setMinHeight(Ui.dp(this, 44));
-            loadEarlier.setClickable(true);
-            Ui.pressable(loadEarlier);
-            LinearLayout.LayoutParams lep = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            lep.gravity = Gravity.CENTER_HORIZONTAL;
-            lep.topMargin = Ui.dp(this, 8);
-            lep.bottomMargin = Ui.dp(this, 8);
-            loadEarlier.setLayoutParams(lep);
-            loadEarlier.setOnClickListener(v -> {
-                int beforeHeight = messagesView.getHeight();
-                int beforeScroll = scroll.getScrollY();
-                renderWindow += 60;
-                renderMessages();
-                scroll.post(() -> scroll.scrollTo(0,
-                        Math.max(0, beforeScroll
-                                + messagesView.getHeight() - beforeHeight)));
-            });
-            messagesView.addView(loadEarlier);
-        }
         boolean hasVisible = false;
         Map<String, ToolCard> cardsById = new HashMap<>();
         // One AI reply = one row: consecutive assistant/tool messages
@@ -4015,26 +4242,49 @@ public class AiActivity extends Activity {
                 }
                 hasVisible = true;
                 if ("assistant".equals(role)) {
-                    String reasoning = msg.optString("reasoning_content",
-                            msg.optString("reasoning", ""));
+                    String reasoning = cleanNullRuns(
+                            AiClient.optText(msg, "reasoning_content"));
+                    if (reasoning.isEmpty()) {
+                        reasoning = cleanNullRuns(
+                                AiClient.optText(msg, "reasoning"));
+                    }
                     if (hasVisibleText(reasoning)) {
+                        // In place, in order (Yue): each round's
+                        // thinking stays at its own position in
+                        // the turn, never merged into the first
+                        // card at the top.
                         long seconds = msg.optLong("reasoning_seconds", 0);
-                        replyBody.addView(thinkingCardView(reasoning, seconds, false));
+                        replyBody.addView(thinkingCardView(
+                                reasoning, seconds, false));
                     }
                     if (msg.optBoolean("_partial", false)
                             && !generationBusy) {
-                        String tools = msg.optString("_partial_tools", "");
-                        replyBody.addView(noteView(
-                                "上次生成中断，已恢复到中断处"
-                                        + (tools.isEmpty() ? ""
-                                                : "（已执行：" + tools + "）")
-                                        + "，可继续追问",
-                                Ui.MUTED));
+                        TextView interrupted = Ui.text(this,
+                                "上次生成中断 · 可继续追问", 11,
+                                warningColor(), false);
+                        interrupted.setSingleLine(true);
+                        interrupted.setEllipsize(
+                                android.text.TextUtils.TruncateAt.END);
+                        interrupted.setPadding(Ui.dp(this, 2),
+                                Ui.dp(this, 2), Ui.dp(this, 2),
+                                Ui.dp(this, 2));
+                        replyBody.addView(interrupted);
                     }
                     if (hasVisibleText(content)) {
                         renderRichBounded(replyBody, content);
                         if (replyText.length() > 0) replyText.append("\n\n");
                         replyText.append(content);
+                    }
+                    String partialTools = msg.optString("_partial_tools", "");
+                    if (!partialTools.isEmpty()) {
+                        for (String toolName : partialTools.split("、")) {
+                            if (toolName.trim().isEmpty()) continue;
+                            ToolCard pc = addToolCard(replyBody,
+                                    toolName.trim(), "", null);
+                            pc.status.setText("已中断");
+                            pc.status.setTextColor(warningColor());
+                            pc.done = true;
+                        }
                     }
                     JSONArray calls = msg.optJSONArray("tool_calls");
                     if (calls != null) {
@@ -4052,15 +4302,25 @@ public class AiActivity extends Activity {
                             if (!id.isEmpty()) cardsById.put(id, card);
                         }
                     }
+                    if (msg.optBoolean("_stopped", false)) {
+                        TextView stopped = Ui.text(this, "已停止生成",
+                                11, Ui.MUTED, false);
+                        stopped.setGravity(android.view.Gravity.CENTER);
+                        stopped.setPadding(0, Ui.dp(this, 6), 0,
+                                Ui.dp(this, 2));
+                        replyBody.addView(stopped);
+                    }
                 } else {
                     String id = msg.optString("tool_call_id", "");
                     ToolCard card = id.isEmpty() ? null : cardsById.get(id);
                     boolean ok = !looksLikeError(content);
                     if (card != null && !card.done) {
+                        card.elapsedMs = msg.optLong("_tool_ms", 0);
                         finishToolCard(card, content, ok);
                     } else {
                         ToolCard standalone = addToolCard(replyBody,
                                 msg.optString("name", "工具"), "", null);
+                        standalone.elapsedMs = msg.optLong("_tool_ms", 0);
                         finishToolCard(standalone, content, ok);
                     }
                 }
@@ -4096,7 +4356,10 @@ public class AiActivity extends Activity {
         // whole history on every render was pure click jank when
         // the drawer is closed (openDrawer refreshes it).
         if (drawerOpen) refreshUsage();
-        if (hasVisible) {
+        if (preserveScrollOnce) {
+            preserveScrollOnce = false;
+        } else if (hasVisible) {
+            followSuspended = false;
             scrollToBottom();
         } else {
             scroll.post(() -> scroll.scrollTo(0, 0));
@@ -4119,7 +4382,7 @@ public class AiActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_info);
         icon.setColorFilter(Ui.RED);
-        head.addView(icon, Ui.lp(Ui.dp(this, 16), Ui.dp(this, 16)));
+        head.addView(icon, Ui.lp(Ui.dp(this, 14), Ui.dp(this, 14)));
         head.addView(Ui.spacer(this, 7, 1));
         head.addView(Ui.text(this, "出错了", 14, Ui.RED, true));
         card.addView(head);
@@ -4138,14 +4401,14 @@ public class AiActivity extends Activity {
             LinearLayout row = Ui.row(this);
             LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            rp.topMargin = Ui.dp(this, 12);
-            TextView retry = Ui.text(this, "重试", 13, Color.WHITE, true);
+            rp.topMargin = Ui.dp(this, 6);
+            TextView retry = Ui.text(this, "重试", 12, Ui.RED, true);
             retry.setGravity(Gravity.CENTER);
-            retry.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), Ui.dp(this, 8));
-            retry.setBackground(Ui.bg(Ui.RED, 999, this));
+            retry.setPadding(Ui.dp(this, 14), Ui.dp(this, 5), Ui.dp(this, 14), Ui.dp(this, 5));
+            retry.setBackground(Ui.bg(Ui.RED_SOFT, 999, this));
             Ui.addRipple(retry, 999);
             retry.setMinHeight(Ui.dp(this, 44));
-            retry.setMinWidth(Ui.dp(this, 44));
+            retry.setMinWidth(Ui.dp(this, 64));
             retry.setClickable(true);
             Ui.pressable(retry);
             retry.setOnClickListener(v -> regenerate());
@@ -4464,12 +4727,12 @@ public class AiActivity extends Activity {
             toggle.setBackground(Ui.ripple(this, 8));
             toggle.setClickable(true);
             final boolean[] expanded = {false};
-            toggle.setOnClickListener(v -> {
+            toggle.setOnClickListener(v -> toggleInPlace(toggle, () -> {
                 expanded[0] = !expanded[0];
                 bubble.setText(expanded[0] ? displayText
                         : displayText.substring(0, 600) + "…");
                 toggle.setText(expanded[0] ? "收起" : "展开全文");
-            });
+            }));
             wrap.addView(toggle);
         }
         for (String[] att : attachments) {
@@ -4626,12 +4889,29 @@ public class AiActivity extends Activity {
         long outTokens = realUsage
                 ? firstMsg.optLong("completion_tokens", 0) : 0;
         body.addView(actions);
-        if (realUsage && (inTokens > 0 || outTokens > 0)) {
-            long cached = firstMsg.optLong("cached_tokens", 0);
-            long context = firstMsg.optLong("context_tokens", 0);
+        {
+            // Always show the row: real usage when the provider
+            // returned it, otherwise a clearly-labelled estimate
+            // (some gateways never return usage; hiding the row
+            // looked broken).
+            boolean estimated = !realUsage
+                    || (inTokens <= 0 && outTokens <= 0);
+            long cached = estimated ? 0
+                    : firstMsg.optLong("cached_tokens", 0);
+            long context = estimated ? 0
+                    : firstMsg.optLong("context_tokens", 0);
             if (context <= 0) context = inTokens + outTokens;
-            long steps = firstMsg.optLong("turn_steps", 0);
-            long elapsed = firstMsg.optLong("turn_elapsed_ms", 0);
+            if (estimated) {
+                long estIn = estimatePromptBefore(firstIndex);
+                long estOut = Math.max(1, (content.length() + 1) / 2);
+                context = estIn + estOut;
+                outTokens = estOut;
+            }
+            long steps = firstMsg == null ? 0
+                    : firstMsg.optLong("turn_steps", 0);
+            if (steps <= 0) steps = 1;
+            long elapsed = firstMsg == null ? 0
+                    : firstMsg.optLong("turn_elapsed_ms", 0);
             StringBuilder sb = new StringBuilder();
             if (steps > 0) sb.append(steps).append(" 步");
             if (elapsed > 0 && outTokens > 0) {
@@ -4641,19 +4921,110 @@ public class AiActivity extends Activity {
             }
             if (sb.length() > 0) sb.append(" · ");
             sb.append("上下文 ").append(formatCount(context));
+            if (estimated) sb.append("（估算）");
             if (cached > 0) {
-                sb.append("（已缓存 ").append(formatCount(cached))
+                sb.append("（已缓存 ")
+                        .append(formatCount(Math.min(cached, context)))
                         .append("）");
             }
             TextView usage = Ui.text(this, sb.toString(), 11,
                     Ui.FAINT, false);
-            usage.setContentDescription("本条步数、速度与上下文 token");
+            usage.setContentDescription("本条步数、速度与上下文 token，点开看用量");
+            final long uContext = context, uCached = cached;
+            final long uIn = estimated ? Math.max(0, context - outTokens)
+                    : inTokens;
+            final long uOut = outTokens, uSteps = steps, uElapsed = elapsed;
+            final boolean uEstimated = estimated;
+            usage.setClickable(true);
+            usage.setOnClickListener(v -> showUsagePopup(uContext,
+                    uCached, uIn, uOut, uSteps, uElapsed, uEstimated));
             LinearLayout.LayoutParams up = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             up.topMargin = Ui.dp(this, 2);
             body.addView(usage, up);
         }
+    }
+
+
+    /** 用量 popup (Yue fig.6): context bar + totals. */
+    private void showUsagePopup(long context, long cached, long in,
+                                long out, long steps, long elapsedMs,
+                                boolean estimated) {
+        long limit = 1000000;
+        try {
+            AiStore.Provider p = currentProvider();
+            if (p != null) {
+                limit = Math.max(1, p.configFor(currentModel()).contextLength);
+            }
+        } catch (Exception ignored) {}
+        long totalIn = 0, totalCached = 0, totalOut = 0;
+        if (conv != null && conv.messages != null) {
+            for (int i = 0; i < conv.messages.length(); i++) {
+                JSONObject m = conv.messages.optJSONObject(i);
+                if (m == null || !"assistant".equals(m.optString("role"))) continue;
+                if (m.optBoolean("usage_estimated", false)) continue;
+                totalIn += m.optLong("prompt_tokens", 0);
+                totalCached += m.optLong("cached_tokens", 0);
+                totalOut += m.optLong("completion_tokens", 0);
+            }
+        }
+        if (totalIn == 0 && totalOut == 0) {
+            totalIn = in; totalCached = cached; totalOut = out;
+        }
+        LinearLayout col = Ui.col(this);
+        long pct = limit > 0 ? Math.min(100, context * 100 / limit) : 0;
+        col.addView(usageRow("上下文",
+                formatCount(context) + " / " + formatCount(limit)
+                        + " · " + pct + "%" + (estimated ? "（估算）" : "")));
+        // Segmented bar: cached / fresh input / output / free.
+        LinearLayout bar = Ui.row(this);
+        bar.setBackground(Ui.bg(Ui.TRACK, 999, this));
+        bar.setClipToOutline(true);
+        long freshIn = Math.max(0, in - cached);
+        float[] weights = {
+                (float) Math.min(cached, limit),
+                (float) Math.min(freshIn, limit),
+                (float) Math.min(out, limit),
+                (float) Math.max(0, limit - context)};
+        int[] colors = {Ui.BLUE, Ui.BLUE_SOFT, Ui.GREEN, 0};
+        for (int i = 0; i < weights.length; i++) {
+            View seg = new View(this);
+            if (colors[i] != 0) seg.setBackgroundColor(colors[i]);
+            bar.addView(seg, Ui.lp(0, Ui.dp(this, 8),
+                    Math.max(0.001f, weights[i])));
+        }
+        LinearLayout.LayoutParams bp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 8));
+        bp.topMargin = Ui.dp(this, 8);
+        bp.bottomMargin = Ui.dp(this, 8);
+        col.addView(bar, bp);
+        col.addView(Ui.text(this, "● 缓存 " + formatCount(cached)
+                + "   ● 输入 " + formatCount(freshIn)
+                + "   ● 输出 " + formatCount(out), 12, Ui.MUTED, false));
+        col.addView(usageRow("步数", String.valueOf(steps)));
+        col.addView(usageRow("总输入", formatCount(totalIn)));
+        col.addView(usageRow("缓存总量", formatCount(totalCached)));
+        col.addView(usageRow("总输出", formatCount(totalOut)));
+        if (elapsedMs > 0 && out > 0) {
+            col.addView(usageRow("速度",
+                    Math.round(out * 1000.0 / elapsedMs) + " tok/s"));
+        }
+        if (elapsedMs > 0) {
+            col.addView(usageRow("时长",
+                    String.format(Locale.ROOT, "%.1fs", elapsedMs / 1000.0)));
+        }
+        showBottomSheet("用量", col);
+    }
+
+    private LinearLayout usageRow(String label, String value) {
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dp(this, 7), 0, Ui.dp(this, 7));
+        row.addView(Ui.text(this, label, 14, Ui.MUTED, false),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.addView(Ui.text(this, value, 14, Ui.TEXT, false));
+        return row;
     }
 
     private ImageView avatarView() {
@@ -4703,15 +5074,19 @@ public class AiActivity extends Activity {
     private LinearLayout flatRow(String tag) {
         LinearLayout row = Ui.col(this);
         if (tag != null) row.setTag(tag);
-        row.setMinimumHeight(Ui.dp(this, 44));
+        // Real 44dp touch target (head text stays small/centred).
+        // Not focusable: a focused row makes ScrollView scroll
+        // its rect on screen when the body expands — the jump.
+        row.setMinimumHeight(Ui.dp(this, 34));
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setClickable(true);
+        row.setFocusable(false);
         Ui.addRipple(row, 0);
         LinearLayout.LayoutParams rp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        rp.topMargin = Ui.dp(this, 0);
-        rp.bottomMargin = Ui.dp(this, 0);
+        rp.topMargin = 0;
+        rp.bottomMargin = 0;
         row.setLayoutParams(rp);
         return row;
     }
@@ -4728,9 +5103,10 @@ public class AiActivity extends Activity {
                                      TextView chevron, int accent) {
         LinearLayout head = Ui.row(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setMinimumHeight(Ui.dp(this, 44));
-        head.setPadding(Ui.dp(this, 10), Ui.dp(this, 4),
-                Ui.dp(this, 4), Ui.dp(this, 4));
+        head.setMinimumHeight(Ui.dp(this, 34));
+        head.setFocusable(false);
+        head.setPadding(Ui.dp(this, 8), 0,
+                Ui.dp(this, 4), Ui.dp(this, 1));
         // Thin left rule in the accent colour: thinking (amber),
         // tools (blue) and body text read apart at a glance while
         // staying flat text rows, no cards.
@@ -4740,30 +5116,34 @@ public class AiActivity extends Activity {
         android.graphics.drawable.LayerDrawable layers =
                 new android.graphics.drawable.LayerDrawable(
                         new android.graphics.drawable.Drawable[]{rule});
-        layers.setLayerInset(0, 0, Ui.dp(this, 8),
-                Math.max(1, head.getWidth()), Ui.dp(this, 8));
+        layers.setLayerInset(0, 0, 0, 0, 0);
         layers.setLayerWidth(0, Math.max(2, Ui.dp(this, 2)));
+        layers.setLayerGravity(0,
+                Gravity.START | Gravity.CENTER_VERTICAL);
         head.setBackground(layers);
         head.setClickable(true);
         Ui.addRipple(head, 0);
         if (title != null) {
             title.setClickable(false);
             title.setLongClickable(false);
+            title.setFocusable(false);
         }
         if (status != null) {
             status.setClickable(false);
             status.setLongClickable(false);
+            status.setFocusable(false);
         }
         if (chevron != null) {
             chevron.setClickable(false);
             chevron.setLongClickable(false);
+            chevron.setFocusable(false);
         }
         if (iconRes != 0) {
             ImageView icon = new ImageView(this);
             icon.setImageResource(iconRes);
             icon.setColorFilter(accent);
             icon.setClickable(false);
-            head.addView(icon, Ui.lp(Ui.dp(this, 16), Ui.dp(this, 16)));
+            head.addView(icon, Ui.lp(Ui.dp(this, 14), Ui.dp(this, 14)));
             head.addView(Ui.spacer(this, 8, 1));
         }
         head.addView(title, Ui.lp(0,
@@ -4782,7 +5162,7 @@ public class AiActivity extends Activity {
     }
 
     private TextView flatChevron(boolean expanded) {
-        TextView chevron = Ui.text(this, "›", 16, Ui.FAINT, false);
+        TextView chevron = Ui.text(this, "›", 14, Ui.FAINT, false);
         chevron.setRotation(expanded ? 90f : 0f);
         return chevron;
     }
@@ -4790,8 +5170,8 @@ public class AiActivity extends Activity {
     /** Collapsible reasoning row; only built when the API returned reasoning. */
     private View thinkingCardView(String reasoning, long seconds, boolean expanded) {
         LinearLayout card = flatRow("thinkCard");
-        String title = seconds > 0 ? "已深度思考 " + seconds + "s" : "思考过程";
-        TextView titleView = Ui.text(this, title, 12.5f, Ui.TEXT, true);
+        String title = seconds > 0 ? "思考了 " + seconds + " 秒" : "思考过程";
+        TextView titleView = Ui.text(this, title, 13, Ui.TEXT, false);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         TextView chevron = flatChevron(expanded);
@@ -4810,10 +5190,10 @@ public class AiActivity extends Activity {
                 ? shownReasoning.substring(0, reasoningCap)
                         + "\n…（思考共 " + formatCount(shownReasoning.length())
                         + " 字，点这里展开全部）"
-                : shownReasoning, 13, Ui.MUTED, false);
+                : shownReasoning, 12, Ui.MUTED, false);
         if (reasoningTruncated) {
-            bodyView.setOnClickListener(v ->
-                    bodyView.setText(shownReasoning));
+            bodyView.setOnClickListener(v -> toggleInPlace(card,
+                    () -> bodyView.setText(shownReasoning)));
         }
         bodyView.setLineSpacing(0, 1.35f);
         bodyView.setTextIsSelectable(true);
@@ -4827,11 +5207,11 @@ public class AiActivity extends Activity {
         card.addView(Ui.divider(this));
         card.setContentDescription(title + "，点开看完整思考");
         final boolean[] thinkOpen = {expanded};
-        View.OnClickListener toggleThink = v -> {
+        View.OnClickListener toggleThink = v -> toggleInPlace(card, () -> {
             thinkOpen[0] = !thinkOpen[0];
             bodyView.setVisibility(thinkOpen[0] ? View.VISIBLE : View.GONE);
             chevron.setRotation(thinkOpen[0] ? 90f : 0f);
-        };
+        });
         card.setOnClickListener(toggleThink);
         thinkHead.setOnClickListener(toggleThink);
         return card;
@@ -4913,7 +5293,7 @@ public class AiActivity extends Activity {
                            boolean danger, Runnable action) {
         LinearLayout row = Ui.row(this);
         row.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
-        row.setMinimumHeight(Ui.dp(this, 44));
+        row.setMinimumHeight(Ui.dp(this, 34));
         row.setBackground(Ui.flatBg(this));
         Ui.addRipple(row, 0);
         row.setClickable(true);
@@ -4932,7 +5312,7 @@ public class AiActivity extends Activity {
             texts.addView(subView, sp);
         }
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView chevron = Ui.text(this, "›", 16, Ui.FAINT, false);
+        TextView chevron = Ui.text(this, "›", 14, Ui.FAINT, false);
         row.addView(chevron);
         row.setOnClickListener(v -> {
             // dialog may be null (the + panel passes null and dismisses
@@ -5072,7 +5452,7 @@ public class AiActivity extends Activity {
                 final int msgIndex = i;
                 LinearLayout row = Ui.row(this);
                 row.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
-                row.setMinimumHeight(Ui.dp(this, 44));
+                row.setMinimumHeight(Ui.dp(this, 34));
                 row.setBackground(Ui.flatBg(this));
                 Ui.addRipple(row, 0);
                 row.setClickable(true);
@@ -5215,13 +5595,15 @@ public class AiActivity extends Activity {
         // foldToolCards looks for; tapping opens the bottom
         // detail window, exactly as before.
         LinearLayout card = flatRow("toolCard");
-        TextView title = Ui.text(this, friendlyToolName(holder.name),
-                12.5f, Ui.TEXT, true);
+        TextView title = Ui.text(this,
+                "调用工具 " + holder.name, 13, Ui.TEXT, false);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setContentDescription(friendlyToolName(holder.name)
                 + "（" + holder.name + "）");
-        holder.status = Ui.text(this, "执行中", 11.5f, Ui.BLUE_DARK, true);
+        holder.status = Ui.text(this, "执行中 0s", 12, Ui.MUTED, false);
+        holder.startedAt = System.currentTimeMillis();
+        tickToolCard(holder);
         holder.chevron = flatChevron(false);
         LinearLayout toolHead = flatRowHead(toolIcon(holder.name),
                 title, holder.status, holder.chevron, Ui.BLUE);
@@ -5255,10 +5637,25 @@ public class AiActivity extends Activity {
         // Tap opens the bottom-sheet detail window (工具调用 /
         // tool name / 参数 json / 调用结果 json, copy + download);
         // no in-place detail expansion.
-        card.setOnClickListener(v -> showToolDetail(holder));
-        toolHead.setOnClickListener(v -> showToolDetail(holder));
+        View.OnClickListener openDetail = v -> {
+            followSuspended = true;
+            int beforeY = scroll == null ? 0 : scroll.getScrollY();
+            Dialog detail = showToolDetail(holder);
+            if (detail != null && scroll != null) {
+                detail.setOnDismissListener(d -> scroll.post(() -> {
+                    int max = Math.max(0, messagesView.getHeight()
+                            - scroll.getHeight());
+                    int want = Math.max(0, Math.min(max, beforeY));
+                    if (Math.abs(scroll.getScrollY() - want) > 1) {
+                        scroll.scrollTo(0, want);
+                    }
+                }));
+            }
+        };
+        card.setOnClickListener(openDetail);
+        toolHead.setOnClickListener(openDetail);
         card.setOnLongClickListener(v -> {
-            showToolDetail(holder);
+            openDetail.onClick(v);
             return true;
         });
         int index = before != null ? parent.indexOfChild(before) : -1;
@@ -5289,7 +5686,23 @@ public class AiActivity extends Activity {
         holder.detail.setText(sb.toString());
     }
 
+    /** Live elapsed time on the running tool row (执行中 3s). */
+    private void tickToolCard(ToolCard holder) {
+        holder.ticker = () -> {
+            if (holder.done || holder.status == null
+                    || holder.status.getParent() == null) return;
+            long sec = Math.max(0,
+                    (System.currentTimeMillis() - holder.startedAt) / 1000);
+            holder.status.setText("执行中 " + sec + "s");
+            holder.status.postDelayed(holder.ticker, 500);
+        };
+        if (holder.status != null) {
+            holder.status.postDelayed(holder.ticker, 500);
+        }
+    }
+
     private void finishToolCard(ToolCard holder, String result, boolean ok) {
+        pendingToolCards.remove(holder);
         holder.done = true;
         holder.hasResult = true;
         holder.ok = ok;
@@ -5307,8 +5720,14 @@ public class AiActivity extends Activity {
             holder.images = new ArrayList<>();
             holder.result = rawResult;
         }
-        holder.status.setText(ok ? "成功" : "失败");
-        holder.status.setTextColor(ok ? Ui.GREEN : Ui.RED);
+        long elapsedMs = holder.elapsedMs > 0 ? holder.elapsedMs
+                : holder.startedAt > 0
+                        ? System.currentTimeMillis() - holder.startedAt : 0;
+        holder.status.setText(elapsedMs <= 0 ? (ok ? "" : "失败")
+                : ok ? String.format(Locale.ROOT, "%.1fs", elapsedMs / 1000.0)
+                : "失败 " + String.format(Locale.ROOT, "%.1fs",
+                        elapsedMs / 1000.0));
+        holder.status.setTextColor(ok ? Ui.MUTED : Ui.RED);
         updateToolCardDetail(holder);
         holder.detail.setVisibility(holder.expanded
                 ? View.VISIBLE : View.GONE);
@@ -5414,7 +5833,7 @@ public class AiActivity extends Activity {
     }
 
     /** Bottom-sheet detail: tool name, pretty JSON params, result / error. */
-    private void showToolDetail(ToolCard holder) {
+    private Dialog showToolDetail(ToolCard holder) {
         LinearLayout content = Ui.col(this);
         LinearLayout head = Ui.row(this);
         LinearLayout names = Ui.col(this);
@@ -5470,7 +5889,7 @@ public class AiActivity extends Activity {
             content.addView(jsonBlock(result.isEmpty() ? "（无返回内容）" : result,
                     holder.name + "-结果.json"));
         }
-        showBottomSheet("工具调用", content);
+        return showBottomSheet("工具调用", content);
     }
 
     private TextView sectionLabel(String label) {
@@ -5487,9 +5906,11 @@ public class AiActivity extends Activity {
      *  light syntax colors. */
     private View jsonBlock(String text, String fileName) {
         LinearLayout block = Ui.col(this);
-        block.setBackground(Ui.flatTint(this, Ui.BG));
+        block.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER, 14, this));
+        block.setClipToOutline(true);
         LinearLayout head = Ui.row(this);
-        head.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 4));
+        head.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 2));
+        head.setGravity(Gravity.CENTER_VERTICAL);
         TextView lang = Ui.text(this, "json", 12, Ui.MUTED, true);
         lang.setTypeface(Typeface.MONOSPACE);
         head.addView(lang, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -5735,7 +6156,8 @@ public class AiActivity extends Activity {
 
     private View codeBlock(String lang, String code) {
         LinearLayout block = Ui.col(this);
-        block.setBackground(Ui.flatTint(this, Ui.BG));
+        block.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER, 14, this));
+        block.setClipToOutline(true);
         LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         bp.topMargin = Ui.dp(this, 8);
@@ -5743,7 +6165,8 @@ public class AiActivity extends Activity {
         block.setLayoutParams(bp);
 
         LinearLayout head = Ui.row(this);
-        head.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 4));
+        head.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 2));
+        head.setGravity(Gravity.CENTER_VERTICAL);
         TextView langView = Ui.text(this, lang, 12, Ui.MUTED, true);
         langView.setTypeface(Typeface.MONOSPACE);
         head.addView(langView, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -5754,9 +6177,11 @@ public class AiActivity extends Activity {
             actions.addView(smallAction("运行", () -> runCodeBlock(code)));
             actions.addView(Ui.spacer(this, 6, 1));
         }
-        actions.addView(smallAction("复制", () -> copyText(code, "代码已复制")));
+        actions.addView(iconAction(R.drawable.ic_copy, "复制代码",
+                    () -> copyText(code, "代码已复制"), false));
         actions.addView(Ui.spacer(this, 6, 1));
-        actions.addView(smallAction("保存", () -> saveCodeBlock(lang, code)));
+        actions.addView(iconAction(R.drawable.ic_download, "保存代码",
+                    () -> saveCodeBlock(lang, code), false));
         actions.addView(Ui.spacer(this, 6, 1));
         actions.addView(smallAction("插入", () -> insertIntoEditor(code)));
         HorizontalScrollView actionScroll = new HorizontalScrollView(this);
@@ -5782,7 +6207,7 @@ public class AiActivity extends Activity {
         TextView b = Ui.text(this, label, 12, Ui.BLUE_DARK, true);
         b.setGravity(Gravity.CENTER);
         b.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
-        b.setMinHeight(Ui.dp(this, 40));
+        b.setMinHeight(Ui.dp(this, 34));
         Ui.addRipple(b, 0);
         b.setClickable(true);
         Ui.pressable(b);
@@ -5842,17 +6267,38 @@ public class AiActivity extends Activity {
         return out;
     }
 
+    /** Strip literal "null" runs saved by the old streaming bug. */
+    static String cleanNullRuns(String text) {
+        if (text == null) return "";
+        String t = text.replaceAll("(null){2,}", "");
+        if (t.trim().equals("null")) return "";
+        return t;
+    }
+
     private void appendInline(SpannableStringBuilder out, String line) {
+        appendInline(out, line, 0);
+    }
+
+    private void appendInline(SpannableStringBuilder out, String line,
+                              int depth) {
+        if (out == null || line == null || line.isEmpty()) return;
+        if (depth > 8) {
+            out.append(line);
+            return;
+        }
         int i = 0;
         while (i < line.length()) {
             // Links first: [label](url), <url>, bare https:// / www.
             LinkParse.Link link = LinkParse.matchAt(line, i);
-            if (link != null) {
+            if (link != null && link.end > i) {
                 int start = out.length();
-                appendInline(out, link.label);
+                appendInline(out, link.label, depth + 1);
                 if (out.length() == start) out.append(link.label);
-                out.setSpan(new LinkSpan(link.url), start, out.length(),
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (out.length() > start) {
+                    out.setSpan(new LinkSpan(link.url), start,
+                            out.length(),
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
                 i = link.end;
                 continue;
             }
@@ -5862,22 +6308,33 @@ public class AiActivity extends Activity {
                 int segEnd = closed ? end : line.length();
                 if (segEnd > i + 2) {
                     int start = out.length();
-                    appendInline(out, line.substring(i + 2, segEnd));
-                    out.setSpan(new StyleSpan(Typeface.BOLD), start,
-                            out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    appendInline(out, line.substring(i + 2, segEnd), depth + 1);
+                    if (out.length() > start) {
+                        out.setSpan(new StyleSpan(Typeface.BOLD), start,
+                                out.length(),
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
                     i = closed ? end + 2 : line.length();
                     continue;
                 }
-                if (!closed) break;
+                // Bare "**" (or "****"): keep the markers as text
+                // and move on — breaking here dropped the rest
+                // of the line.
+                out.append("**");
+                i += 2;
+                continue;
             }
             if (line.startsWith("~~", i)) {
                 int end = line.indexOf("~~", i + 2);
                 if (end > i + 2) {
                     int start = out.length();
-                    appendInline(out, line.substring(i + 2, end));
-                    out.setSpan(new android.text.style.StrikethroughSpan(),
-                            start, out.length(),
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    appendInline(out, line.substring(i + 2, end), depth + 1);
+                    if (out.length() > start) {
+                        out.setSpan(
+                                new android.text.style.StrikethroughSpan(),
+                                start, out.length(),
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
                     i = end + 2;
                     continue;
                 }
@@ -5887,9 +6344,12 @@ public class AiActivity extends Activity {
                 int end = line.indexOf('*', i + 1);
                 if (end > i + 1) {
                     int start = out.length();
-                    appendInline(out, line.substring(i + 1, end));
-                    out.setSpan(new StyleSpan(Typeface.ITALIC), start,
-                            out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    appendInline(out, line.substring(i + 1, end), depth + 1);
+                    if (out.length() > start) {
+                        out.setSpan(new StyleSpan(Typeface.ITALIC), start,
+                                out.length(),
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
                     i = end + 1;
                     continue;
                 }
@@ -5901,6 +6361,10 @@ public class AiActivity extends Activity {
                 if (segEnd > i + 1) {
                     int start = out.length();
                     out.append(line, i + 1, segEnd);
+                    if (out.length() == start) {
+                        i = closed ? end + 1 : line.length();
+                        continue;
+                    }
                     out.setSpan(new TypefaceSpan("monospace"), start,
                             out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     out.setSpan(new ForegroundColorSpan(Ui.BLUE_DARK), start,
@@ -5910,7 +6374,11 @@ public class AiActivity extends Activity {
                     i = closed ? end + 1 : line.length();
                     continue;
                 }
-                if (!closed) break;
+                // Bare "`": keep it as text, never drop the
+                // rest of the line.
+                out.append('`');
+                i++;
+                continue;
             }
             out.append(line.charAt(i));
             i++;
@@ -6165,9 +6633,9 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.topMargin = Ui.dp(this, 8);
         col.setLayoutParams(cp);
-        col.addView(Ui.text(this, "来源", 12, Ui.MUTED, true));
+        col.addView(Ui.text(this, "来源", 11, Ui.MUTED, true));
         LinearLayout row = Ui.row(this);
-        row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 4));
+        row.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 2));
         int shown = 0;
         for (LinkParse.Link link : links) {
             if (shown >= 8) break;
@@ -6175,17 +6643,17 @@ public class AiActivity extends Activity {
             String host = LinkParse.hostOf(link.url);
             TextView chip = Ui.text(this,
                     (host.isEmpty() ? link.label : host) + " ↗",
-                    12, Ui.BLUE_DARK, true);
+                    11, Ui.BLUE_DARK, false);
             chip.setSingleLine(true);
             chip.setEllipsize(TextUtils.TruncateAt.END);
             chip.setMaxWidth(Ui.dp(this, 190));
-            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
-                    Ui.dp(this, 12), Ui.dp(this, 12));
+            chip.setPadding(Ui.dp(this, 8), Ui.dp(this, 3),
+                    Ui.dp(this, 8), Ui.dp(this, 3));
             chip.setMinHeight(Ui.dp(this, 44));
             chip.setGravity(Gravity.CENTER);
             chip.setContentDescription(link.label + " " + link.url);
-            chip.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
-            Ui.addRipple(chip, 999);
+            chip.setBackground(Ui.bg(Ui.BLUE_SOFT, 8, this));
+            Ui.addRipple(chip, 8);
             chip.setClickable(true);
             Ui.pressable(chip);
             final String url = link.url;
@@ -6197,7 +6665,7 @@ public class AiActivity extends Activity {
             LinearLayout.LayoutParams chipP = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (shown > 1) chipP.leftMargin = Ui.dp(this, 8);
+            if (shown > 1) chipP.leftMargin = Ui.dp(this, 6);
             row.addView(chip, chipP);
         }
         HorizontalScrollView scrollView = new HorizontalScrollView(this);
@@ -6783,7 +7251,13 @@ public class AiActivity extends Activity {
                     || m.optBoolean(AiClient.TOOL_IMAGE_MARKER, false)) {
                 continue;
             }
-            return contentText(m).contains("自检");
+            String text = contentText(m);
+            return text.contains("自检") || text.contains("检测缺陷")
+                    || text.contains("全面检测") || text.contains("查缺陷")
+                    || text.toLowerCase(java.util.Locale.ROOT)
+                            .contains("self_check")
+                    || text.toLowerCase(java.util.Locale.ROOT)
+                            .contains("self-check");
         }
         return false;
     }
@@ -6824,9 +7298,19 @@ public class AiActivity extends Activity {
         turnSteps = 0;
         turnStartedAt = System.currentTimeMillis();
         turnUsageEstimated = false;
+        liveSteps = 1;
+        awaitingNextStep = false;
+        liveContextBase = 0;
+        streamFirstTokenAt = 0;
+        thinkSealedSeconds = 0;
+        thinkSegmentSeconds.clear();
+        followSuspended = false;
         streamGen = gen;
         cursorOn = true;
         thinkCard = null;
+        lastThinkShown = "";
+        thinkShownHolder = new String[]{""};
+        thinkOpenHolder = new boolean[]{false};
         thinkTitle = null;
         thinkBody = null;
         thinkChevron = null;
@@ -6847,12 +7331,13 @@ public class AiActivity extends Activity {
         streamCard.addView(Ui.spacer(this, 8, 1));
         streamBody = Ui.col(this);
         streamBody.addView(aiHeaderRow());
-        // No token/context row above the input / in the stream:
-        // usage shows only as real provider counts on the reply.
-        streamSpeed = null;
-        streamFirstTokenAt = 0;
+        // Live 步数·tok/s·上下文（已缓存） grey line at the reply
+        // bottom while streaming (Yue); visible from the start so
+        // it never pushes content when it first appears.
+        streamSpeed = newStreamSpeedView();
         streamSeg = newStreamSeg();
         streamBody.addView(streamSeg);
+        streamBody.addView(streamSpeed);
         streamCard.addView(streamBody, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         messagesView.addView(streamCard);
         scrollToBottom();
@@ -6863,7 +7348,22 @@ public class AiActivity extends Activity {
         boolean modelTools = provider == null
                 || provider.configFor(model).builtinTools;
         final boolean useTools = toolsOn && modelTools && !degradedRetry;
-        final JSONArray payload = buildPayload(useTools, attachSnapshot);
+        final JSONArray payload;
+        try {
+            payload = buildPayload(useTools, attachSnapshot);
+        } catch (Throwable t) {
+            handleGenerationFailure(gen, t);
+            return;
+        }
+        long contextBase = 0;
+        for (int i = 0; i < payload.length(); i++) {
+            JSONObject m = payload.optJSONObject(i);
+            if (m != null) {
+                contextBase += AiStore.estimateMessageTokens(m) + 4;
+            }
+        }
+        liveContextBase = contextBase;
+        updateStreamSpeed();
         // Reference, not a serialized copy: serializing the last
         // payload message could stringify a multi-MB image message
         // just to find the tail again after the turn.
@@ -6936,6 +7436,32 @@ public class AiActivity extends Activity {
                         }
                     }
                 }
+                if (selfCheckTurn) {
+                    boolean hasSelfCheck = false;
+                    for (int i = 0; i < tools.length(); i++) {
+                        JSONObject fn = tools.optJSONObject(i) == null
+                                ? null : tools.optJSONObject(i)
+                                        .optJSONObject("function");
+                        if (fn != null && "self_check".equals(
+                                fn.optString("name", ""))) {
+                            hasSelfCheck = true;
+                            break;
+                        }
+                    }
+                    if (!hasSelfCheck) {
+                        JSONArray all = BuiltinTools.schemas();
+                        for (int i = 0; i < all.length(); i++) {
+                            JSONObject fn = all.optJSONObject(i) == null
+                                    ? null : all.optJSONObject(i)
+                                            .optJSONObject("function");
+                            if (fn != null && "self_check".equals(
+                                    fn.optString("name", ""))) {
+                                tools.put(all.opt(i));
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (tools.length() == 0) tools = null;
             }
             if (gen != activeSendGen) return;
@@ -6946,6 +7472,13 @@ public class AiActivity extends Activity {
                 @Override
                 public void onReasoning(String token) {
                     if (token == null || token.isEmpty()) return;
+                    if (streamFirstTokenAt <= 0) {
+                        streamFirstTokenAt = System.currentTimeMillis();
+                    }
+                    if (awaitingNextStep) {
+                        awaitingNextStep = false;
+                        liveSteps++;
+                    }
                     synchronized (reasoningBuf) { reasoningBuf.append(token); }
                     scheduleReasoningRender(gen);
                 }
@@ -6953,6 +7486,13 @@ public class AiActivity extends Activity {
                 @Override
                 public void onToken(String token) {
                     if (token == null || token.isEmpty()) return;
+                    if (streamFirstTokenAt <= 0) {
+                        streamFirstTokenAt = System.currentTimeMillis();
+                    }
+                    if (awaitingNextStep) {
+                        awaitingNextStep = false;
+                        liveSteps++;
+                    }
                     synchronized (streamBuf) { streamBuf.append(token); }
                     scheduleStreamRender(gen);
                 }
@@ -6964,12 +7504,20 @@ public class AiActivity extends Activity {
                         if (gen != target.sendGen
                                 || target.isFinishing()
                                 || target.isDestroyed()) return;
+                        if (awaitingNextStep) {
+                            awaitingNextStep = false;
+                            liveSteps++;
+                        }
                         target.collapseThinking();
                         ToolCard card = target.addStreamToolCard(
                                 name, argsJson);
                         pendingToolCards.add(card);
                         target.savePartialStream(true);
-                        if (target.nearBottom) target.scrollToBottom();
+                        target.updateStreamSpeed();
+                        if (target.nearBottom
+                                && !target.followSuspended) {
+                            target.scrollToBottom();
+                        }
                     });
                 }
 
@@ -6994,8 +7542,13 @@ public class AiActivity extends Activity {
                         }
                         target.finishToolCard(match, result, ok);
                         target.foldToolCards(target.streamBody);
+                        awaitingNextStep = true;
                         target.savePartialStream(true);
-                        if (target.nearBottom) target.scrollToBottom();
+                        target.updateStreamSpeed();
+                        if (target.nearBottom
+                                && !target.followSuspended) {
+                            target.scrollToBottom();
+                        }
                     });
                 }
 
@@ -7011,10 +7564,20 @@ public class AiActivity extends Activity {
                     }
                     turnPromptTokens += Math.max(0, prompt);
                     turnCompletionTokens += Math.max(0, completion);
-                    turnCachedTokens += Math.max(0, cached);
+                    // Single-request口径: cached belongs to the latest
+                    // request only, never summed across tool rounds
+                    // (summing made 已缓存 exceed 上下文).
+                    if (prompt > 0 || completion > 0) {
+                        turnCachedTokens = Math.max(0, cached);
+                    }
                     turnUsageEstimated = turnUsageEstimated || estimated;
+                    if (turnSteps > liveSteps) liveSteps = turnSteps;
                     runOnUiThread(() -> {
-                        if (!isFinishing()) refreshUsage();
+                        AiActivity target = uiTarget();
+                        if (!target.isFinishing()) {
+                            target.refreshUsage();
+                            target.updateStreamSpeed();
+                        }
                     });
                 }
 
@@ -7039,6 +7602,11 @@ public class AiActivity extends Activity {
                         generationSelfCheck = false;
                         SelfCheck.activeTurn = false;
                         AiGenerationService.stop(getApplicationContext());
+                        AiActivity target = uiTarget();
+                        if (target != AiActivity.this) {
+                            target.busy = false;
+                            target.updateSendButton();
+                        }
                         if (live) {
                             updateSendButton();
                             renderMessages();
@@ -7050,12 +7618,18 @@ public class AiActivity extends Activity {
                 }
 
                 @Override
+                public void onErrorHistory(JSONArray work) {
+                    pendingErrorWork = work;
+                }
+
+                @Override
                 public void onError(String message) {
                     runOnUiThread(() -> {
                         if (gen != activeSendGen) return;
                         boolean live = !isFinishing() && !isDestroyed();
                         String msg = message == null ? "未知错误" : message;
                         if (msg.startsWith("TOOLS_UNSUPPORTED:") && useTools && !degradedRetry) {
+                            pendingErrorWork = null;
                             toolsOn = false;
                             if (live) {
                                 refreshChips();
@@ -7069,7 +7643,18 @@ public class AiActivity extends Activity {
                         clearPartialStream();
                         String partial;
                         synchronized (streamBuf) { partial = streamBuf.toString().trim(); }
-                        if (!partial.isEmpty()) appendAssistant(partial);
+                        // Preserve the whole turn (assistant + tool
+                        // calls/results) on error: dropping it made
+                        // the next turn repeat executed tools and
+                        // left the history with a hole.
+                        JSONArray errWork = pendingErrorWork;
+                        pendingErrorWork = null;
+                        if (errWork != null && errWork.length() > 0) {
+                            adoptUpdatedMessages(partial, errWork,
+                                    lastPayloadMsg);
+                        } else if (!partial.isEmpty()) {
+                            appendAssistant(partial);
+                        }
                         saveConv();
                         busy = false;
                         generationBusy = false;
@@ -7078,6 +7663,11 @@ public class AiActivity extends Activity {
                         generationSelfCheck = false;
                         SelfCheck.activeTurn = false;
                         AiGenerationService.stop(getApplicationContext());
+                        AiActivity target = uiTarget();
+                        if (target != AiActivity.this) {
+                            target.busy = false;
+                            target.updateSendButton();
+                        }
                         if (live) {
                             updateSendButton();
                             addNote("出错了：" + msg.replaceFirst("^TOOLS_UNSUPPORTED:\\s*", ""),
@@ -7118,6 +7708,11 @@ public class AiActivity extends Activity {
             generationSelfCheck = false;
             SelfCheck.activeTurn = false;
             AiGenerationService.stop(getApplicationContext());
+            AiActivity target = uiTarget();
+            if (target != this) {
+                target.busy = false;
+                target.updateSendButton();
+            }
             if (live) {
                 updateSendButton();
                 addNote("出错了：" + (t == null ? "未知错误"
@@ -7163,7 +7758,12 @@ public class AiActivity extends Activity {
      * card after it, then open a fresh text segment below the
      * card for whatever the model says next.
      */
-    private ToolCard addStreamToolCard(String name, String argsJson) {
+    /**
+     * Seal the text segment streamed so far at its position and
+     * open a fresh one below whatever comes next (tool card or a
+     * new thinking segment), keeping true arrival order.
+     */
+    private void sealStreamSegment() {
         String segment;
         synchronized (streamBuf) {
             int from = Math.min(streamSegStart, streamBuf.length());
@@ -7180,9 +7780,23 @@ public class AiActivity extends Activity {
                 renderStreamBlocks(segment, false);
             }
         }
+        streamSeg = newStreamSeg();
+        if (streamBody != null) streamBody.addView(streamSeg);
+        ensureStreamSpeedLast();
+    }
+
+    private ToolCard addStreamToolCard(String name, String argsJson) {
+        // Seal text, drop the fresh placeholder segment, put the
+        // card at that position, then open the next segment
+        // below the card.
+        sealStreamSegment();
+        if (streamBody != null && streamSeg != null) {
+            streamBody.removeView(streamSeg);
+        }
         ToolCard card = addToolCard(streamBody, name, argsJson, null);
         streamSeg = newStreamSeg();
         if (streamBody != null) streamBody.addView(streamSeg);
+        ensureStreamSpeedLast();
         foldToolCards(streamBody);
         return card;
     }
@@ -7255,12 +7869,12 @@ public class AiActivity extends Activity {
             View toggle = toggleAt < toggles.size()
                     ? toggles.get(toggleAt++) : toolFoldToggle();
             final List<LinearLayout> turn = bodies;
-            toggle.setOnClickListener(v -> {
+            toggle.setOnClickListener(v -> toggleInPlace(toggle, () -> {
                 boolean now = !Boolean.TRUE.equals(
                         toolFoldExpanded.get(segKey));
                 toolFoldExpanded.put(segKey, now);
                 foldToolCardsTurn(turn);
-            });
+            }));
             View first = hiddenCards.get(0);
             ViewGroup parent = first.getParent() instanceof ViewGroup
                     ? (ViewGroup) first.getParent() : bodies.get(0);
@@ -7273,8 +7887,8 @@ public class AiActivity extends Activity {
             LinearLayout row = (LinearLayout) toggle;
             LinearLayout head = (LinearLayout) row.getChildAt(0);
             TextView label = (TextView) head.getChildAt(2);
-            String foldLabel = hiddenCards.size() + " 次工具调用";
-            label.setText(expanded ? "收起 " + foldLabel : foldLabel);
+            String foldLabel = "再显示 " + hiddenCards.size() + " 步";
+            label.setText(expanded ? "收起" : foldLabel);
             TextView chevron = (TextView) head.getChildAt(4);
             chevron.setRotation(expanded ? 90f : 0f);
             toggle.setContentDescription(expanded
@@ -7333,7 +7947,7 @@ public class AiActivity extends Activity {
     /** One in-place text line a consecutive segment folds into. */
     private View toolFoldToggle() {
         LinearLayout row = flatRow("toolFoldToggle");
-        TextView label = Ui.text(this, "", 12.5f, Ui.TEXT, true);
+        TextView label = Ui.text(this, "", 13, Ui.MUTED, false);
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout foldHead = flatRowHead(R.drawable.ic_layers,
@@ -7391,21 +8005,102 @@ public class AiActivity extends Activity {
             if (reasoningRenderPending) return;
             reasoningRenderPending = true;
         }
-        long wait = 150 - (System.currentTimeMillis() - lastReasoningRenderAt);
+        long wait = 300 - (System.currentTimeMillis() - lastReasoningRenderAt);
         Runnable paint = () -> {
             synchronized (reasoningBuf) { reasoningRenderPending = false; }
             if (gen != sendGen || isFinishing() || isDestroyed()) return;
             lastReasoningRenderAt = System.currentTimeMillis();
             String snapshot;
             synchronized (reasoningBuf) { snapshot = reasoningBuf.toString(); }
-            showLiveThinking(gen, snapshot);
+            try {
+                showLiveThinking(gen, cleanNullRuns(snapshot));
+            } catch (Throwable ignored) {
+                // Rendering must never kill the turn.
+            }
         };
         if (wait <= 0) streamHandler.post(paint);
         else streamHandler.postDelayed(paint, wait);
     }
 
-    /** No live token estimate: usage is provider-returned only. */
+    /** Bottom live grey line: 步数 · tok/s · 上下文（已缓存）. */
+    private TextView newStreamSpeedView() {
+        TextView speed = Ui.text(this, "", 11, Ui.FAINT, false);
+        speed.setSingleLine(true);
+        speed.setEllipsize(TextUtils.TruncateAt.END);
+        speed.setFocusable(false);
+        speed.setPadding(Ui.dp(this, 2), Ui.dp(this, 4),
+                Ui.dp(this, 2), Ui.dp(this, 2));
+        speed.setMinHeight(Ui.dp(this, 20));
+        speed.setContentDescription("本轮步数、速度与上下文 token，点开看用量");
+        speed.setClickable(true);
+        speed.setOnClickListener(v -> showUsagePopup(
+                Math.max(turnContextTokens, liveContextBase),
+                turnCachedTokens, turnPromptTokens,
+                turnCompletionTokens, Math.max(1, liveSteps),
+                turnStartedAt > 0
+                        ? System.currentTimeMillis() - turnStartedAt : 0,
+                turnUsageEstimated));
+        return speed;
+    }
+
+    /** The live line always sits at the reply's very bottom. */
+    private void ensureStreamSpeedLast() {
+        if (streamSpeed == null || streamBody == null) return;
+        if (streamBody.getChildCount() > 0
+                && streamBody.getChildAt(
+                        streamBody.getChildCount() - 1) == streamSpeed) {
+            return;
+        }
+        removeFromParent(streamSpeed);
+        streamBody.addView(streamSpeed);
+    }
+
+    /**
+     * Real-time while streaming: refreshed on every paint, tool
+     * event, usage callback and the 530ms blink tick. Provider
+     * usage wins when it has arrived; before that (and between
+     * rounds) the streamed length estimates output/context and
+     * the line is labelled 估算, same口径 as the final row.
+     * Single line, fixed height: updating never moves content.
+     */
     private void updateStreamSpeed() {
+        if (streamSpeed == null || streamBody == null) return;
+        ensureStreamSpeedLast();
+        int streamLen;
+        synchronized (streamBuf) { streamLen = streamBuf.length(); }
+        int reasoningLen;
+        synchronized (reasoningBuf) {
+            reasoningLen = reasoningBuf.length();
+        }
+        long estOut = (streamLen + reasoningLen + 1L) / 2;
+        long out = Math.max(turnCompletionTokens, estOut);
+        boolean estimated = turnUsageEstimated
+                || turnContextTokens <= 0
+                || estOut > turnCompletionTokens;
+        long context = Math.max(turnContextTokens,
+                liveContextBase + estOut);
+        if (context <= 0) context = estOut;
+        long started = streamFirstTokenAt > 0
+                ? streamFirstTokenAt : turnStartedAt;
+        long elapsed = started > 0
+                ? System.currentTimeMillis() - started : 0;
+        long tokPerSec = elapsed > 0 && out > 0
+                ? Math.round(out * 1000.0 / elapsed) : 0;
+        StringBuilder sb = new StringBuilder();
+        sb.append(Math.max(1, liveSteps)).append(" 步 · ")
+                .append(tokPerSec).append(" tok/s · 上下文 ")
+                .append(formatCount(context));
+        if (estimated) sb.append("（估算）");
+        if (turnCachedTokens > 0) {
+            sb.append("（已缓存 ")
+                    .append(formatCount(Math.min(
+                            turnCachedTokens, context)))
+                    .append("）");
+        }
+        String line = sb.toString();
+        if (!line.contentEquals(streamSpeed.getText())) {
+            streamSpeed.setText(line);
+        }
     }
 
     /** Paint the latest streamed segment plus the cursor. */
@@ -7812,12 +8507,13 @@ public class AiActivity extends Activity {
     /** Auto-follow only while the user is near the bottom; once they
      *  scroll up to read, streaming never yanks them back down. */
     private void followStreamScroll() {
-        if (!nearBottom || scroll == null) return;
+        if (!nearBottom || followSuspended || scroll == null) return;
         long now = System.currentTimeMillis();
         if (now - lastScrollAt < 140) return;
         lastScrollAt = now;
         scroll.post(() -> {
-            if (nearBottom && scroll.getChildCount() > 0) {
+            if (nearBottom && !followSuspended
+                    && scroll.getChildCount() > 0) {
                 int bottom = scroll.getChildAt(0).getHeight()
                         - scroll.getHeight();
                 if (bottom > scroll.getScrollY()) {
@@ -7848,24 +8544,40 @@ public class AiActivity extends Activity {
         streamHandler.removeCallbacks(streamBlink);
     }
 
-    /** Live reasoning card with elapsed timer; built only on real reasoning. */
+    /**
+     * Live reasoning row with elapsed timer; built only on real
+     * reasoning. One row per thinking segment, in place (Yue):
+     * when text or a tool call seals a segment, the next round's
+     * thinking opens a NEW row at that position — rounds are
+     * never merged into the first row at the top.
+     */
     private void showLiveThinking(int gen, String reasoning) {
-        if (streamBody == null) return;
-        if (thinkCard != null && thinkDone) {
-            // A later reasoning round gets its own card at its real
-            // position instead of reopening the first round's card.
-            thinkCard = null;
-            thinkTitle = null;
-            thinkBody = null;
-            thinkChevron = null;
-            thinkDone = false;
-            thinkStartAt = 0;
-            thinkUserOpen = false;
+        if (streamBody == null || !reasoningEnabledForCurrentModel()) {
+            return;
         }
         if (thinkCard == null) {
+            // A throttled reasoning paint can land after text/tool
+            // already sealed that segment: no new segment, no
+            // empty thinking row below the reply.
+            synchronized (reasoningBuf) {
+                if (reasoningBuf.length() <= reasoningSegStart) {
+                    return;
+                }
+            }
+            // Reasoning after streamed text belongs below that
+            // text: seal the segment first, then insert the row
+            // above the fresh segment.
+            sealStreamSegment();
+            thinkDone = false;
             thinkStartAt = System.currentTimeMillis();
+            lastThinkShown = "";
+            thinkShownHolder = new String[]{""};
+            thinkOpenHolder = new boolean[]{false};
+            final String[] shownHolder = thinkShownHolder;
+            final boolean[] openHolder = thinkOpenHolder;
             thinkCard = flatRow("thinkCard");
-            thinkTitle = Ui.text(this, "思考中… 0s", 12.5f, Ui.TEXT, true);
+            final LinearLayout card = thinkCard;
+            thinkTitle = Ui.text(this, "思考中… 0 秒", 13, Ui.TEXT, false);
             thinkTitle.setSingleLine(true);
             thinkTitle.setEllipsize(TextUtils.TruncateAt.END);
             thinkChevron = flatChevron(false);
@@ -7876,8 +8588,9 @@ public class AiActivity extends Activity {
             // Collapsed by default: only the status line shows, so
             // streaming reasoning never floods or pushes the reply.
             thinkBody.setVisibility(View.GONE);
-            lastThinkShown = "";
             thinkBody.setLineSpacing(0, 1.35f);
+            thinkBody.setTextIsSelectable(true);
+            thinkBody.setTag("keepSelectable");
             thinkBody.setPadding(Ui.dp(this, 28), Ui.dp(this, 4),
                     Ui.dp(this, 4), Ui.dp(this, 8));
             thinkCard.addView(thinkBody, Ui.lp(
@@ -7886,43 +8599,69 @@ public class AiActivity extends Activity {
             thinkCard.addView(Ui.divider(this));
             final TextView liveBody = thinkBody;
             final TextView liveChevron = thinkChevron;
-            View.OnClickListener toggleLive = v -> {
-                thinkUserOpen = !thinkUserOpen;
-                if (thinkUserOpen) liveBody.setText(lastThinkShown);
-                liveBody.setVisibility(thinkUserOpen
+            View.OnClickListener toggleLive = v -> toggleInPlace(card, () -> {
+                openHolder[0] = !openHolder[0];
+                if (openHolder[0]) {
+                    liveBody.setText(boundedThinkText(shownHolder[0]));
+                }
+                liveBody.setVisibility(openHolder[0]
                         ? View.VISIBLE : View.GONE);
-                liveChevron.setRotation(thinkUserOpen ? 90f : 0f);
-            };
+                liveChevron.setRotation(openHolder[0] ? 90f : 0f);
+            });
             thinkCard.setOnClickListener(toggleLive);
             liveHead.setOnClickListener(toggleLive);
-            int index = streamSeg != null ? streamBody.indexOfChild(streamSeg) : -1;
+            int index = streamSeg != null
+                    ? streamBody.indexOfChild(streamSeg) : -1;
             if (index >= 0) streamBody.addView(thinkCard, index);
             else streamBody.addView(thinkCard);
-            tickThinking(gen);
+            ensureStreamSpeedLast();
+            tickThinking(gen, card, thinkTitle);
         }
         int from = Math.min(reasoningSegStart, reasoning.length());
         String shown = displayReasoning(reasoning.substring(from));
+        thinkShownHolder[0] = shown;
         // Only repaint the body when expanded and actually changed.
-        if (thinkBody.getVisibility() == View.VISIBLE
+        if (thinkBody != null
+                && thinkBody.getVisibility() == View.VISIBLE
                 && !shown.equals(lastThinkShown)) {
             lastThinkShown = shown;
-            thinkBody.setText(shown);
-        } else if (thinkBody.getVisibility() != View.VISIBLE) {
+            thinkBody.setText(boundedThinkText(shown));
+        } else if (thinkBody != null
+                && thinkBody.getVisibility() != View.VISIBLE) {
             lastThinkShown = shown;
         }
+        updateStreamSpeed();
+        if (nearBottom && !followSuspended) followStreamScroll();
     }
 
-    private void tickThinking(int gen) {
-        if (thinkTitle == null) return;
-        thinkTitle.postDelayed(() -> {
-            if (gen != sendGen || thinkDone || thinkTitle == null
-                    || thinkTitle.getParent() == null) return;
-            long seconds = Math.max(0, (System.currentTimeMillis() - thinkStartAt) / 1000);
-            thinkTitle.setText("思考中… " + seconds + "s");
-            tickThinking(gen);
+    private static String boundedThinkText(String shown) {
+        return shown.length() > 12000
+                ? "…（前文已折叠）\n"
+                        + shown.substring(shown.length() - 12000)
+                : shown;
+    }
+
+    private void tickThinking(int gen, LinearLayout card,
+                              TextView title) {
+        if (title == null) return;
+        long startedAt = thinkStartAt;
+        title.postDelayed(() -> {
+            // Sealed segments keep their final title; only the
+            // current segment ticks.
+            if (gen != sendGen || thinkCard != card || thinkDone
+                    || title.getParent() == null) return;
+            long seconds = Math.max(0,
+                    (System.currentTimeMillis() - startedAt) / 1000);
+            title.setText("思考中… " + seconds + " 秒");
+            tickThinking(gen, card, title);
         }, 500);
     }
 
+    /**
+     * Seal the current thinking segment where it sits. The row
+     * stays expandable in place; the next reasoning round builds
+     * a fresh row below whatever came between.
+     */
     private void collapseThinking() {
         if (thinkCard == null || thinkDone) return;
         thinkDone = true;
@@ -7930,19 +8669,35 @@ public class AiActivity extends Activity {
             reasoningSegStart = reasoningBuf.length();
         }
         long seconds = thinkStartAt > 0
-                ? Math.max(1, (System.currentTimeMillis() - thinkStartAt) / 1000) : 0;
+                ? Math.max(1, (System.currentTimeMillis()
+                        - thinkStartAt) / 1000) : 0;
+        thinkSealedSeconds += seconds;
+        thinkSegmentSeconds.add(seconds);
         if (thinkTitle != null) {
-            thinkTitle.setText(seconds > 0 ? "已深度思考 " + seconds + "s" : "思考过程");
+            thinkTitle.setText(seconds > 0
+                    ? "思考了 " + seconds + " 秒" : "思考过程");
         }
-        if (!thinkUserOpen) {
-            if (thinkBody != null) thinkBody.setVisibility(View.GONE);
+        if (!thinkOpenHolder[0]) {
+            if (thinkBody != null) {
+                thinkBody.setVisibility(View.GONE);
+            }
             if (thinkChevron != null) thinkChevron.setRotation(0f);
         }
+        thinkCard = null;
+        thinkTitle = null;
+        thinkBody = null;
+        thinkChevron = null;
+        thinkStartAt = 0;
+        lastThinkShown = "";
     }
 
     private long reasoningSeconds() {
-        if (reasoningBuf.length() == 0 || thinkStartAt <= 0) return 0;
-        return Math.max(1, (System.currentTimeMillis() - thinkStartAt) / 1000);
+        if (reasoningBuf.length() == 0) return 0;
+        long current = thinkStartAt > 0
+                ? Math.max(1, (System.currentTimeMillis()
+                        - thinkStartAt) / 1000) : 0;
+        long total = thinkSealedSeconds + current;
+        return total > 0 ? total : 1;
     }
 
     private JSONArray buildPayload(boolean useTools, boolean attachSnapshot) {
@@ -8056,8 +8811,16 @@ public class AiActivity extends Activity {
                 if (msg == null) continue;
                 boolean needsCopy = msg.has("_partial")
                         || msg.has("_partial_tools")
+                        || msg.has("_stopped")
                         || msg.has("starred")
                         || msg.has("reasoning_seconds")
+                        || msg.has("prompt_tokens")
+                        || msg.has("completion_tokens")
+                        || msg.has("cached_tokens")
+                        || msg.has("context_tokens")
+                        || msg.has("turn_steps")
+                        || msg.has("turn_elapsed_ms")
+                        || msg.has("usage_estimated")
                         || msg.has(AiClient.TOOL_IMAGE_MARKER)
                         || (!passReasoning && (msg.has("reasoning_content")
                                 || msg.has("reasoning")));
@@ -8066,11 +8829,23 @@ public class AiActivity extends Activity {
                 } else if (passReasoning) {
                     trimmed.put(AiStore.shallowCopy(msg, "starred",
                             AiClient.TOOL_IMAGE_MARKER, "_partial",
-                            "_partial_tools", "reasoning_seconds"));
+                            "_partial_tools", "_stopped", "_tool_ms", "reasoning_seconds",
+                            "prompt_tokens", "completion_tokens",
+                            "cached_tokens", "context_tokens",
+                            "turn_steps", "turn_elapsed_ms",
+                            "usage_estimated",
+                            "prompt_tokens", "completion_tokens",
+                            "cached_tokens", "context_tokens",
+                            "turn_steps", "turn_elapsed_ms",
+                            "usage_estimated"));
                 } else {
                     trimmed.put(AiStore.shallowCopy(msg, "starred",
                             AiClient.TOOL_IMAGE_MARKER, "_partial",
-                            "_partial_tools", "reasoning_seconds",
+                            "_partial_tools", "_stopped", "_tool_ms", "reasoning_seconds",
+                            "prompt_tokens", "completion_tokens",
+                            "cached_tokens", "context_tokens",
+                            "turn_steps", "turn_elapsed_ms",
+                            "usage_estimated",
                             "reasoning_content", "reasoning"));
                 }
             }
@@ -8120,6 +8895,7 @@ public class AiActivity extends Activity {
     private void adoptUpdatedMessages(String fullText, JSONArray updated,
                                       JSONObject lastPayloadMsg) {
         boolean appendedAssistant = false;
+        boolean tailHasReasoning = false;
         JSONObject lastAssistant = null;
         JSONObject firstAssistant = null;
         if (updated != null && updated.length() > 0
@@ -8160,6 +8936,12 @@ public class AiActivity extends Activity {
                     if ("assistant".equals(msg.optString("role", ""))) {
                         if (firstAssistant == null) firstAssistant = msg;
                         lastAssistant = msg;
+                        if (!msg.optString("reasoning_content", "")
+                                .isEmpty()
+                                || !msg.optString("reasoning", "")
+                                        .isEmpty()) {
+                            tailHasReasoning = true;
+                        }
                         if (hasVisibleText(contentText(msg))) appendedAssistant = true;
                     }
                 }
@@ -8170,8 +8952,7 @@ public class AiActivity extends Activity {
         }
         JSONObject usageTarget = firstAssistant != null
                 ? firstAssistant : lastAssistant;
-        if (usageTarget != null
-                && (turnPromptTokens > 0 || turnCompletionTokens > 0)) {
+        if (usageTarget != null) {
             try {
                 usageTarget.put("prompt_tokens", turnPromptTokens);
                 usageTarget.put("completion_tokens", turnCompletionTokens);
@@ -8184,7 +8965,33 @@ public class AiActivity extends Activity {
             } catch (Exception ignored) {
             }
         }
-        if (lastAssistant != null && reasoningBuf.length() > 0
+        // Per-segment seconds: history rows must keep
+        // 「思考了 X 秒」 after generation ends.
+        if (tailHasReasoning && updated != null) {
+            int seg = 0;
+            for (int i = Math.max(0, conv.messages.length() - 40);
+                    i < conv.messages.length(); i++) {
+                JSONObject m = conv.messages.optJSONObject(i);
+                if (m == null || !"assistant".equals(m.optString("role"))) continue;
+                if (m.optString("reasoning_content", "").isEmpty()
+                        && m.optString("reasoning", "").isEmpty()) continue;
+                if (m.optLong("reasoning_seconds", 0) > 0) continue;
+                long sec = seg < thinkSegmentSeconds.size()
+                        ? thinkSegmentSeconds.get(seg)
+                        : reasoningSeconds();
+                seg++;
+                if (sec > 0) {
+                    try { m.put("reasoning_seconds", sec); }
+                    catch (Exception ignored) {}
+                }
+            }
+        }
+        if (lastAssistant == null && reasoningBuf.length() > 0
+                && !tailHasReasoning) {
+            lastAssistant = appendAssistant("");
+        }
+        if (lastAssistant != null && !tailHasReasoning
+                && reasoningBuf.length() > 0
                 && lastAssistant.optString("reasoning_content", "").isEmpty()) {
             try {
                 lastAssistant.put("reasoning_content", reasoningBuf.toString());
@@ -8200,7 +9007,7 @@ public class AiActivity extends Activity {
             JSONObject msg = new JSONObject();
             msg.put("role", "assistant");
             msg.put("content", text);
-            if (turnPromptTokens > 0 || turnCompletionTokens > 0) {
+            {
                 msg.put("prompt_tokens", turnPromptTokens);
                 msg.put("completion_tokens", turnCompletionTokens);
                 msg.put("usage_estimated", turnUsageEstimated);
@@ -8230,10 +9037,109 @@ public class AiActivity extends Activity {
         AiClient active = activeClient != null ? activeClient : client;
         if (active != null) active.cancel();
         if (pendingEditLatch != null) pendingEditLatch.countDown();
+        // Capture in-flight tool names before clearPartialStream
+        // deletes the partial message that carries them.
+        StringBuilder stoppedTools = new StringBuilder();
+        for (ToolCard card : pendingToolCards) {
+            if (stoppedTools.length() > 0) stoppedTools.append("、");
+            stoppedTools.append(friendlyToolName(card.name));
+        }
+        if (stoppedTools.length() == 0 && partialStreamMsg != null) {
+            stoppedTools.append(
+                    partialStreamMsg.optString("_partial_tools", ""));
+        }
         clearPartialStream();
         String partial;
         synchronized (streamBuf) { partial = streamBuf.toString().trim(); }
-        if (!partial.isEmpty()) appendAssistant(partial);
+        // Preserve thinking/tools on stop: attach reasoning to the
+        // turn's existing assistant message (keeps order: thinking
+        // before tools), or append one even with no text yet.
+        // Rounds already persisted with their own reasoning must
+        // not get the whole buffer duplicated into them; only
+        // the still-unsealed segment is new then.
+        boolean turnHasReasoning = false;
+        JSONObject reasoningCandidate = null;
+        if (conv != null) {
+            for (int i = conv.messages.length() - 1; i >= 0; i--) {
+                JSONObject m = conv.messages.optJSONObject(i);
+                if (m == null) continue;
+                if ("user".equals(m.optString("role"))
+                        && !m.optBoolean(
+                                AiClient.TOOL_IMAGE_MARKER, false)) {
+                    break;
+                }
+                if ("assistant".equals(m.optString("role"))) {
+                    if (!m.optString("reasoning_content", "")
+                            .isEmpty()) {
+                        turnHasReasoning = true;
+                    } else if (reasoningCandidate == null) {
+                        reasoningCandidate = m;
+                    }
+                }
+            }
+        }
+        String reasoningToAttach;
+        synchronized (reasoningBuf) {
+            reasoningToAttach = turnHasReasoning
+                    ? reasoningBuf.substring(Math.min(
+                            reasoningSegStart, reasoningBuf.length()))
+                    : reasoningBuf.toString();
+        }
+        boolean attached = false;
+        if (!reasoningToAttach.isEmpty()
+                && reasoningCandidate != null) {
+            try {
+                reasoningCandidate.put("reasoning_content",
+                        reasoningToAttach);
+                long sec = reasoningSeconds();
+                if (sec > 0) {
+                    reasoningCandidate.put("reasoning_seconds", sec);
+                }
+            } catch (Exception ignored) {}
+            attached = true;
+        }
+        JSONObject stoppedMsg = null;
+        if (!partial.isEmpty()
+                || (!reasoningToAttach.isEmpty() && !attached)
+                || stoppedTools.length() > 0) {
+            // appendAssistant reads reasoningBuf: lend it only
+            // the not-yet-persisted part, then restore.
+            String savedReasoning;
+            synchronized (reasoningBuf) {
+                savedReasoning = reasoningBuf.toString();
+                reasoningBuf.setLength(0);
+                if (!attached) {
+                    reasoningBuf.append(reasoningToAttach);
+                }
+            }
+            stoppedMsg = appendAssistant(partial);
+            synchronized (reasoningBuf) {
+                reasoningBuf.setLength(0);
+                reasoningBuf.append(savedReasoning);
+            }
+        }
+        {
+            JSONObject target = stoppedMsg;
+            if (target == null && conv != null) {
+                for (int i = conv.messages.length() - 1; i >= 0; i--) {
+                    JSONObject m = conv.messages.optJSONObject(i);
+                    if (m != null && "assistant".equals(m.optString("role"))) {
+                        target = m;
+                        break;
+                    }
+                    if (m != null && "user".equals(m.optString("role"))) break;
+                }
+            }
+            if (target != null) {
+                try {
+                    if (stoppedTools.length() > 0) {
+                        target.put("_partial_tools",
+                                stoppedTools.toString());
+                    }
+                    target.put("_stopped", true);
+                } catch (Exception ignored) {}
+            }
+        }
         saveConv();
         busy = false;
         generationBusy = false;
@@ -8244,7 +9150,6 @@ public class AiActivity extends Activity {
         AiGenerationService.stop(getApplicationContext());
         if (!isFinishing() && !isDestroyed()) {
             updateSendButton();
-            addNote("已停止生成", Ui.MUTED);
             renderMessages();
         }
         returnToAiChatIfNavigatedAway();
@@ -8275,8 +9180,9 @@ public class AiActivity extends Activity {
     private void bringAiChatToFront(int attempt) {
         AiActivity live = liveAiActivity == null
                 ? null : liveAiActivity.get();
-        if (live != null && live.resumed && !live.isDestroyed()
-                && attempt > 0) {
+        android.app.Activity top = YuPyApp.topLiveActivity();
+        if (attempt > 0 && top instanceof AiActivity
+                && !top.isFinishing() && !top.isDestroyed()) {
             return;
         }
         if (live != null && !live.isDestroyed()
@@ -8287,23 +9193,33 @@ public class AiActivity extends Activity {
         }
         if (!aiSwapInFlight) {
             try {
-                Context app = getApplicationContext();
-                Intent intent = new Intent(app, AiActivity.class);
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                // Start from the foreground page when there is one:
+                // a NEW_TASK start from the app context can be
+                // swallowed by background-start limits or land in
+                // another task, stranding the user on the last
+                // jumped-to page.
+                android.app.Activity fg = YuPyApp.currentActivity();
+                Context base = fg != null && !fg.isFinishing()
+                        && !fg.isDestroyed()
+                        ? fg : getApplicationContext();
+                Intent intent = new Intent(base, AiActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                if (base == getApplicationContext()) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
                 intent.putExtra("aiTurnFinished", true);
                 intent.putExtra("aiConvId",
                         conv == null ? activeConvId : conv.id);
-                app.startActivity(intent);
+                base.startActivity(intent);
             } catch (Exception ignored) {
             }
         }
-        // Auto-return is not one-shot: if the chat is not resumed
+        // Auto-return is not one-shot: if the chat is not on top
         // shortly after (cross-task, background-start limits,
-        // swap still settling), retry for ~5s instead of
+        // swap still settling), retry for ~10s instead of
         // stranding the user on the last jumped-to page.
-        if (attempt < 10) {
+        if (attempt < 20) {
             new android.os.Handler(android.os.Looper.getMainLooper())
                     .postDelayed(() -> bringAiChatToFront(attempt + 1),
                             500);
@@ -8447,8 +9363,8 @@ public class AiActivity extends Activity {
                             + "会先退出上一个页面再跳，不叠栈；"
                             + "本轮执行完会自动退回"
                             + " AI 对话页，无需手动返回，也不要因此停下，"
-                            + "继续检查/执行即可；后续若需权限确认，"
-                            + "会先自动回 AI 对话页弹窗。";
+                            + "继续检查/执行即可；ui_tap/ui_input/ui_scroll 等"
+                            + "可在当前页实时操作，权限确认也在当前页弹窗。";
             String note = o.optString("note", "");
             o.put("note", note.isEmpty() ? auto : note + "；" + auto);
             o.put("autoReturnToChat", !backToChat);
@@ -8637,6 +9553,15 @@ public class AiActivity extends Activity {
      * the tool thread; timeout, stop or leaving counts as rejection.
      */
     private boolean confirmAction(int gen, String tool, String title, String detail) {
+        // Cross-page UI ops: confirm on the page the AI is operating
+        // on, don't yank back to chat (that broke ui_tap/input after
+        // navigate_page in ask mode).
+        if (tool != null && !tool.endsWith("_chat")
+                && (tool.startsWith("ui_")
+                || "navigate_page".equals(tool)
+                || "open_page".equals(tool))) {
+            return confirmOnCurrentPage(gen, tool, title, detail);
+        }
         if (!bringChatFrontForConfirm(gen)) return false;
         AiActivity live = liveAiActivity == null
                 ? null : liveAiActivity.get();
@@ -8719,6 +9644,50 @@ public class AiActivity extends Activity {
         return decided && approved.get() && gen == activeSendGen;
     }
 
+    private boolean confirmOnCurrentPage(int gen, String tool,
+                                         String title, String detail) {
+        android.app.Activity current = YuPyApp.currentActivity();
+        if (current == null || current.isFinishing()
+                || current.isDestroyed()) {
+            return confirmAction(gen, tool + "_chat", title, detail);
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean approved = new AtomicBoolean(false);
+        String category = BuiltinTools.categoryOf(tool);
+        String categoryLabel = AiStore.categoryLabel(category);
+        current.runOnUiThread(() -> {
+            if (current.isFinishing() || current.isDestroyed()) {
+                latch.countDown();
+                return;
+            }
+            Dialog dialog = Ui.showDialog(current,
+                    title == null || title.isEmpty()
+                            ? "AI 请求操作权限" : title,
+                    (detail == null ? "" : detail)
+                            + "\n允许后在当前页执行；「总是允许」把"
+                            + categoryLabel + "权限改为完全权限。",
+                    null, new String[]{"拒绝", "本次允许", "总是允许"}, null,
+                    new Ui.DialogButton[]{
+                            () -> { approved.set(false); latch.countDown(); },
+                            () -> { approved.set(true); latch.countDown(); },
+                            () -> {
+                                store.setToolPermissionCategory(
+                                        category, AiStore.PERM_FULL);
+                                approved.set(true);
+                                latch.countDown();
+                            }});
+            dialog.setCancelable(false);
+            dialog.setCanceledOnTouchOutside(false);
+        });
+        try {
+            return latch.await(5, TimeUnit.MINUTES) && approved.get()
+                    && gen == activeSendGen;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     private CharSequence colorDiff(String diff) {
         SpannableStringBuilder out = new SpannableStringBuilder();
         String[] lines = diff.split("\n", -1);
@@ -8739,26 +9708,37 @@ public class AiActivity extends Activity {
         return out;
     }
 
+    /**
+     * One snapshot判定 for every source: whitespace-only code is
+     * no snapshot, the same 20k line-boundary cap and the same
+     * truncation note, file name as a leading comment.
+     */
+    private static String boundedSnapshot(String code, String name) {
+        if (code == null || code.trim().isEmpty()) return "";
+        String shown = code;
+        if (code.length() > 20000) {
+            String head = AiContextSnapshotWriter
+                    .headAtLineBoundary(code, 20000);
+            shown = head + "# …（已截断：显示前 "
+                    + AiContextSnapshotWriter.countLines(head)
+                    + " / 共 "
+                    + AiContextSnapshotWriter.countLines(code)
+                    + " 行）";
+        }
+        return name == null || name.isEmpty()
+                ? shown : "# " + name + "\n" + shown;
+    }
+
     /** Best-effort snapshot of the editor's active code for degraded mode. */
     private String currentCodeSnapshot() {
         try {
             File contextFile = new File(getFilesDir(), "ai_context.json");
             if (contextFile.isFile()) {
                 JSONObject snap = new JSONObject(Io.read(contextFile));
-                String code = snap.optString("code", "");
-                if (!code.trim().isEmpty()) {
-                    if (code.length() > 20000) {
-                        code = AiContextSnapshotWriter.headAtLineBoundary(code, 20000)
-                                + "# …（已截断：显示前 "
-                                + AiContextSnapshotWriter.countLines(
-                                        AiContextSnapshotWriter.headAtLineBoundary(code, 20000))
-                                + " / 共 "
-                                + AiContextSnapshotWriter.countLines(code)
-                                + " 行）";
-                    }
-                    String name = snap.optString("currentFile", "");
-                    return name.isEmpty() ? code : "# " + name + "\n" + code;
-                }
+                String snapshot = boundedSnapshot(
+                        snap.optString("code", ""),
+                        snap.optString("currentFile", ""));
+                if (!snapshot.isEmpty()) return snapshot;
             }
         } catch (Exception ignored) {
         }
@@ -8772,20 +9752,13 @@ public class AiActivity extends Activity {
             JSONObject tab = tabs.optJSONObject(active);
             if (tab == null) return "";
             String code = tab.optString("content", "");
-            if (code.isEmpty()) {
+            if (code.trim().isEmpty()) {
                 String path = tab.optString("path", "");
-                if (!path.isEmpty() && new File(path).isFile()) code = Io.read(new File(path));
+                if (!path.isEmpty() && new File(path).isFile()) {
+                    code = Io.read(new File(path));
+                }
             }
-            if (code.length() > 20000) code = AiContextSnapshotWriter.headAtLineBoundary(code, 20000)
-                                + "# …（已截断：显示前 "
-                                + AiContextSnapshotWriter.countLines(
-                                        AiContextSnapshotWriter.headAtLineBoundary(code, 20000))
-                                + " / 共 "
-                                + AiContextSnapshotWriter.countLines(code)
-                                + " 行）";
-            String name = tab.optString("name", "");
-            return code.trim().isEmpty() ? ""
-                    : (name.isEmpty() ? code : "# " + name + "\n" + code);
+            return boundedSnapshot(code, tab.optString("name", ""));
         } catch (Exception e) {
             return "";
         }
@@ -8808,9 +9781,11 @@ public class AiActivity extends Activity {
         if (child == null) return;
         int distance = child.getHeight() - (scroll.getScrollY() + scroll.getHeight());
         nearBottom = distance < Ui.dp(this, 240);
+        if (distance < Ui.dp(this, 24)) followSuspended = false;
         boolean show = !nearBottom;
         if (show) {
             fab.animate().cancel();
+            fab.setTranslationX(0f);
             fab.setVisibility(View.VISIBLE);
             fab.setAlpha(1f);
         } else if (!show && fab.getVisibility() == View.VISIBLE) {

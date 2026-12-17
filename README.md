@@ -26,7 +26,7 @@
 
 ### MCP 工具
 
-AI 通过内置 MCP 工具真正操作 App 与项目，共 **74 个**（客户端），按分类可在设置中逐项开关：
+AI 通过内置 MCP 工具真正操作 App 与项目，共 **86 个**（客户端），按分类可在设置中逐项开关：
 
 | 分类 | 工具 |
 | --- | --- |
@@ -52,6 +52,10 @@ AI 通过内置 MCP 工具真正操作 App 与项目，共 **74 个**（客户�
 | 控制台 | AI 助手 | 设置 |
 | --- | --- | --- |
 | ![控制台](docs/screenshots/04-console.jpg) | ![AI 助手](docs/screenshots/05-ai.jpg) | ![设置](docs/screenshots/06-settings.jpg) |
+
+### 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)，v2.0.0 相对 v1.9.8 的更新内容在其中。
 
 ### 说明
 
@@ -102,7 +106,7 @@ PyNova is a Python interpreter and code editor for Android (arm64), with Python 
 
 ### MCP Tools
 
-The AI operates the app and your project through built-in MCP tools — **74** in the client build — each toggleable by category in settings:
+The AI operates the app and your project through built-in MCP tools — **86** in the client build — each toggleable by category in settings:
 
 | Category | Tools |
 | --- | --- |

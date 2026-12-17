@@ -12,9 +12,16 @@ import java.nio.charset.StandardCharsets;
 public final class Io {
     private Io() {}
 
+    /** Strip a leading UTF-8 BOM wherever text enters the app. */
+    public static String stripBom(String text) {
+        if (text == null) return null;
+        return text.startsWith("\uFEFF") ? text.substring(1) : text;
+    }
+
     public static String read(File f) throws IOException {
         try (InputStream in = new FileInputStream(f)) {
-            return new String(readAll(in), StandardCharsets.UTF_8);
+            return stripBom(new String(readAll(in),
+                    StandardCharsets.UTF_8));
         }
     }
 
@@ -46,11 +53,15 @@ public final class Io {
 
     public static boolean deleteRecursive(File f) {
         if (f == null || !f.exists()) return true;
+        boolean ok = true;
         if (f.isDirectory()) {
             File[] kids = f.listFiles();
-            if (kids != null) for (File k : kids) deleteRecursive(k);
+            if (kids == null) return false;
+            for (File k : kids) {
+                if (!deleteRecursive(k)) ok = false;
+            }
         }
-        return f.delete();
+        return f.delete() && ok;
     }
 
     public static String sanitizeName(String name, String fallback) {
@@ -61,6 +72,7 @@ public final class Io {
     }
 
     public static String humanSize(long bytes) {
+        if (bytes < 0) return "—";
         if (bytes < 1024) return bytes + " B";
         if (bytes < 1024 * 1024) return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0);
         return String.format(java.util.Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0);

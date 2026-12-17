@@ -1686,6 +1686,12 @@ public final class AiStore {
 
     public void addToolLog(String tool, String argsSummary,
                            String status, String permission) {
+        addToolLog(tool, argsSummary, status, permission, "", 0);
+    }
+
+    public void addToolLog(String tool, String argsSummary,
+                           String status, String permission,
+                           String message, long durationMs) {
         synchronized (TOOL_LOG_LOCK) {
             try {
                 JSONArray log = toolLogsLocked();
@@ -1696,6 +1702,8 @@ public final class AiStore {
                 entry.put("status", status == null ? "" : status);
                 entry.put("permission",
                         permission == null ? "" : permission);
+                entry.put("message", message == null ? "" : message);
+                entry.put("durationMs", Math.max(0, durationMs));
                 JSONArray out = new JSONArray();
                 out.put(entry);
                 for (int i = 0; i < log.length()

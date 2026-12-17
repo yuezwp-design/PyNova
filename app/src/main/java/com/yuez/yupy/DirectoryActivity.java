@@ -3,44 +3,67 @@ package com.yuez.yupy;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
-import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 /**
- * Directory-style open page: pick a storage location, add a folder as a
- * project (SAF tree, persistable), or open a single file.
+ * Full-screen file manager (the drawer in MainActivity, expanded).
+ * One directory state shared with the drawer: every navigation writes
+ * the fm_state_* preferences and the result extras, so expanding,
+ * shrinking back, or opening a file never loses the folder, the
+ * highlighted file or the scroll position. A folder IS the project:
+ * entering it lists its children; there is no separate project page.
  *
- * Result protocol (shared with ProjectsActivity, consumed by MainActivity):
- *   action=openTree, treeUri, name        folder project to open
- *   action=openUri,  uri, name            single external file
- *   action=open|run, path                 internal file
- *   action=open|run, uri, treeUri, name, projectName   external project file
+ * Result protocol (consumed by MainActivity):
+ *   fm_mode/fm_path/fm_tree/fm_doc/fm_project/fm_highlight/
+ *   fm_trail_ids/fm_trail_names/fm_scroll_key/fm_scroll_y
+ *       current directory state, always present
+ *   action=openProjectPath, path, projectDir   internal file
+ *   action=openProjectFile, uri, treeUri, name, projectName
+ *   action=openUri, uri, name                  single external file
+ *   action=openTree, treeUri, name             folder to browse
+ *   fm_reopen_drawer=true                      shrink back to drawer
  */
 public class DirectoryActivity extends Activity {
     private static final int REQ_TREE = 21;
     private static final int REQ_FILE = 22;
-    private static final int REQ_PROJECTS = 23;
-
-    private Prefs prefs;
-    private LinearLayout list;
-    private TextView titleView;
-    private TextView subtitleView;
-    private File browseDir; // non-null while browsing the app home directory
 
     /** One child document of a SAF tree. */
     public static final class Doc {
@@ -49,13 +72,22 @@ public class DirectoryActivity extends Activity {
         public final String documentId;
         public final boolean isDir;
         public final long size;
+        public final String mime;
+        public final long lastModified;
 
         Doc(String name, Uri uri, String documentId, boolean isDir, long size) {
+            this(name, uri, documentId, isDir, size, null, 0);
+        }
+
+        Doc(String name, Uri uri, String documentId, boolean isDir,
+            long size, String mime, long lastModified) {
             this.name = name;
             this.uri = uri;
             this.documentId = documentId;
             this.isDir = isDir;
             this.size = size;
+            this.mime = mime;
+            this.lastModified = lastModified;
         }
     }
 
@@ -73,6 +105,7 @@ public class DirectoryActivity extends Activity {
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
                 DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         };
         try (Cursor cur = c.getContentResolver().query(children, cols, null, null, null)) {
             if (cur != null) {
@@ -81,10 +114,13 @@ public class DirectoryActivity extends Activity {
                     String name = cur.getString(1);
                     String mime = cur.getString(2);
                     long size = cur.isNull(3) ? -1 : cur.getLong(3);
+                    long modified = cur.getColumnCount() > 4
+                            && !cur.isNull(4) ? cur.getLong(4) : 0;
                     if (docId == null || name == null) continue;
                     boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
                     Uri uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    out.add(new Doc(name, uri, docId, isDir, size));
+                    out.add(new Doc(name, uri, docId, isDir, size,
+                            mime, modified));
                 }
             }
         } catch (Exception ignored) {}
@@ -95,6 +131,47 @@ public class DirectoryActivity extends Activity {
             if (ap != bp) return ap ? -1 : 1;
             return a.name.compareToIgnoreCase(b.name);
         });
+        return out;
+    }
+
+    /** Like listChildrenOf but failures throw instead of reading
+     *  as an empty folder (cut/paste must never delete the source
+     *  after copying an apparently-empty tree). */
+    public static List<Doc> listChildrenOfStrict(Context c, Uri treeUri,
+                                                 String parentDocId)
+            throws Exception {
+        Uri children = DocumentsContract
+                .buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] cols = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        };
+        List<Doc> out = new ArrayList<>();
+        try (Cursor cur = c.getContentResolver()
+                .query(children, cols, null, null, null)) {
+            if (cur == null) {
+                throw new IllegalStateException("无法读取文件夹内容");
+            }
+            while (cur.moveToNext()) {
+                String docId = cur.getString(0);
+                String name = cur.getString(1);
+                String mime = cur.getString(2);
+                long size = cur.isNull(3) ? -1 : cur.getLong(3);
+                long modified = cur.isNull(4) ? 0 : cur.getLong(4);
+                if (docId == null || name == null) {
+                    throw new IllegalStateException("文件夹内容不完整");
+                }
+                boolean isDir = DocumentsContract.Document
+                        .MIME_TYPE_DIR.equals(mime);
+                Uri uri = DocumentsContract
+                        .buildDocumentUriUsingTree(treeUri, docId);
+                out.add(new Doc(name, uri, docId, isDir, size,
+                        mime, modified));
+            }
+        }
         return out;
     }
 
@@ -238,278 +315,2304 @@ public class DirectoryActivity extends Activity {
         return "外部项目";
     }
 
-    private static final String KEY_LAST_PATH = "fm_last_path";
+    // ---------- Shared directory state (drawer <-> full screen) ----------
+
+    public static SharedPreferences fmPrefs(Context c) {
+        return c.getSharedPreferences("yupy", Context.MODE_PRIVATE);
+    }
+
+    /** Persist the one directory state both file managers read. */
+    public static void writeFmState(Context c, boolean external, String path,
+                                    String tree, String doc, String project,
+                                    String highlight, String trailIds,
+                                    String trailNames, String scrollKey,
+                                    int scrollY) {
+        fmPrefs(c).edit()
+                .putString("fm_state_mode", external ? "external" : "internal")
+                .putString("fm_state_path", path != null ? path : "")
+                .putString("fm_state_tree", tree != null ? tree : "")
+                .putString("fm_state_doc", doc != null ? doc : "")
+                .putString("fm_state_project", project != null ? project : "")
+                .putString("fm_state_highlight",
+                        highlight != null ? highlight : "")
+                .putString("fm_state_trail_ids",
+                        trailIds != null ? trailIds : "")
+                .putString("fm_state_trail_names",
+                        trailNames != null ? trailNames : "")
+                .putString("fm_state_scroll_key",
+                        scrollKey != null ? scrollKey : "")
+                .putInt("fm_state_scroll_y", Math.max(0, scrollY))
+                .putString("fm_last_path", path != null ? path : "")
+                .apply();
+    }
+
+    public static String joinTrail(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(p != null ? p.replace("\n", " ") : "");
+        }
+        return sb.toString();
+    }
+
+    public static List<String> splitTrail(String joined) {
+        List<String> out = new ArrayList<>();
+        if (joined == null || joined.isEmpty()) return out;
+        for (String p : joined.split("\n", -1)) out.add(p);
+        return out;
+    }
+
+    // ---------- External-folder bookmarks (name/tree/doc/project) ----------
+
+    public static final class ExtBookmark {
+        public final String name;
+        public final String treeUri;
+        public final String docId;
+        public final String project;
+
+        ExtBookmark(String name, String treeUri, String docId,
+                    String project) {
+            this.name = name;
+            this.treeUri = treeUri;
+            this.docId = docId;
+            this.project = project;
+        }
+    }
+
+    public static List<ExtBookmark> extBookmarks(Context c) {
+        List<ExtBookmark> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(
+                    fmPrefs(c).getString("fm_ext_bookmarks", "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o == null) continue;
+                String tree = o.optString("tree", "");
+                if (tree.isEmpty()) continue;
+                out.add(new ExtBookmark(o.optString("name", "外部文件夹"),
+                        tree, o.optString("doc", ""),
+                        o.optString("project", "")));
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** @return true when newly added, false when already bookmarked. */
+    public static boolean addExtBookmark(Context c, String name, String tree,
+                                         String doc, String project) {
+        for (ExtBookmark b : extBookmarks(c)) {
+            if (b.treeUri.equals(tree) && b.docId.equals(doc)) return false;
+        }
+        try {
+            JSONArray a = new JSONArray(
+                    fmPrefs(c).getString("fm_ext_bookmarks", "[]"));
+            JSONObject o = new JSONObject();
+            o.put("name", name);
+            o.put("tree", tree);
+            o.put("doc", doc);
+            o.put("project", project != null ? project : "");
+            a.put(o);
+            fmPrefs(c).edit().putString("fm_ext_bookmarks", a.toString())
+                    .apply();
+        } catch (Exception ignored) {
+        }
+        return true;
+    }
+
+    public static void removeExtBookmark(Context c, String tree, String doc) {
+        try {
+            JSONArray a = new JSONArray();
+            for (ExtBookmark b : extBookmarks(c)) {
+                if (b.treeUri.equals(tree) && b.docId.equals(doc)) continue;
+                JSONObject o = new JSONObject();
+                o.put("name", b.name);
+                o.put("tree", b.treeUri);
+                o.put("doc", b.docId);
+                o.put("project", b.project);
+                a.put(o);
+            }
+            fmPrefs(c).edit().putString("fm_ext_bookmarks", a.toString())
+                    .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------- Shared internal clipboard (drawer <-> full screen) ----------
+
+    public static void writeFmClipboard(Context c, List<File> files,
+                                        boolean cut) {
+        JSONArray a = new JSONArray();
+        if (files != null) {
+            for (File f : files) a.put(f.getAbsolutePath());
+        }
+        fmPrefs(c).edit()
+                .putString("fm_clip_paths", a.toString())
+                .putBoolean("fm_clip_cut", cut)
+                .apply();
+    }
+
+    public static List<File> readFmClipboard(Context c) {
+        List<File> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(
+                    fmPrefs(c).getString("fm_clip_paths", "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                File f = new File(a.optString(i, ""));
+                if (f.exists()) out.add(f);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public static boolean fmClipboardCut(Context c) {
+        return fmPrefs(c).getBoolean("fm_clip_cut", false);
+    }
+
+    // ---------- Zip / unzip (real files, shared by both managers) ----------
+
+    public static boolean isZipName(String name) {
+        return name != null
+                && name.toLowerCase(Locale.ROOT).endsWith(".zip");
+    }
+
+    public static String zipBaseName(String name) {
+        if (isZipName(name)) return name.substring(0, name.length() - 4);
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    /** First free "name", "name (1)", ... inside dir. */
+    public static File uniqueChild(File dir, String name) {
+        File target = new File(dir, name);
+        if (!target.exists()) return target;
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int n = 1; ; n++) {
+            target = new File(dir, stem + " (" + n + ")" + ext);
+            if (!target.exists()) return target;
+        }
+    }
+
+    public static String uniqueEntryName(Set<String> used, String name) {
+        if (used.add(name)) return name;
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int n = 1; ; n++) {
+            String candidate = stem + " (" + n + ")" + ext;
+            if (used.add(candidate)) return candidate;
+        }
+    }
+
+    /** Compress files/folders into destZip. Returns entry count. */
+    public static int zipFiles(List<File> sources, File destZip)
+            throws Exception {
+        int[] count = {0};
+        Set<String> used = new HashSet<>();
+        String destCanon = destZip.getCanonicalPath();
+        try (ZipOutputStream zos = new ZipOutputStream(
+                new FileOutputStream(destZip))) {
+            for (File src : sources) {
+                if (!src.exists()) continue;
+                if (src.getCanonicalPath().equals(destCanon)) continue;
+                String entry = uniqueEntryName(used, src.getName()
+                        + (src.isDirectory() ? "/" : ""));
+                zipFileEntry(zos, src, entry, destCanon, count,
+                        new HashSet<>());
+            }
+        }
+        if (count[0] == 0) {
+            destZip.delete();
+            throw new IllegalStateException("没有可压缩的文件");
+        }
+        return count[0];
+    }
+
+    private static void zipFileEntry(ZipOutputStream zos, File src,
+                                     String entry, String destCanon,
+                                     int[] count, Set<String> visitedDirs)
+            throws Exception {
+        if (src.isDirectory()) {
+            if (!visitedDirs.add(src.getCanonicalPath())) return;
+            zos.putNextEntry(new ZipEntry(
+                    entry.endsWith("/") ? entry : entry + "/"));
+            zos.closeEntry();
+            count[0]++;
+            File[] kids = src.listFiles();
+            if (kids == null) return;
+            Arrays.sort(kids, (a, b) ->
+                    a.getName().compareToIgnoreCase(b.getName()));
+            String prefix = entry.endsWith("/") ? entry : entry + "/";
+            for (File kid : kids) {
+                if (kid.getCanonicalPath().equals(destCanon)) continue;
+                zipFileEntry(zos, kid, prefix + kid.getName(), destCanon,
+                        count, visitedDirs);
+            }
+        } else {
+            zos.putNextEntry(new ZipEntry(entry));
+            try (InputStream in = new FileInputStream(src)) {
+                byte[] buf = new byte[65536];
+                int len;
+                while ((len = in.read(buf)) > 0) zos.write(buf, 0, len);
+            }
+            zos.closeEntry();
+            count[0]++;
+        }
+    }
+
+    /**
+     * Extract zip into destDir. Zip-slip entries are rejected; an
+     * existing file is never overwritten (a " (1)" copy is made).
+     * Returns extracted file count.
+     */
+    public static int unzipFile(File zip, File destDir) throws Exception {
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            throw new IllegalStateException("创建解压目录失败");
+        }
+        String destCanon = destDir.getCanonicalPath();
+        int count = 0;
+        try (ZipInputStream zis = new ZipInputStream(
+                new FileInputStream(zip))) {
+            ZipEntry entry;
+            byte[] buf = new byte[65536];
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName().replace('\\', '/');
+                if (name.isEmpty() || name.startsWith("/")) continue;
+                File target = new File(destDir, name);
+                String canon = target.getCanonicalPath();
+                if (!canon.equals(destCanon)
+                        && !canon.startsWith(destCanon + File.separator)) {
+                    throw new IllegalStateException(
+                            "压缩包含非法路径：" + name);
+                }
+                if (entry.isDirectory() || name.endsWith("/")) {
+                    target.mkdirs();
+                } else {
+                    File parent = target.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        parent.mkdirs();
+                    }
+                    if (target.exists()) {
+                        target = uniqueChild(parent, target.getName());
+                    }
+                    try (OutputStream out = new FileOutputStream(target)) {
+                        int len;
+                        while ((len = zis.read(buf)) > 0) {
+                            out.write(buf, 0, len);
+                        }
+                    }
+                    count++;
+                }
+                zis.closeEntry();
+            }
+        }
+        if (count == 0) throw new IllegalStateException("压缩包里没有文件");
+        return count;
+    }
+
+    public static String mimeForName(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".py") || n.endsWith(".pyw")) return "text/x-python";
+        if (n.endsWith(".zip")) return "application/zip";
+        if (n.endsWith(".json")) return "application/json";
+        if (n.endsWith(".md") || n.endsWith(".txt") || n.endsWith(".toml")
+                || n.endsWith(".cfg") || n.endsWith(".ini")
+                || n.endsWith(".csv") || n.endsWith(".html")
+                || n.endsWith(".css") || n.endsWith(".js")) {
+            return "text/plain";
+        }
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        return "application/octet-stream";
+    }
+
+    /** Compress SAF documents into a new zip inside destParentDocId. */
+    public static String zipExternal(Context c, Uri treeUri,
+                                     List<Doc> sources,
+                                     String destParentDocId, String zipName)
+            throws Exception {
+        Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri, destParentDocId);
+        Uri created = DocumentsContract.createDocument(
+                c.getContentResolver(), parentUri, "application/zip",
+                zipName);
+        if (created == null) throw new IllegalStateException("创建压缩包失败");
+        int[] count = {0};
+        Set<String> used = new HashSet<>();
+        try (OutputStream raw = c.getContentResolver()
+                     .openOutputStream(created);
+             ZipOutputStream zos = new ZipOutputStream(raw)) {
+            if (raw == null) throw new IllegalStateException("无法写入压缩包");
+            for (Doc src : sources) {
+                String entry = uniqueEntryName(used,
+                        src.name + (src.isDir ? "/" : ""));
+                zipExternalEntry(c, treeUri, src, entry, zos, count,
+                        new HashSet<>());
+            }
+        } catch (Exception e) {
+            try {
+                DocumentsContract.deleteDocument(c.getContentResolver(),
+                        created);
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
+        if (count[0] == 0) {
+            try {
+                DocumentsContract.deleteDocument(c.getContentResolver(),
+                        created);
+            } catch (Exception ignored) {
+            }
+            throw new IllegalStateException("没有可压缩的文件");
+        }
+        return zipName;
+    }
+
+    private static void zipExternalEntry(Context c, Uri treeUri, Doc src,
+                                         String entry, ZipOutputStream zos,
+                                         int[] count,
+                                         Set<String> visitedDirs)
+            throws Exception {
+        if (src.isDir) {
+            if (!visitedDirs.add(src.documentId)) return;
+            zos.putNextEntry(new ZipEntry(
+                    entry.endsWith("/") ? entry : entry + "/"));
+            zos.closeEntry();
+            count[0]++;
+            String prefix = entry.endsWith("/") ? entry : entry + "/";
+            for (Doc kid : listChildrenOfStrict(c, treeUri, src.documentId)) {
+                zipExternalEntry(c, treeUri, kid, prefix + kid.name, zos,
+                        count, visitedDirs);
+            }
+        } else {
+            zos.putNextEntry(new ZipEntry(entry));
+            try (InputStream in = c.getContentResolver()
+                    .openInputStream(src.uri)) {
+                if (in == null) {
+                    throw new IllegalStateException("无法读取 " + src.name);
+                }
+                byte[] buf = new byte[65536];
+                int len;
+                while ((len = in.read(buf)) > 0) zos.write(buf, 0, len);
+            }
+            zos.closeEntry();
+            count[0]++;
+        }
+    }
+
+    /**
+     * Extract a SAF zip into destParentDocId (or a new folder named
+     * folderName inside it when folderName != null). Returns count.
+     */
+    public static int unzipExternal(Context c, Uri treeUri, Doc zip,
+                                    String destParentDocId,
+                                    String folderName) throws Exception {
+        String destDocId = destParentDocId;
+        if (folderName != null) {
+            Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri, destParentDocId);
+            Uri folder = DocumentsContract.createDocument(
+                    c.getContentResolver(), parentUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR, folderName);
+            if (folder == null) {
+                throw new IllegalStateException("创建解压文件夹失败");
+            }
+            destDocId = DocumentsContract.getDocumentId(folder);
+        }
+        Map<String, String> dirIds = new HashMap<>();
+        dirIds.put("", destDocId);
+        int count = 0;
+        try (InputStream raw = c.getContentResolver()
+                     .openInputStream(zip.uri);
+             ZipInputStream zis = new ZipInputStream(raw)) {
+            if (raw == null) throw new IllegalStateException("无法读取压缩包");
+            ZipEntry entry;
+            byte[] buf = new byte[65536];
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName().replace('\\', '/');
+                if (name.isEmpty() || name.startsWith("/")) continue;
+                String[] parts = name.split("/");
+                StringBuilder rel = new StringBuilder();
+                boolean bad = false;
+                for (String part : parts) {
+                    if (part.isEmpty() || part.equals(".")) continue;
+                    if (part.equals("..")) { bad = true; break; }
+                    if (rel.length() > 0) rel.append('/');
+                    rel.append(part);
+                }
+                if (bad) {
+                    throw new IllegalStateException(
+                            "压缩包含非法路径：" + name);
+                }
+                if (rel.length() == 0) continue;
+                boolean isDir = entry.isDirectory() || name.endsWith("/");
+                String[] segs = rel.toString().split("/");
+                int dirSegs = isDir ? segs.length : segs.length - 1;
+                String parentRel = "";
+                for (int i = 0; i < dirSegs; i++) {
+                    String nextRel = parentRel.isEmpty() ? segs[i]
+                            : parentRel + "/" + segs[i];
+                    if (!dirIds.containsKey(nextRel)) {
+                        String parentId = dirIds.get(parentRel);
+                        String existing = findChildDocId(c, treeUri,
+                                parentId, segs[i], true);
+                        if (existing != null) {
+                            dirIds.put(nextRel, existing);
+                        } else {
+                            Uri parentUri = DocumentsContract
+                                    .buildDocumentUriUsingTree(treeUri,
+                                            parentId);
+                            Uri made = DocumentsContract.createDocument(
+                                    c.getContentResolver(), parentUri,
+                                    DocumentsContract.Document.MIME_TYPE_DIR,
+                                    segs[i]);
+                            if (made == null) {
+                                throw new IllegalStateException(
+                                        "创建文件夹失败：" + segs[i]);
+                            }
+                            dirIds.put(nextRel,
+                                    DocumentsContract.getDocumentId(made));
+                        }
+                    }
+                    parentRel = nextRel;
+                }
+                if (!isDir) {
+                    String parentId = dirIds.get(parentRel);
+                    Uri parentUri = DocumentsContract
+                            .buildDocumentUriUsingTree(treeUri, parentId);
+                    String fileName = segs[segs.length - 1];
+                    Uri made = DocumentsContract.createDocument(
+                            c.getContentResolver(), parentUri,
+                            mimeForName(fileName), fileName);
+                    if (made == null) {
+                        throw new IllegalStateException(
+                                "创建文件失败：" + fileName);
+                    }
+                    try (OutputStream out = c.getContentResolver()
+                            .openOutputStream(made)) {
+                        if (out == null) {
+                            throw new IllegalStateException(
+                                    "无法写入 " + fileName);
+                        }
+                        int len;
+                        while ((len = zis.read(buf)) > 0) {
+                            out.write(buf, 0, len);
+                        }
+                    }
+                    count++;
+                }
+                zis.closeEntry();
+            }
+        }
+        if (count == 0) throw new IllegalStateException("压缩包里没有文件");
+        return count;
+    }
+
+    public static String findChildDocId(Context c, Uri treeUri,
+                                        String parentDocId, String name,
+                                        boolean wantDir) {
+        for (Doc d : listChildrenOf(c, treeUri, parentDocId)) {
+            if (d.name.equals(name) && d.isDir == wantDir) {
+                return d.documentId;
+            }
+        }
+        return null;
+    }
+
+    // ---------- One flat file row (drawer + full screen, no cards) ----------
+
+    /**
+     * @param selected null = normal mode (no checkbox);
+     *                 TRUE/FALSE = multi-select checkbox state
+     */
+    public static View fmRow(Context c, String name, String sub, boolean dir,
+                             boolean highlighted, Boolean selected,
+                             Runnable onClick, Runnable onLongClick) {
+        LinearLayout row = Ui.row(c);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(c, 10), Ui.dp(c, 5), Ui.dp(c, 8), Ui.dp(c, 5));
+        row.setMinimumHeight(Ui.dp(c, 50));
+        if (highlighted || Boolean.TRUE.equals(selected)) {
+            row.setBackgroundColor(Ui.BLUE_SOFT);
+        }
+        Ui.addRipple(row, 8);
+        row.setClickable(true);
+        if (selected != null) {
+            ImageView box = new ImageView(c);
+            box.setImageResource(selected ? R.drawable.ic_checkbox
+                    : R.drawable.ic_square);
+            box.setColorFilter(selected ? Ui.BLUE : Ui.FAINT);
+            int bp = Ui.dp(c, 5);
+            box.setPadding(bp, bp, bp, bp);
+            box.setContentDescription(selected ? "已选" : "未选");
+            row.addView(box, Ui.lp(Ui.dp(c, 32), Ui.dp(c, 32)));
+        }
+        ImageView icon = new ImageView(c);
+        String lower = name.toLowerCase(Locale.ROOT);
+        icon.setImageResource(dir ? R.drawable.ic_folder
+                : lower.endsWith(".py") || lower.endsWith(".pyw")
+                ? R.drawable.ic_code
+                : isZipName(name) ? R.drawable.ic_package
+                : R.drawable.ic_file);
+        icon.setColorFilter(dir || highlighted ? Ui.BLUE_DARK : Ui.MUTED);
+        int pad = Ui.dp(c, 6);
+        icon.setPadding(pad, pad, pad, pad);
+        row.addView(icon, Ui.lp(Ui.dp(c, 34), Ui.dp(c, 34)));
+        LinearLayout texts = Ui.col(c);
+        texts.setPadding(Ui.dp(c, 6), 0, 0, 0);
+        TextView label = Ui.text(c, name, 14,
+                highlighted ? Ui.BLUE : Ui.TEXT, dir || highlighted);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        label.setContentDescription(name);
+        texts.addView(label);
+        if (sub != null && !sub.isEmpty()) {
+            TextView meta = Ui.text(c, sub, 11, Ui.MUTED, false);
+            meta.setSingleLine(true);
+            meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            texts.addView(meta);
+        }
+        row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (dir && selected == null) {
+            ImageView chev = new ImageView(c);
+            chev.setImageResource(R.drawable.ic_chevron);
+            chev.setColorFilter(Ui.FAINT);
+            int cp = Ui.dp(c, 5);
+            chev.setPadding(cp, cp, cp, cp);
+            row.addView(chev, Ui.lp(Ui.dp(c, 24), Ui.dp(c, 24)));
+        }
+        Ui.pressable(row);
+        if (onClick != null) row.setOnClickListener(v -> onClick.run());
+        if (onLongClick != null) {
+            row.setOnLongClickListener(v -> {
+                v.performHapticFeedback(
+                        android.view.HapticFeedbackConstants.LONG_PRESS);
+                onLongClick.run();
+                return true;
+            });
+        }
+        return row;
+    }
+
+    public static String fmMeta(long modified, boolean dir, long size,
+                                int childCount) {
+        StringBuilder sb = new StringBuilder();
+        if (modified > 0) {
+            sb.append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+                    .format(new Date(modified)));
+        }
+        if (sb.length() > 0) sb.append(" · ");
+        if (dir) {
+            sb.append(childCount >= 0 ? "共" + childCount + "项" : "文件夹");
+        } else {
+            sb.append(Io.humanSize(size));
+        }
+        return sb.toString();
+    }
+
+    // ---------- Full-screen file manager instance ----------
+
+    private Prefs prefs;
+    private LinearLayout listBox;
+    private LinearLayout footerBox;
+    private ScrollView scrollView;
+    private TextView titleView;
+    private TextView pathView;
+    private ImageView upBtn;
+    private boolean reopenDrawer;
+    private boolean resultLocked;
+
+    private boolean external;
+    private File dir;                       // internal current folder
+    private String treeUriStr;              // external tree
+    private String projectName;             // external root name
+    private final List<String> trailIds = new ArrayList<>();
+    private final List<String> trailNames = new ArrayList<>();
+    private String query = "";
+    private boolean showBookmarks;
+    private boolean selectMode;
+    private final Set<String> selected = new LinkedHashSet<>();
+    private String highlight = "";
+    private final Map<String, Integer> scrollByDir = new HashMap<>();
+    private int desiredScroll = -1;
+    private boolean scrollToHighlight;
+    private boolean firstRefresh = true;
+    private View highlightRow;
+    private List<Doc> clipDocs;
+    private boolean clipDocsCut;
+    private String clipDocsTree;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Ui.applyTheme(this);
         prefs = new Prefs(this);
+        reopenDrawer = getIntent().getBooleanExtra("fm_reopen_drawer", false);
+        initState();
         buildUi();
-        File last = lastBrowseDir();
-        if (last != null) browse(last);
-        else showDirectory();
+        refresh();
     }
 
-    private File lastBrowseDir() {
-        String path = getSharedPreferences("yupy", MODE_PRIVATE)
-                .getString(KEY_LAST_PATH, "");
-        if (path == null || path.isEmpty()) return null;
-        File dir = new File(path);
-        return dir.isDirectory() && dir.canRead() ? dir : null;
+    private void initState() {
+        Intent in = getIntent();
+        SharedPreferences sp = fmPrefs(this);
+        String mode = in.getStringExtra("fm_mode");
+        if (mode == null) mode = sp.getString("fm_state_mode", "internal");
+        String path = in.getStringExtra("fm_path");
+        if (path == null) path = sp.getString("fm_state_path", "");
+        String tree = in.getStringExtra("fm_tree");
+        if (tree == null) tree = sp.getString("fm_state_tree", "");
+        String project = in.getStringExtra("fm_project");
+        if (project == null) project = sp.getString("fm_state_project", "");
+        highlight = in.getStringExtra("fm_highlight");
+        if (highlight == null) {
+            highlight = sp.getString("fm_state_highlight", "");
+        }
+        if (highlight == null) highlight = "";
+        String ids = in.getStringExtra("fm_trail_ids");
+        if (ids == null) ids = sp.getString("fm_state_trail_ids", "");
+        String names = in.getStringExtra("fm_trail_names");
+        if (names == null) names = sp.getString("fm_state_trail_names", "");
+        String scrollKey = sp.getString("fm_state_scroll_key", "");
+        if (scrollKey != null && !scrollKey.isEmpty()) {
+            scrollByDir.put(scrollKey, sp.getInt("fm_state_scroll_y", 0));
+        }
+        if ("external".equals(mode) && tree != null && !tree.isEmpty()
+                && hasPersistedAccess(this, Uri.parse(tree))) {
+            external = true;
+            treeUriStr = tree;
+            projectName = project != null && !project.isEmpty() ? project
+                    : treeDisplayName(this, Uri.parse(tree));
+            trailIds.clear();
+            trailNames.clear();
+            trailIds.addAll(splitTrail(ids));
+            trailNames.addAll(splitTrail(names));
+            if (trailIds.isEmpty()) {
+                trailIds.add(DocumentsContract.getTreeDocumentId(
+                        Uri.parse(tree)));
+                trailNames.add(projectName);
+            }
+            while (trailNames.size() < trailIds.size()) {
+                trailNames.add(projectName);
+            }
+        } else {
+            external = false;
+            File start = path != null && !path.isEmpty()
+                    ? new File(path) : null;
+            if (start != null && start.isFile()) {
+                highlight = start.getAbsolutePath();
+                start = start.getParentFile();
+            }
+            if (start == null || !start.isDirectory()) {
+                String home = prefs.homeDir();
+                if (home != null && new File(home).isDirectory()) {
+                    start = new File(home);
+                }
+            }
+            if (start == null || !start.isDirectory()) {
+                start = new File(getFilesDir(), "projects");
+            }
+            if (!start.isDirectory()) {
+                start = new File("/storage/emulated/0");
+            }
+            dir = start;
+        }
     }
 
-    private void rememberPath(File dir) {
-        if (dir == null) return;
-        getSharedPreferences("yupy", MODE_PRIVATE).edit()
-                .putString(KEY_LAST_PATH, dir.getAbsolutePath()).apply();
+    private String currentDocId() {
+        if (!trailIds.isEmpty()) return trailIds.get(trailIds.size() - 1);
+        return DocumentsContract.getTreeDocumentId(Uri.parse(treeUriStr));
+    }
+
+    private String dirKey() {
+        return external ? "ext:" + treeUriStr + ":" + currentDocId()
+                : "int:" + dir.getAbsolutePath();
+    }
+
+    private String displayPath() {
+        if (!external) return dir.getAbsolutePath();
+        StringBuilder sb = new StringBuilder(
+                projectName != null ? projectName : "外部文件夹");
+        for (int i = 1; i < trailNames.size(); i++) {
+            sb.append('/').append(trailNames.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void saveScroll() {
+        if (scrollView != null) {
+            scrollByDir.put(dirKey(), scrollView.getScrollY());
+        }
+    }
+
+    /** Write shared state + result extras after every navigation. */
+    private void syncState() {
+        // Callers saveScroll() before navigating; saving here would
+        // stamp the old folder's scroll onto the new folder's key.
+        int y = scrollByDir.containsKey(dirKey())
+                ? scrollByDir.get(dirKey()) : 0;
+        writeFmState(this, external,
+                external ? "" : dir.getAbsolutePath(),
+                external ? treeUriStr : "",
+                external ? currentDocId() : "",
+                external ? projectName : "", highlight,
+                external ? joinTrail(trailIds) : "",
+                external ? joinTrail(trailNames) : "", dirKey(), y);
+        if (!resultLocked) {
+            Intent out = new Intent();
+            putStateExtras(out);
+            setResult(RESULT_OK, out);
+        }
+    }
+
+    private void putStateExtras(Intent out) {
+        int y = scrollByDir.containsKey(dirKey())
+                ? scrollByDir.get(dirKey()) : 0;
+        out.putExtra("fm_mode", external ? "external" : "internal");
+        out.putExtra("fm_path", external ? "" : dir.getAbsolutePath());
+        out.putExtra("fm_tree", external ? treeUriStr : "");
+        out.putExtra("fm_doc", external ? currentDocId() : "");
+        out.putExtra("fm_project", external ? projectName : "");
+        out.putExtra("fm_highlight", highlight);
+        out.putExtra("fm_trail_ids", external ? joinTrail(trailIds) : "");
+        out.putExtra("fm_trail_names",
+                external ? joinTrail(trailNames) : "");
+        out.putExtra("fm_scroll_key", dirKey());
+        out.putExtra("fm_scroll_y", y);
+        if (reopenDrawer) out.putExtra("fm_reopen_drawer", true);
     }
 
     private void buildUi() {
         LinearLayout root = Ui.col(this);
-        root.setBackgroundColor(Ui.BG);
+        root.setBackgroundColor(Ui.CARD);
         LinearLayout bar = Ui.row(this);
-        bar.setBackgroundColor(Ui.CARD);
-        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
-        android.widget.ImageView back = Ui.iconBtn(this, R.drawable.ic_back, "返回");
-        back.setOnClickListener(v -> onBackPressed());
-        bar.addView(back);
-        LinearLayout titles = Ui.col(this);
-        titleView = Ui.text(this, "打开", 17, Ui.TEXT, true);
+        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 2));
+        upBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回上一级");
+        upBtn.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        upBtn.setOnClickListener(v -> goUpOrExit());
+        bar.addView(upBtn);
+        titleView = Ui.text(this, "文件管理", 16, Ui.TEXT, true);
         titleView.setSingleLine(true);
-        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        titles.addView(titleView);
-        subtitleView = Ui.text(this, "选择 .py 文件，所在文件夹就是项目", 12, Ui.MUTED, false);
-        subtitleView.setSingleLine(true);
-        subtitleView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        LinearLayout.LayoutParams sp = Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sp.topMargin = Ui.dp(this, 2);
-        titles.addView(subtitleView, sp);
-                // Full title/subtitle always in content descriptions,
-        // however often the text changes (ellipsis + tap = full).
-        android.text.TextWatcher descSync = new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence c, int s2, int n2, int a2) {}
-            @Override public void onTextChanged(CharSequence c, int s2, int n2, int a2) {}
-            @Override public void afterTextChanged(android.text.Editable e) {
-                titleView.setContentDescription(titleView.getText());
-                subtitleView.setContentDescription(subtitleView.getText());
-            }
-        };
-        titleView.addTextChangedListener(descSync);
-        subtitleView.addTextChangedListener(descSync);
-        titleView.setContentDescription(titleView.getText());
-        subtitleView.setContentDescription(subtitleView.getText());
-        titles.setMinimumHeight(Ui.dp(this, 44));
-        titles.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        titles.setClickable(true);
-        titles.setOnClickListener(v -> Ui.showInfoDialog(this, "完整标题",
-                titleView.getText() + "\n" + subtitleView.getText()));
-        bar.addView(titles, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        root.addView(bar, Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bar.addView(titleView, Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (reopenDrawer) {
+            ImageView shrink = Ui.iconBtn(this,
+                    R.drawable.ic_chevrons_left, "收起回抽屉");
+            shrink.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+            shrink.setOnClickListener(v -> {
+                syncState();
+                finish();
+            });
+            bar.addView(shrink);
+        }
+        ImageView menuBtn = Ui.iconBtn(this, R.drawable.ic_dots, "菜单");
+        menuBtn.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        menuBtn.setOnClickListener(this::fileMenu);
+        bar.addView(menuBtn);
+        root.addView(bar);
+        // Accurate current path; tap to type a path and jump.
+        pathView = Ui.text(this, "", 11.5f, Ui.MUTED, false);
+        pathView.setTypeface(Typeface.MONOSPACE);
+        pathView.setSingleLine(true);
+        pathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        pathView.setBackground(Ui.bg(Ui.TRACK, 8, this));
+        pathView.setPadding(Ui.dp(this, 10), Ui.dp(this, 7),
+                Ui.dp(this, 10), Ui.dp(this, 7));
+        pathView.setMinHeight(Ui.dp(this, 44));
+        pathView.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        pathView.setClickable(true);
+        Ui.addRipple(pathView, 8);
+        pathView.setContentDescription("当前路径，点击输入路径跳转");
+        pathView.setOnClickListener(v -> promptPathJump());
+        LinearLayout.LayoutParams pp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pp.leftMargin = Ui.dp(this, 12);
+        pp.rightMargin = Ui.dp(this, 12);
+        pp.bottomMargin = Ui.dp(this, 8);
+        root.addView(pathView, pp);
         root.addView(Ui.divider(this));
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setVerticalScrollBarEnabled(false);
-        list = Ui.col(this);
-        list.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 24));
-        scroll.addView(list);
-        root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        scrollView = new ScrollView(this);
+        scrollView.setVerticalScrollBarEnabled(false);
+        scrollView.setFillViewport(true);
+        listBox = Ui.col(this);
+        listBox.setPadding(Ui.dp(this, 4), Ui.dp(this, 2),
+                Ui.dp(this, 4), Ui.dp(this, 16));
+        scrollView.addView(listBox);
+        root.addView(scrollView, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(Ui.divider(this));
+        footerBox = Ui.col(this);
+        root.addView(footerBox);
         Ui.safeBottom(root);
         setContentView(root);
     }
 
-    private void showDirectory() {
-        browseDir = null;
-        titleView.setText("打开");
-        subtitleView.setText("内置文件管理器 · 记住上次打开路径");
-        list.removeAllViews();
-
-        File storage = new File("/storage/emulated/0");
-        list.addView(Ui.sectionTitle(this, "内置文件管理器"));
-        list.addView(Ui.listRow(this, R.drawable.ic_folder, "内部存储",
-                needsAllFilesAccess(storage)
-                        ? "需要「所有文件访问」授权，否则 .py 文件会被系统隐藏"
-                        : "/storage/emulated/0",
-                () -> {
-                    if (needsAllFilesAccess(storage)) requestAllFilesAccess();
-                    else browse(storage);
-                }, null));
-        File download = new File(storage, "Download");
-        if (download.isDirectory()) {
-            list.addView(Ui.listRow(this, R.drawable.ic_download, "Download",
-                    download.getAbsolutePath(),
-                    () -> {
-                        if (needsAllFilesAccess(download)) requestAllFilesAccess();
-                        else browse(download);
-                    }, null));
-        }
-        File appProjects = new File(getFilesDir(), "projects");
-        list.addView(Ui.listRow(this, R.drawable.ic_layers, "应用项目目录",
-                "PyNova 内部项目 · 卸载应用后删除",
-                () -> {
-                    if (appProjects.isDirectory()) browse(appProjects);
-                    else Ui.notice(this, "还没有应用内项目");
-                }, null));
-
-        list.addView(Ui.sectionTitle(this, "其他打开方式"));
-        list.addView(Ui.listRow(this, R.drawable.ic_open, "系统选择 .py 文件",
-                "支持 MT管理器、两仪、Termux 等文档提供方",
-                this::pickFile, null));
-        list.addView(Ui.listRow(this, R.drawable.ic_plus, "选择文件夹加为项目",
-                "直接授权整个文件夹",
-                this::pickTree, null));
-
-        List<Prefs.ExternalProject> external = prefs.externalProjects();
-        List<String> recent = new ArrayList<>();
-        for (String path : prefs.recentFiles()) {
-            if (new File(path).isFile()) recent.add(path);
-        }
-        if (!external.isEmpty() || !recent.isEmpty()) {
-            list.addView(Ui.sectionTitle(this, "最近"));
-            for (Prefs.ExternalProject e : external) {
-                list.addView(Ui.listRow(this, R.drawable.ic_folder, e.name,
-                        "外部项目 · 长按移除记录",
-                        () -> returnTree(Uri.parse(e.treeUri), e.name),
-                        () -> externalMenu(e)));
-            }
-            int shown = 0;
-            for (String path : recent) {
-                if (shown++ >= 8) break;
-                File f = new File(path);
-                File parent = f.getParentFile();
-                list.addView(Ui.listRow(this, R.drawable.ic_code, f.getName(),
-                        parent != null ? parent.getAbsolutePath() : "最近文件",
-                        () -> returnProjectPath(f), null));
-            }
-        }
-        Ui.enterChildren(list, 10);
+    private void refresh() {
+        titleView.setText(showBookmarks ? "书签" : "文件管理");
+        pathView.setText(showBookmarks ? "书签 · 点按打开，长按菜单"
+                : displayPath());
+        pathView.setContentDescription("当前路径 " + displayPath()
+                + "，点击输入路径跳转");
+        boolean canUp = showBookmarks || selectMode
+                || (external ? trailIds.size() > 1
+                        : dir.getParentFile() != null);
+        upBtn.setColorFilter(canUp ? Ui.TEXT : Ui.FAINT);
+        // First entry always starts at the top; a scroll position
+        // saved by an earlier session must not reopen the list
+        // parked at the bottom. Within the session, returning to
+        // a directory still restores its position.
+        desiredScroll = firstRefresh && !scrollToHighlight ? 0
+                : scrollByDir.containsKey(dirKey())
+                        ? scrollByDir.get(dirKey()) : 0;
+        firstRefresh = false;
+        renderList();
+        rebuildFooter();
+        syncState();
     }
 
-    /** Without all-files access Android 11+ shows folders in shared
-     *  storage but hides non-media files such as .py, so a folder
-     *  looks like it contains only subfolders. */
-    private boolean needsAllFilesAccess(File dir) {
+    private boolean matchesQuery(String name) {
+        return query.isEmpty() || name.toLowerCase(Locale.ROOT)
+                .contains(query.toLowerCase(Locale.ROOT));
+    }
+
+    private void renderList() {
+        if (listBox == null) return;
+        int keepY = desiredScroll >= 0 ? desiredScroll
+                : scrollView != null ? scrollView.getScrollY() : 0;
+        desiredScroll = -1;
+        highlightRow = null;
+        listBox.removeAllViews();
+        if (showBookmarks) {
+            renderBookmarks();
+        } else if (external) {
+            renderExternal();
+        } else {
+            renderInternal();
+        }
+        // Instant restore, never a smooth slide back to the top.
+        scrollView.post(() -> {
+            if (scrollToHighlight && highlightRow != null) {
+                scrollToHighlight = false;
+                scrollView.scrollTo(0, Math.max(0,
+                        highlightRow.getTop() - Ui.dp(this, 72)));
+            } else {
+                scrollView.scrollTo(0, keepY);
+            }
+            saveScroll();
+        });
+    }
+
+    private void addRow(View row, boolean highlighted) {
+        listBox.addView(row);
+        if (highlighted) highlightRow = row;
+        View line = Ui.divider(this);
+        LinearLayout.LayoutParams lp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1,
+                        Ui.dp(this, 1) / 2));
+        lp.leftMargin = Ui.dp(this, 52);
+        line.setLayoutParams(lp);
+        listBox.addView(line);
+    }
+
+    private void renderInternal() {
+        if (needsAllFilesAccess(dir)) {
+            addRow(fmRow(this, "授权「所有文件访问」显示全部文件",
+                    "未授权时系统会隐藏 .py 等文件", false, false, null,
+                    this::requestAllFilesAccess, null), false);
+        }
+        File[] kids = dir.listFiles();
+        List<File> sorted = new ArrayList<>();
+        if (kids != null) {
+            for (File k : kids) {
+                String n = k.getName();
+                if (n.equals(".git") || n.equals("__pycache__")
+                        || n.equals(".external")) continue;
+                if (!matchesQuery(n)) continue;
+                sorted.add(k);
+            }
+        }
+        sorted.sort((a, b) -> {
+            if (a.isDirectory() != b.isDirectory()) {
+                return a.isDirectory() ? -1 : 1;
+            }
+            return a.getName().compareToIgnoreCase(b.getName());
+        });
+        if (sorted.isEmpty()) {
+            listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
+                    query.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
+                            : "当前目录没有匹配「" + query + "」的文件",
+                    query.isEmpty() ? "点右上角菜单新建文件"
+                            : "搜索只查当前目录，不含子文件夹"));
+            return;
+        }
+        for (File kid : sorted) {
+            boolean isDir = kid.isDirectory();
+            String key = kid.getAbsolutePath();
+            boolean hl = key.equals(highlight);
+            String[] names = isDir ? kid.list() : null;
+            addRow(fmRow(this, kid.getName(),
+                    fmMeta(kid.lastModified(), isDir, kid.length(),
+                            names != null ? names.length : -1),
+                    isDir, hl,
+                    selectMode ? selected.contains(key) : null,
+                    () -> onInternalClick(kid),
+                    () -> onLongPress(key)), hl);
+        }
+    }
+
+    private void renderExternal() {
+        List<Doc> docs = listChildrenOf(this, Uri.parse(treeUriStr),
+                currentDocId());
+        docs.sort((a, b) -> {
+            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+            return a.name.compareToIgnoreCase(b.name);
+        });
+        int shown = 0;
+        for (Doc d : docs) {
+            if (d.name.equals(".git") || d.name.equals("__pycache__")) {
+                continue;
+            }
+            if (!matchesQuery(d.name)) continue;
+            shown++;
+            boolean hl = d.uri.toString().equals(highlight);
+            addRow(fmRow(this, d.name,
+                    fmMeta(d.lastModified, d.isDir, d.size, -1),
+                    d.isDir, hl,
+                    selectMode ? selected.contains(d.documentId) : null,
+                    () -> onExternalClick(d),
+                    () -> onLongPress(d.documentId)), hl);
+        }
+        if (shown == 0) {
+            listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
+                    query.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
+                            : "当前目录没有匹配「" + query + "」的文件",
+                    query.isEmpty() ? "点右上角菜单新建文件"
+                            : "搜索只查当前目录，不含子文件夹"));
+        }
+    }
+
+    private void onInternalClick(File kid) {
+        if (selectMode) {
+            toggleSelected(kid.getAbsolutePath());
+            return;
+        }
+        if (kid.isDirectory()) {
+            enterInternal(kid);
+        } else if (isZipName(kid.getName())) {
+            highlight = kid.getAbsolutePath();
+            renderList();
+            promptUnzipInternal(Arrays.asList(kid));
+        } else {
+            saveScroll();
+            highlight = kid.getAbsolutePath();
+            syncState();
+            Intent out = new Intent();
+            putStateExtras(out);
+            out.putExtra("action", "openProjectPath");
+            out.putExtra("path", kid.getAbsolutePath());
+            File parent = kid.getParentFile();
+            out.putExtra("projectDir",
+                    parent != null ? parent.getAbsolutePath() : "");
+            resultLocked = true;
+            setResult(RESULT_OK, out);
+            finish();
+        }
+    }
+
+    private void onExternalClick(Doc d) {
+        if (selectMode) {
+            toggleSelected(d.documentId);
+            return;
+        }
+        if (d.isDir) {
+            saveScroll();
+            trailIds.add(d.documentId);
+            trailNames.add(d.name);
+            query = "";
+            highlight = "";
+            clearSelection();
+            refresh();
+        } else if (isZipName(d.name)) {
+            highlight = d.uri.toString();
+            renderList();
+            promptUnzipExternal(Arrays.asList(d));
+        } else {
+            saveScroll();
+            highlight = d.uri.toString();
+            syncState();
+            Intent out = new Intent();
+            putStateExtras(out);
+            out.putExtra("action", "openProjectFile");
+            out.putExtra("treeUri", treeUriStr);
+            out.putExtra("uri", d.uri.toString());
+            out.putExtra("name", d.name);
+            out.putExtra("projectName", projectName);
+            resultLocked = true;
+            setResult(RESULT_OK, out);
+            finish();
+        }
+    }
+
+
+    /** File manager must not leave /storage/emulated/0 upward
+     *  (Yue): ancestors of the storage root clamp back to it.
+     *  App-private project dirs stay reachable via bookmarks. */
+    private static File clampStorageRoot(File target) {
+        if (target == null) return new File("/storage/emulated/0");
+        String path = target.getAbsolutePath();
+        if ("/storage".equals(path) || "/storage/emulated".equals(path)
+                || "/".equals(path)) {
+            return new File("/storage/emulated/0");
+        }
+        return target;
+    }
+
+    private void enterInternal(File target) {
+        target = clampStorageRoot(target);
+        saveScroll();
+        external = false;
+        dir = target;
+        query = "";
+        highlight = "";
+        showBookmarks = false;
+        clearSelection();
+        refresh();
+    }
+
+    private void enterExternal(String tree, String project, String docId,
+                               String name) {
+        if (!hasPersistedAccess(this, Uri.parse(tree))) {
+            Ui.notice(this, "文件夹授权已失效，请在书签菜单重新选择文件夹");
+            return;
+        }
+        saveScroll();
+        external = true;
+        treeUriStr = tree;
+        projectName = project != null && !project.isEmpty() ? project
+                : treeDisplayName(this, Uri.parse(tree));
+        trailIds.clear();
+        trailNames.clear();
+        String rootId = DocumentsContract.getTreeDocumentId(Uri.parse(tree));
+        trailIds.add(rootId);
+        trailNames.add(projectName);
+        if (docId != null && !docId.isEmpty() && !docId.equals(rootId)) {
+            trailIds.add(docId);
+            trailNames.add(name != null && !name.isEmpty() ? name
+                    : projectName);
+        }
+        query = "";
+        highlight = "";
+        showBookmarks = false;
+        clearSelection();
+        prefs.addExternalProject(projectName, tree);
+        refresh();
+    }
+
+    private void goUpOrExit() {
+        if (selectMode) {
+            clearSelection();
+            refresh();
+            return;
+        }
+        if (showBookmarks) {
+            showBookmarks = false;
+            refresh();
+            return;
+        }
+        if (external) {
+            if (trailIds.size() > 1) {
+                saveScroll();
+                trailIds.remove(trailIds.size() - 1);
+                trailNames.remove(trailNames.size() - 1);
+                query = "";
+                highlight = "";
+                clearSelection();
+                refresh();
+                return;
+            }
+        } else {
+            File parent = dir.getParentFile();
+            if (parent != null && !"/storage/emulated/0".equals(
+                    dir.getAbsolutePath())) {
+                enterInternal(parent);
+                return;
+            }
+        }
+        saveScroll();
+        syncState();
+        finish();
+    }
+
+    @Override
+    public void onBackPressed() {
+        goUpOrExit();
+    }
+
+    // ---------- Path jump (tap path bar, type, validate, highlight) ----------
+
+    private void promptPathJump() {
+        if (showBookmarks) {
+            showBookmarks = false;
+            refresh();
+            return;
+        }
+        Ui.showInputDialog(this, "输入路径跳转",
+                external ? "文件夹内相对路径，或内部存储绝对路径"
+                        : "目录或文件完整路径",
+                displayPath(), "跳转", value -> {
+                    String raw = value != null ? value.trim() : "";
+                    if (raw.isEmpty()) return;
+                    if (raw.equals("~") || raw.startsWith("~/")) {
+                        raw = "/storage/emulated/0" + raw.substring(1);
+                    }
+                    File asFile = new File(raw);
+                    if (asFile.isDirectory()) {
+                        enterInternal(asFile);
+                        return;
+                    }
+                    if (asFile.isFile()) {
+                        File parent = asFile.getParentFile();
+                        if (parent != null) {
+                            saveScroll();
+                            external = false;
+                            dir = parent;
+                            query = "";
+                            highlight = asFile.getAbsolutePath();
+                            showBookmarks = false;
+                            clearSelection();
+                            scrollToHighlight = true;
+                            refresh();
+                            Ui.notice(this, "已定位 " + asFile.getName());
+                            return;
+                        }
+                    }
+                    if (!external && !raw.startsWith("/")) {
+                        File rel = new File(dir, raw);
+                        if (rel.isDirectory()) {
+                            enterInternal(rel);
+                            return;
+                        }
+                        if (rel.isFile()) {
+                            File parent = rel.getParentFile();
+                            saveScroll();
+                            dir = parent != null ? parent : dir;
+                            query = "";
+                            highlight = rel.getAbsolutePath();
+                            clearSelection();
+                            scrollToHighlight = true;
+                            refresh();
+                            Ui.notice(this, "已定位 " + rel.getName());
+                            return;
+                        }
+                    }
+                    if (external && jumpExternalPath(raw)) return;
+                    Ui.notice(this, "路径不存在：" + raw);
+                });
+    }
+
+    /** Walk "a/b/c" (optionally project-prefixed) inside the tree. */
+    private boolean jumpExternalPath(String raw) {
+        String rel = raw;
+        if (projectName != null && rel.startsWith(projectName + "/")) {
+            rel = rel.substring(projectName.length() + 1);
+        }
+        if (rel.startsWith("/")) rel = rel.substring(1);
+        if (rel.isEmpty() || rel.equals(projectName)) {
+            enterExternal(treeUriStr, projectName, null, null);
+            return true;
+        }
+        Uri tree = Uri.parse(treeUriStr);
+        String parentId = DocumentsContract.getTreeDocumentId(tree);
+        List<String> ids = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        ids.add(parentId);
+        names.add(projectName);
+        String[] parts = rel.split("/");
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i].trim();
+            if (part.isEmpty() || part.equals(".")) continue;
+            Doc found = null;
+            for (Doc d : listChildrenOf(this, tree, parentId)) {
+                if (d.name.equals(part)) { found = d; break; }
+            }
+            if (found == null) return false;
+            boolean last = i == parts.length - 1;
+            if (found.isDir) {
+                ids.add(found.documentId);
+                names.add(found.name);
+                parentId = found.documentId;
+                if (last) {
+                    saveScroll();
+                    trailIds.clear();
+                    trailIds.addAll(ids);
+                    trailNames.clear();
+                    trailNames.addAll(names);
+                    query = "";
+                    highlight = "";
+                    clearSelection();
+                    refresh();
+                    return true;
+                }
+            } else if (last) {
+                saveScroll();
+                trailIds.clear();
+                trailIds.addAll(ids);
+                trailNames.clear();
+                trailNames.addAll(names);
+                query = "";
+                highlight = found.uri.toString();
+                clearSelection();
+                scrollToHighlight = true;
+                refresh();
+                Ui.notice(this, "已定位 " + found.name);
+                return true;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // ---------- Top menu: only 新建文件 / 加入书签 here ----------
+
+    private void fileMenu(View anchor) {
+        List<Ui.MenuItem> items = new ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_plus, "新建文件",
+                () -> {
+                    if (external) {
+                        promptCreateExternal(currentDocId(), false);
+                    } else {
+                        promptCreateInternal(dir, false);
+                    }
+                }));
+        items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                this::addCurrentBookmark));
+        Ui.showMenu(this, anchor, null, items, false);
+    }
+
+    private void addCurrentBookmark() {
+        if (external) {
+            String name = trailNames.isEmpty() ? projectName
+                    : trailNames.get(trailNames.size() - 1);
+            boolean added = addExtBookmark(this, name, treeUriStr,
+                    currentDocId(), projectName);
+            Ui.notice(this, added ? "已加入书签" : "已在书签中");
+        } else {
+            String path = dir.getAbsolutePath();
+            if (prefs.bookmarks().contains(path)) {
+                Ui.notice(this, "已在书签中");
+            } else {
+                prefs.addBookmark(path);
+                Ui.notice(this, "已加入书签");
+            }
+        }
+    }
+
+    // ---------- Bookmarks: menu first, manage list second ----------
+
+    private void bookmarkMenu(View anchor) {
+        List<Ui.MenuItem> items = new ArrayList<>();
+        if (showBookmarks) {
+            items.add(new Ui.MenuItem(R.drawable.ic_folder, "返回文件管理",
+                    () -> {
+                        showBookmarks = false;
+                        refresh();
+                    }));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_folder, "内部存储",
+                "/storage/emulated/0",
+                () -> enterInternal(new File("/storage/emulated/0"))));
+        File download = new File("/storage/emulated/0/Download");
+        if (download.isDirectory()) {
+            items.add(new Ui.MenuItem(R.drawable.ic_download, "Download",
+                    download.getAbsolutePath(),
+                    () -> enterInternal(download)));
+        }
+        File projects = new File(getFilesDir(), "projects");
+        items.add(new Ui.MenuItem(R.drawable.ic_layers, "项目目录",
+                projects.getAbsolutePath(), () -> {
+                    if (!projects.exists()) projects.mkdirs();
+                    enterInternal(projects);
+                }));
+        for (Prefs.ExternalProject e : prefs.externalProjects()) {
+            items.add(new Ui.MenuItem(R.drawable.ic_folder, e.name,
+                    "外部文件夹", () -> enterExternal(e.treeUri, e.name,
+                            null, null)));
+        }
+        for (ExtBookmark b : extBookmarks(this)) {
+            items.add(new Ui.MenuItem(R.drawable.ic_star, b.name,
+                    "书签 · " + (b.project != null ? b.project : ""),
+                    () -> enterExternal(b.treeUri, b.project, b.docId,
+                            b.name)));
+        }
+        int shown = 0;
+        for (String mark : prefs.bookmarks()) {
+            if (shown++ >= 20) break;
+            File f = new File(mark);
+            items.add(new Ui.MenuItem(R.drawable.ic_star, f.getName(),
+                    mark, () -> {
+                        if (f.isDirectory()) enterInternal(f);
+                        else Ui.notice(this, "路径不存在：" + mark);
+                    }));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_edit, "管理书签…",
+                () -> {
+                    showBookmarks = true;
+                    clearSelection();
+                    refresh();
+                }));
+        items.add(new Ui.MenuItem(R.drawable.ic_open, "系统选择文件",
+                this::pickFile));
+        items.add(new Ui.MenuItem(R.drawable.ic_plus, "选择文件夹授权",
+                "打开文件夹，其子文件即项目", this::pickTree));
+        Ui.showMenu(this, anchor, "书签", items, false);
+    }
+
+    private void renderBookmarks() {
+        TextView common = Ui.sectionTitle(this, "常用路径");
+        listBox.addView(common);
+        String[][] rows = {
+                {"内部存储", "/storage/emulated/0"},
+                {"Download", "/storage/emulated/0/Download"},
+                {"项目目录", new File(getFilesDir(), "projects")
+                        .getAbsolutePath()},
+        };
+        for (String[] row : rows) {
+            if (!matchesQuery(row[0]) && !matchesQuery(row[1])) continue;
+            File f = new File(row[1]);
+            if (!f.isDirectory()) continue;
+            addRow(fmRow(this, row[0], row[1], true, false, null,
+                    () -> enterInternal(f),
+                    () -> bookmarkRowMenu(row[0], row[1], null, null)),
+                    false);
+        }
+        List<Prefs.ExternalProject> externals = prefs.externalProjects();
+        if (!externals.isEmpty()) {
+            listBox.addView(Ui.sectionTitle(this, "外部文件夹"));
+            for (Prefs.ExternalProject e : externals) {
+                if (!matchesQuery(e.name)) continue;
+                addRow(fmRow(this, e.name, "外部文件夹 · 长按菜单", true,
+                        false, null,
+                        () -> enterExternal(e.treeUri, e.name, null, null),
+                        () -> Ui.showMenu(this, null, e.name, Arrays.asList(
+                                new Ui.MenuItem(R.drawable.ic_open, "打开",
+                                        () -> enterExternal(e.treeUri,
+                                                e.name, null, null)),
+                                new Ui.MenuItem(R.drawable.ic_trash,
+                                        "移除记录", true, () -> {
+                                            prefs.removeExternalProject(
+                                                    e.treeUri);
+                                            renderList();
+                                        })), false)), false);
+            }
+        }
+        listBox.addView(Ui.sectionTitle(this, "我的书签"));
+        List<ExtBookmark> extMarks = extBookmarks(this);
+        List<String> marks = prefs.bookmarks();
+        if (extMarks.isEmpty() && marks.isEmpty()) {
+            TextView empty = Ui.text(this,
+                    "暂无书签，点右上角菜单「加入书签」", 12, Ui.MUTED, false);
+            empty.setPadding(Ui.dp(this, 10), Ui.dp(this, 6),
+                    Ui.dp(this, 10), Ui.dp(this, 6));
+            listBox.addView(empty);
+        }
+        for (ExtBookmark b : extMarks) {
+            if (!matchesQuery(b.name)) continue;
+            addRow(fmRow(this, b.name,
+                    "外部文件夹 · " + (b.project != null ? b.project : ""),
+                    true, false, null,
+                    () -> enterExternal(b.treeUri, b.project, b.docId,
+                            b.name),
+                    () -> Ui.showMenu(this, null, b.name, Arrays.asList(
+                            new Ui.MenuItem(R.drawable.ic_open, "打开",
+                                    () -> enterExternal(b.treeUri,
+                                            b.project, b.docId, b.name)),
+                            new Ui.MenuItem(R.drawable.ic_trash, "删除书签",
+                                    true, () -> {
+                                        removeExtBookmark(this, b.treeUri,
+                                                b.docId);
+                                        Ui.notice(this, "已删除书签");
+                                        renderList();
+                                    })), false)), false);
+        }
+        for (String mark : marks) {
+            if (!matchesQuery(mark)) continue;
+            File f = new File(mark);
+            addRow(fmRow(this, f.getName(), mark, true, false, null,
+                    () -> {
+                        if (f.isDirectory()) enterInternal(f);
+                        else Ui.notice(this, "路径不存在：" + mark);
+                    },
+                    () -> bookmarkRowMenu(f.getName(), mark, mark, null)),
+                    false);
+        }
+    }
+
+    private void bookmarkRowMenu(String label, String path,
+                                 String removablePath, Runnable unused) {
+        List<Ui.MenuItem> items = new ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_open, "打开", () -> {
+            File f = new File(path);
+            if (f.isDirectory()) enterInternal(f);
+            else Ui.notice(this, "路径不存在：" + path);
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制路径",
+                () -> copyText(path)));
+        if (removablePath != null) {
+            items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除书签",
+                    true, () -> {
+                        prefs.removeBookmark(removablePath);
+                        Ui.notice(this, "已删除书签");
+                        renderList();
+                    }));
+        }
+        Ui.showMenu(this, null, label, items, false);
+    }
+
+    private void copyText(String text) {
+        android.content.ClipboardManager cm =
+                (android.content.ClipboardManager)
+                        getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData
+                    .newPlainText("path", text));
+            Ui.notice(this, "已复制路径");
+        }
+    }
+
+    // ---------- Footer: search (current dir only) / selection bar ----------
+
+    private void rebuildFooter() {
+        footerBox.removeAllViews();
+        if (selectMode) {
+            footerBox.addView(selectionBar());
+            return;
+        }
+        LinearLayout footer = Ui.row(this);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                Ui.dp(this, 8), Ui.dp(this, 10));
+        EditText search = new EditText(this);
+        search.setHint("搜索当前目录");
+        search.setText(query);
+        search.setTextSize(13);
+        search.setTextColor(Ui.TEXT);
+        search.setHintTextColor(Ui.FAINT);
+        search.setSingleLine(true);
+        search.setBackground(Ui.bgStroke(Ui.BG, Ui.BORDER, 10, this));
+        search.setMinHeight(Ui.dp(this, 44));
+        search.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                Ui.dp(this, 12), Ui.dp(this, 8));
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s,
+                    int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s,
+                    int a, int b, int c) {}
+            @Override public void afterTextChanged(
+                    android.text.Editable s) {
+                String next = s.toString().trim();
+                if (!next.equals(query)) {
+                    query = next;
+                    renderList();
+                }
+            }
+        });
+        footer.addView(search, Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (hasClipboard()) {
+            ImageView paste = Ui.iconBtn(this, R.drawable.ic_paste,
+                    "粘贴到当前目录");
+            paste.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+            paste.setOnClickListener(v -> pasteHere());
+            footer.addView(paste);
+        }
+        ImageView star = Ui.iconBtn(this, R.drawable.ic_star, "书签菜单");
+        star.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        star.setColorFilter(showBookmarks ? Ui.BLUE : Ui.MUTED);
+        star.setOnClickListener(this::bookmarkMenu);
+        footer.addView(star);
+        footerBox.addView(footer);
+    }
+
+    private boolean hasClipboard() {
+        if (external) {
+            return clipDocs != null && !clipDocs.isEmpty()
+                    && treeUriStr != null && treeUriStr.equals(clipDocsTree);
+        }
+        return !readFmClipboard(this).isEmpty();
+    }
+
+    private View selectionBar() {
+        LinearLayout bar = Ui.row(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 6), Ui.dp(this, 8));
+        TextView count = Ui.text(this, "已选 " + selected.size(), 13,
+                Ui.TEXT, true);
+        bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(selBtn("全选", this::selectAllVisible));
+        bar.addView(selBtn("压缩", this::compressSelected));
+        bar.addView(selBtn("解压", this::unzipSelected));
+        bar.addView(selBtn("更多", () -> selectionMoreMenu(bar)));
+        bar.addView(selBtn("取消", () -> {
+            clearSelection();
+            refresh();
+        }));
+        return bar;
+    }
+
+    private TextView selBtn(String label, Runnable action) {
+        TextView b = Ui.text(this, label, 13, Ui.BLUE_DARK, true);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dp(this, 9), Ui.dp(this, 9),
+                Ui.dp(this, 9), Ui.dp(this, 9));
+        b.setMinHeight(Ui.dp(this, 44));
+        b.setMinWidth(Ui.dp(this, 44));
+        b.setClickable(true);
+        Ui.addRipple(b, 8);
+        Ui.pressable(b);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private void clearSelection() {
+        selectMode = false;
+        selected.clear();
+    }
+
+    private void onLongPress(String key) {
+        if (showBookmarks) return;
+        if (!selectMode) {
+            selectMode = true;
+            selected.clear();
+            selected.add(key);
+        } else if (!selected.remove(key)) {
+            selected.add(key);
+        }
+        if (selected.isEmpty()) selectMode = false;
+        renderList();
+        rebuildFooter();
+        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+    }
+
+    private void toggleSelected(String key) {
+        if (!selected.remove(key)) selected.add(key);
+        if (selected.isEmpty()) selectMode = false;
+        renderList();
+        rebuildFooter();
+        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+    }
+
+    private void selectAllVisible() {
+        selected.clear();
+        if (external) {
+            for (Doc d : listChildrenOf(this, Uri.parse(treeUriStr),
+                    currentDocId())) {
+                if (matchesQuery(d.name)) selected.add(d.documentId);
+            }
+        } else {
+            File[] kids = dir.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    if (matchesQuery(k.getName())) {
+                        selected.add(k.getAbsolutePath());
+                    }
+                }
+            }
+        }
+        selectMode = !selected.isEmpty();
+        renderList();
+        rebuildFooter();
+    }
+
+    private List<File> selectedFiles() {
+        List<File> out = new ArrayList<>();
+        for (String p : selected) {
+            File f = new File(p);
+            if (f.exists()) out.add(f);
+        }
+        return out;
+    }
+
+    private List<Doc> selectedDocs() {
+        List<Doc> out = new ArrayList<>();
+        for (Doc d : listChildrenOf(this, Uri.parse(treeUriStr),
+                currentDocId())) {
+            if (selected.contains(d.documentId)) out.add(d);
+        }
+        return out;
+    }
+
+    // ---------- Selection actions: compress / unzip / more ----------
+
+    private void compressSelected() {
+        if (external) {
+            List<Doc> docs = selectedDocs();
+            if (docs.isEmpty()) { Ui.notice(this, "先选择文件"); return; }
+            String def = docs.size() == 1
+                    ? zipBaseName(docs.get(0).name) + ".zip" : "压缩包.zip";
+            Ui.showInputDialog(this, "压缩为", "压缩包文件名", def, "压缩",
+                    value -> {
+                        String name = Io.sanitizeName(
+                                value != null ? value.trim() : "", def);
+                        if (!isZipName(name)) name += ".zip";
+                        final String zipName = name;
+                        final String parentId = currentDocId();
+                        final String tree = treeUriStr;
+                        Ui.notice(this, "正在压缩…");
+                        new Thread(() -> {
+                            try {
+                                zipExternal(this, Uri.parse(tree), docs,
+                                        parentId, zipName);
+                                runOnUiThread(() -> {
+                                    clearSelection();
+                                    refresh();
+                                    Ui.notice(this, "已压缩为 " + zipName);
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> Ui.notice(this,
+                                        "压缩失败：" + e.getMessage()));
+                            }
+                        }).start();
+                    });
+            return;
+        }
+        List<File> files = selectedFiles();
+        if (files.isEmpty()) { Ui.notice(this, "先选择文件"); return; }
+        String def = files.size() == 1
+                ? zipBaseName(files.get(0).getName()) + ".zip" : "压缩包.zip";
+        Ui.showInputDialog(this, "压缩为", "压缩包文件名", def, "压缩",
+                value -> {
+                    String name = Io.sanitizeName(
+                            value != null ? value.trim() : "", def);
+                    if (!isZipName(name)) name += ".zip";
+                    File dest = uniqueChild(dir, name);
+                    Ui.notice(this, "正在压缩…");
+                    new Thread(() -> {
+                        try {
+                            int n = zipFiles(files, dest);
+                            runOnUiThread(() -> {
+                                clearSelection();
+                                highlight = dest.getAbsolutePath();
+                                refresh();
+                                Ui.notice(this, "已压缩 " + n + " 项为 "
+                                        + dest.getName());
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> Ui.notice(this,
+                                    "压缩失败：" + e.getMessage()));
+                        }
+                    }).start();
+                });
+    }
+
+    private void unzipSelected() {
+        if (external) {
+            List<Doc> zips = new ArrayList<>();
+            for (Doc d : selectedDocs()) {
+                if (!d.isDir && isZipName(d.name)) zips.add(d);
+            }
+            if (zips.isEmpty()) {
+                Ui.notice(this, "先选择 .zip 压缩包");
+                return;
+            }
+            promptUnzipExternal(zips);
+        } else {
+            List<File> zips = new ArrayList<>();
+            for (File f : selectedFiles()) {
+                if (f.isFile() && isZipName(f.getName())) zips.add(f);
+            }
+            if (zips.isEmpty()) {
+                Ui.notice(this, "先选择 .zip 压缩包");
+                return;
+            }
+            promptUnzipInternal(zips);
+        }
+    }
+
+    private void promptUnzipInternal(List<File> zips) {
+        String label = zips.size() == 1 ? zips.get(0).getName()
+                : zips.size() + " 个压缩包";
+        Ui.showDialog(this, "解压 " + label,
+                "解压到当前目录，或每个压缩包一个同名文件夹。同名文件不覆盖，自动改名。",
+                null, new String[]{"取消", "当前目录", "同名文件夹"}, null,
+                new Ui.DialogButton[]{null,
+                        () -> runUnzipInternal(zips, false),
+                        () -> runUnzipInternal(zips, true)});
+    }
+
+    private void runUnzipInternal(List<File> zips, boolean toFolder) {
+        Ui.notice(this, "正在解压…");
+        File destBase = dir;
+        new Thread(() -> {
+            try {
+                int total = 0;
+                File firstDest = null;
+                for (File zip : zips) {
+                    File dest = toFolder
+                            ? uniqueChild(destBase, zipBaseName(zip.getName()))
+                            : destBase;
+                    if (firstDest == null) firstDest = dest;
+                    total += unzipFile(zip, dest);
+                }
+                final int done = total;
+                final File hl = toFolder ? firstDest : null;
+                runOnUiThread(() -> {
+                    clearSelection();
+                    if (hl != null) highlight = hl.getAbsolutePath();
+                    refresh();
+                    Ui.notice(this, "已解压 " + done + " 个文件");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Ui.notice(this,
+                        "解压失败：" + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void promptUnzipExternal(List<Doc> zips) {
+        String label = zips.size() == 1 ? zips.get(0).name
+                : zips.size() + " 个压缩包";
+        Ui.showDialog(this, "解压 " + label,
+                "解压到当前目录，或每个压缩包一个同名文件夹。",
+                null, new String[]{"取消", "当前目录", "同名文件夹"}, null,
+                new Ui.DialogButton[]{null,
+                        () -> runUnzipExternal(zips, false),
+                        () -> runUnzipExternal(zips, true)});
+    }
+
+    private void runUnzipExternal(List<Doc> zips, boolean toFolder) {
+        Ui.notice(this, "正在解压…");
+        final String parentId = currentDocId();
+        final String tree = treeUriStr;
+        new Thread(() -> {
+            try {
+                int total = 0;
+                for (Doc zip : zips) {
+                    total += unzipExternal(this, Uri.parse(tree), zip,
+                            parentId,
+                            toFolder ? zipBaseName(zip.name) : null);
+                }
+                final int done = total;
+                runOnUiThread(() -> {
+                    clearSelection();
+                    refresh();
+                    Ui.notice(this, "已解压 " + done + " 个文件");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Ui.notice(this,
+                        "解压失败：" + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void selectionMoreMenu(View anchor) {
+        if (external) {
+            List<Doc> docs = selectedDocs();
+            if (docs.isEmpty()) return;
+            List<Ui.MenuItem> items = new ArrayList<>();
+            if (docs.size() == 1) {
+                Doc d = docs.get(0);
+                items.add(new Ui.MenuItem(
+                        d.isDir ? R.drawable.ic_folder : R.drawable.ic_open,
+                        d.isDir ? "进入文件夹" : "打开", () -> {
+                            clearSelection();
+                            onExternalClick(d);
+                        }));
+                if (d.isDir) {
+                    items.add(new Ui.MenuItem(R.drawable.ic_plus,
+                            "在此新建文件",
+                            () -> promptCreateExternal(d.documentId, false)));
+                    items.add(new Ui.MenuItem(R.drawable.ic_folder,
+                            "在此新建文件夹",
+                            () -> promptCreateExternal(d.documentId, true)));
+                    items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                            () -> {
+                                boolean added = addExtBookmark(this, d.name,
+                                        treeUriStr, d.documentId, projectName);
+                                Ui.notice(this,
+                                        added ? "已加入书签" : "已在书签中");
+                            }));
+                    if (hasClipboard()) {
+                        items.add(new Ui.MenuItem(R.drawable.ic_paste,
+                                "粘贴到此", () -> pasteExternal(d.documentId)));
+                    }
+                }
+                items.add(new Ui.MenuItem(R.drawable.ic_edit, "重命名",
+                        () -> promptRenameExternal(d)));
+            }
+            items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制", () -> {
+                clipDocs = docs;
+                clipDocsCut = false;
+                clipDocsTree = treeUriStr;
+                clearSelection();
+                refresh();
+                Ui.notice(this, "已复制 " + docs.size() + " 项");
+            }));
+            items.add(new Ui.MenuItem(R.drawable.ic_cut, "剪切", () -> {
+                clipDocs = docs;
+                clipDocsCut = true;
+                clipDocsTree = treeUriStr;
+                clearSelection();
+                refresh();
+                Ui.notice(this, "已剪切 " + docs.size() + " 项");
+            }));
+            items.add(new Ui.MenuItem(R.drawable.ic_package, "压缩",
+                    this::compressSelected));
+            items.add(new Ui.MenuItem(R.drawable.ic_package, "解压",
+                    this::unzipSelected));
+            items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
+                    () -> confirmDeleteExternal(docs)));
+            Ui.showMenu(this, anchor,
+                    docs.size() == 1 ? docs.get(0).name
+                            : "已选 " + docs.size() + " 项", items, false);
+            return;
+        }
+        List<File> files = selectedFiles();
+        if (files.isEmpty()) return;
+        List<Ui.MenuItem> items = new ArrayList<>();
+        if (files.size() == 1) {
+            File f = files.get(0);
+            items.add(new Ui.MenuItem(
+                    f.isDirectory() ? R.drawable.ic_folder
+                            : R.drawable.ic_open,
+                    f.isDirectory() ? "进入文件夹" : "打开", () -> {
+                        clearSelection();
+                        onInternalClick(f);
+                    }));
+            if (f.isDirectory()) {
+                items.add(new Ui.MenuItem(R.drawable.ic_plus, "在此新建文件",
+                        () -> promptCreateInternal(f, false)));
+                items.add(new Ui.MenuItem(R.drawable.ic_folder,
+                        "在此新建文件夹",
+                        () -> promptCreateInternal(f, true)));
+                items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                        () -> {
+                            String p = f.getAbsolutePath();
+                            if (prefs.bookmarks().contains(p)) {
+                                Ui.notice(this, "已在书签中");
+                            } else {
+                                prefs.addBookmark(p);
+                                Ui.notice(this, "已加入书签");
+                            }
+                        }));
+                if (hasClipboard()) {
+                    items.add(new Ui.MenuItem(R.drawable.ic_paste, "粘贴到此",
+                            () -> pasteInternal(f)));
+                }
+            }
+            items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制路径",
+                    () -> copyText(f.getAbsolutePath())));
+            items.add(new Ui.MenuItem(R.drawable.ic_edit, "重命名",
+                    () -> promptRenameInternal(f)));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制", () -> {
+            writeFmClipboard(this, files, false);
+            clearSelection();
+            refresh();
+            Ui.notice(this, "已复制 " + files.size() + " 项");
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_cut, "剪切", () -> {
+            writeFmClipboard(this, files, true);
+            clearSelection();
+            refresh();
+            Ui.notice(this, "已剪切 " + files.size() + " 项");
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_package, "压缩",
+                this::compressSelected));
+        items.add(new Ui.MenuItem(R.drawable.ic_package, "解压",
+                this::unzipSelected));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
+                () -> confirmDeleteInternal(files)));
+        Ui.showMenu(this, anchor,
+                files.size() == 1 ? files.get(0).getName()
+                        : "已选 " + files.size() + " 项", items, false);
+    }
+
+    private void confirmDeleteInternal(List<File> files) {
+        Ui.showDialog(this, "删除 " + files.size() + " 项？",
+                "文件和文件夹及里面全部内容都会删除，不可恢复。",
+                null, new String[]{"取消", "删除"},
+                new boolean[]{false, true},
+                new Ui.DialogButton[]{null, () -> {
+                    boolean ok = true;
+                    for (File f : files) {
+                        if (!Io.deleteRecursive(f)) ok = false;
+                        prefs.removeRecent(f.getAbsolutePath());
+                    }
+                    clearSelection();
+                    refresh();
+                    Ui.notice(this, ok ? "已删除" : "部分删除失败");
+                }});
+    }
+
+    private void confirmDeleteExternal(List<Doc> docs) {
+        Ui.showDialog(this, "删除 " + docs.size() + " 项？",
+                "文件和文件夹及里面全部内容都会删除，不可恢复。",
+                null, new String[]{"取消", "删除"},
+                new boolean[]{false, true},
+                new Ui.DialogButton[]{null, () -> {
+                    boolean ok = true;
+                    for (Doc d : docs) {
+                        try {
+                            if (!DocumentsContract.deleteDocument(
+                                    getContentResolver(), d.uri)) ok = false;
+                        } catch (Exception e) {
+                            ok = false;
+                        }
+                    }
+                    clearSelection();
+                    refresh();
+                    Ui.notice(this, ok ? "已删除" : "部分删除失败");
+                }});
+    }
+
+    // ---------- Create / rename / paste ----------
+
+    private void promptCreateInternal(File parent, boolean folder) {
+        Ui.showInputDialog(this, folder ? "新建文件夹" : "新建文件",
+                folder ? "文件夹名" : "文件名，如 helper.py（可带子目录/）",
+                folder ? "" : "helper.py", "创建", value -> {
+                    String raw = value != null ? value.trim() : "";
+                    if (raw.isEmpty()) return;
+                    File target = parent;
+                    for (String part : raw.split("/")) {
+                        if (part.trim().isEmpty()) continue;
+                        target = new File(target,
+                                Io.sanitizeName(part, "file"));
+                    }
+                    if (target.exists()) {
+                        Ui.notice(this, "已存在：" + target.getName());
+                        return;
+                    }
+                    try {
+                        if (folder) {
+                            if (!target.mkdirs()) {
+                                throw new IllegalStateException("创建失败");
+                            }
+                            clearSelection();
+                            query = "";
+                            if (parent.equals(dir)) {
+                                highlight = target.getAbsolutePath();
+                                refresh();
+                            } else {
+                                enterInternal(parent);
+                                highlight = target.getAbsolutePath();
+                                refresh();
+                            }
+                            Ui.notice(this, "已创建文件夹 " + target.getName());
+                        } else {
+                            Io.write(target, target.getName().endsWith(".py")
+                                    ? "# " + target.getName() + "\n" : "");
+                            File p = target.getParentFile();
+                            if (p != null) dir = p;
+                            external = false;
+                            highlight = target.getAbsolutePath();
+                            clearSelection();
+                            saveScroll();
+                            syncState();
+                            Intent out = new Intent();
+                            putStateExtras(out);
+                            out.putExtra("action", "openProjectPath");
+                            out.putExtra("path", target.getAbsolutePath());
+                            out.putExtra("projectDir",
+                                    p != null ? p.getAbsolutePath() : "");
+                            resultLocked = true;
+                            setResult(RESULT_OK, out);
+                            finish();
+                        }
+                    } catch (Exception e) {
+                        Ui.notice(this, "创建失败：" + e.getMessage());
+                    }
+                });
+    }
+
+    private void promptCreateExternal(String parentDocId, boolean folder) {
+        Ui.showInputDialog(this, folder ? "新建文件夹" : "新建文件",
+                folder ? "文件夹名" : "文件名，如 helper.py",
+                folder ? "" : "helper.py", "创建", value -> {
+                    String raw = value != null ? value.trim() : "";
+                    if (raw.isEmpty() || raw.equals(".")
+                            || raw.equals("..")) {
+                        Ui.notice(this, "名字不合法");
+                        return;
+                    }
+                    String name = Io.sanitizeName(raw, "helper.py");
+                    try {
+                        Uri parentUri = DocumentsContract
+                                .buildDocumentUriUsingTree(
+                                        Uri.parse(treeUriStr), parentDocId);
+                        Uri created = DocumentsContract.createDocument(
+                                getContentResolver(), parentUri,
+                                folder ? DocumentsContract.Document
+                                        .MIME_TYPE_DIR
+                                        : mimeForName(name), name);
+                        if (created == null) {
+                            throw new IllegalStateException("创建失败");
+                        }
+                        if (folder) {
+                            clearSelection();
+                            refresh();
+                            Ui.notice(this, "已创建文件夹 " + name);
+                        } else {
+                            highlight = created.toString();
+                            clearSelection();
+                            saveScroll();
+                            syncState();
+                            Intent out = new Intent();
+                            putStateExtras(out);
+                            out.putExtra("action", "openProjectFile");
+                            out.putExtra("treeUri", treeUriStr);
+                            out.putExtra("uri", created.toString());
+                            out.putExtra("name", name);
+                            out.putExtra("projectName", projectName);
+                            resultLocked = true;
+                            setResult(RESULT_OK, out);
+                            finish();
+                        }
+                    } catch (Exception e) {
+                        Ui.notice(this, "创建失败：" + e.getMessage());
+                    }
+                });
+    }
+
+    private void promptRenameInternal(File f) {
+        Ui.showInputDialog(this, "重命名", "新名字", f.getName(), "重命名",
+                value -> {
+                    String name = Io.sanitizeName(
+                            value != null ? value.trim() : "", f.getName());
+                    if (name.equals(f.getName())) return;
+                    File target = new File(f.getParentFile(), name);
+                    if (target.exists()) {
+                        Ui.notice(this, "已存在：" + name);
+                        return;
+                    }
+                    if (!f.renameTo(target)) {
+                        Ui.notice(this, "重命名失败");
+                        return;
+                    }
+                    if (highlight.equals(f.getAbsolutePath())) {
+                        highlight = target.getAbsolutePath();
+                    }
+                    clearSelection();
+                    refresh();
+                    Ui.notice(this, "已重命名为 " + name);
+                });
+    }
+
+    private void promptRenameExternal(Doc d) {
+        Ui.showInputDialog(this, "重命名", "新名字", d.name, "重命名",
+                value -> {
+                    String name = Io.sanitizeName(
+                            value != null ? value.trim() : "", d.name);
+                    if (name.equals(d.name)) return;
+                    try {
+                        Uri renamed = DocumentsContract.renameDocument(
+                                getContentResolver(), d.uri, name);
+                        if (renamed == null) {
+                            Ui.notice(this, "重命名失败");
+                            return;
+                        }
+                        clearSelection();
+                        refresh();
+                        Ui.notice(this, "已重命名为 " + name);
+                    } catch (Exception e) {
+                        Ui.notice(this, "重命名失败：" + e.getMessage());
+                    }
+                });
+    }
+
+    private void pasteHere() {
+        if (external) pasteExternal(currentDocId());
+        else pasteInternal(dir);
+    }
+
+    private void pasteInternal(File destDir) {
+        List<File> sources = readFmClipboard(this);
+        boolean cut = fmClipboardCut(this);
+        if (sources.isEmpty()) {
+            Ui.notice(this, "剪贴板是空的");
+            return;
+        }
+        Ui.notice(this, "正在粘贴…");
+        new Thread(() -> {
+            try {
+                File last = null;
+                for (File src : sources) {
+                    String srcCanon = src.getCanonicalPath();
+                    String destCanon = destDir.getCanonicalPath();
+                    if (src.isDirectory() && (destCanon.equals(srcCanon)
+                            || destCanon.startsWith(
+                                    srcCanon + File.separator))) {
+                        throw new IllegalStateException(
+                                "不能粘贴到自己或自己的子目录");
+                    }
+                    File target = uniqueChild(destDir, src.getName());
+                    copyRecursive(src, target, new HashSet<>());
+                    last = target;
+                    if (cut && !Io.deleteRecursive(src)) {
+                        throw new IllegalStateException(
+                                "已复制，但原文件删除失败");
+                    }
+                }
+                if (cut) writeFmClipboard(this, null, false);
+                final File hl = last;
+                runOnUiThread(() -> {
+                    clearSelection();
+                    if (hl != null && destDir.equals(dir)) {
+                        highlight = hl.getAbsolutePath();
+                    }
+                    refresh();
+                    Ui.notice(this, "已粘贴 " + sources.size() + " 项");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Ui.notice(this,
+                        "粘贴失败：" + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void copyRecursive(File src, File target,
+                               Set<String> visitedDirs) throws Exception {
+        if (src.isDirectory()) {
+            if (!visitedDirs.add(src.getCanonicalPath())) {
+                throw new IllegalStateException(
+                        "文件夹含循环链接：" + src.getName());
+            }
+            if (!target.mkdirs() && !target.isDirectory()) {
+                throw new IllegalStateException("创建文件夹失败");
+            }
+            File[] kids = src.listFiles();
+            if (kids == null) {
+                throw new IllegalStateException(
+                        "无法读取文件夹：" + src.getName());
+            }
+            for (File kid : new ArrayList<>(Arrays.asList(kids))) {
+                copyRecursive(kid, new File(target, kid.getName()),
+                        visitedDirs);
+            }
+        } else {
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = new FileOutputStream(target)) {
+                byte[] buf = new byte[65536];
+                int len;
+                while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+            }
+        }
+    }
+
+    private void pasteExternal(String destDocId) {
+        if (clipDocs == null || clipDocs.isEmpty()) return;
+        List<Doc> sources = new ArrayList<>(clipDocs);
+        boolean cut = clipDocsCut;
+        String tree = treeUriStr;
+        Ui.notice(this, "正在粘贴…");
+        new Thread(() -> {
+            try {
+                for (Doc src : sources) {
+                    if (src.isDir && (destDocId.equals(src.documentId)
+                            || destDocId.startsWith(src.documentId + "/"))) {
+                        throw new IllegalStateException(
+                                "不能粘贴到自己或自己的子目录");
+                    }
+                    copyExternalDoc(src, destDocId, tree, new HashSet<>());
+                    if (cut && !DocumentsContract.deleteDocument(
+                            getContentResolver(), src.uri)) {
+                        throw new IllegalStateException(
+                                "已复制，但原文件删除失败");
+                    }
+                }
+                if (cut) {
+                    clipDocs = null;
+                    clipDocsCut = false;
+                }
+                runOnUiThread(() -> {
+                    clearSelection();
+                    refresh();
+                    Ui.notice(this, "已粘贴 " + sources.size() + " 项");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Ui.notice(this,
+                        "粘贴失败：" + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void copyExternalDoc(Doc src, String parentDocId, String tree,
+                                 Set<String> visitedDirs) throws Exception {
+        Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(
+                Uri.parse(tree), parentDocId);
+        String mime = src.isDir
+                ? DocumentsContract.Document.MIME_TYPE_DIR
+                : src.mime != null && !src.mime.isEmpty() ? src.mime
+                : mimeForName(src.name);
+        Uri created = DocumentsContract.createDocument(
+                getContentResolver(), parentUri, mime, src.name);
+        if (created == null) throw new IllegalStateException("创建失败");
+        try {
+            if (src.isDir) {
+                if (!visitedDirs.add(src.documentId)) {
+                    throw new IllegalStateException(
+                            "文件夹含循环链接：" + src.name);
+                }
+                String newId = DocumentsContract.getDocumentId(created);
+                for (Doc kid : listChildrenOfStrict(this, Uri.parse(tree),
+                        src.documentId)) {
+                    copyExternalDoc(kid, newId, tree, visitedDirs);
+                }
+            } else {
+                try (InputStream in = getContentResolver()
+                             .openInputStream(src.uri);
+                     OutputStream out = getContentResolver()
+                             .openOutputStream(created)) {
+                    if (in == null || out == null) {
+                        throw new IllegalStateException(
+                                "无法打开文件：" + src.name);
+                    }
+                    byte[] buf = new byte[65536];
+                    int len;
+                    while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+                }
+            }
+        } catch (Exception e) {
+            try {
+                DocumentsContract.deleteDocument(getContentResolver(),
+                        created);
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
+    }
+
+    // ---------- All-files access / system pickers ----------
+
+    private boolean needsAllFilesAccess(File target) {
         if (android.os.Build.VERSION.SDK_INT < 30) return false;
         if (Environment.isExternalStorageManager()) return false;
-        String path = dir.getAbsolutePath();
-        String own = getFilesDir().getAbsolutePath();
-        String cache = getCacheDir().getAbsolutePath();
-        return !path.startsWith(own) && !path.startsWith(cache);
+        String path = target.getAbsolutePath();
+        return !path.startsWith(getFilesDir().getAbsolutePath())
+                && !path.startsWith(getCacheDir().getAbsolutePath());
     }
 
     private void requestAllFilesAccess() {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             try {
-                Intent intent = new Intent(
-                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                Intent intent = new Intent(android.provider.Settings
+                        .ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
                 intent.setData(Uri.parse("package:" + getPackageName()));
                 startActivity(intent);
-                Ui.notice(this, "授权后回来点内部存储");
+                Ui.notice(this, "授权后回来即可看到全部文件");
                 return;
             } catch (Exception ignored) {
             }
         }
         Ui.notice(this, "无法浏览内部存储，可用系统选择文件");
     }
-
-    private void browse(File dir) {
-        browseDir = dir;
-        rememberPath(dir);
-        titleView.setText(dir.getName().isEmpty() ? "文件管理器" : dir.getName());
-        subtitleView.setText(dir.getAbsolutePath());
-        renderBrowse();
-    }
-
-    private void renderBrowse() {
-        if (browseDir == null) return;
-        list.removeAllViews();
-        File parent = browseDir.getParentFile();
-        if (parent != null && parent.canRead()) {
-            list.addView(Ui.listRowNoChevron(this, R.drawable.ic_back, "上一级",
-                    parent.getAbsolutePath(), () -> browse(parent), null));
-        }
-        if (needsAllFilesAccess(browseDir)) {
-            list.addView(Ui.listRow(this, R.drawable.ic_lock,
-                    "授权「所有文件访问」显示 .py 文件",
-                    "未授权时系统只显示文件夹，.py 等文件会被隐藏",
-                    this::requestAllFilesAccess, null));
-        }
-        File[] children = browseDir.listFiles();
-        List<File> dirs = new ArrayList<>();
-        List<File> files = new ArrayList<>();
-        if (children != null) {
-            for (File child : children) {
-                if (child.getName().startsWith(".")) continue;
-                if (child.isDirectory()) dirs.add(child);
-                else files.add(child);
-            }
-        }
-        java.util.Comparator<File> byName = (a, b) ->
-                a.getName().compareToIgnoreCase(b.getName());
-        dirs.sort(byName);
-        files.sort((a, b) -> {
-            boolean ap = a.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".py");
-            boolean bp = b.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".py");
-            if (ap != bp) return ap ? -1 : 1;
-            return byName.compare(a, b);
-        });
-        if (dirs.isEmpty() && files.isEmpty()) {
-            list.addView(Ui.emptyState(this, R.drawable.ic_folder,
-                    "这个文件夹是空的",
-"换个文件夹看看"));
-        }
-        for (File dir : dirs) {
-            list.addView(Ui.listRow(this, R.drawable.ic_folder, dir.getName(),
-                    "文件夹", () -> browse(dir), null));
-        }
-        for (File file : files) {
-            boolean isPy = file.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".py");
-            String sub = (isPy ? "Python 文件 · " : "")
-                    + formatSize(file.length());
-            View row = Ui.listRow(this,
-                    isPy ? R.drawable.ic_code : R.drawable.ic_file,
-                    file.getName(), sub,
-                    () -> {
-                        rememberPath(file.getParentFile());
-                        returnProjectPath(file);
-                    }, null);
-            list.addView(row);
-        }
-        Ui.enterChildren(list, 10);
-    }
-
-    private static String formatSize(long bytes) {
-        if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return (bytes / 1024) + " KB";
-        return String.format(java.util.Locale.US, "%.1f MB",
-                bytes / 1024f / 1024f);
-    }
-
-
-    private void externalMenu(Prefs.ExternalProject e) {
-        Ui.showMenu(this, null, e.name, Arrays.asList(
-                new Ui.MenuItem(R.drawable.ic_open, "打开项目",
-                        () -> returnTree(Uri.parse(e.treeUri), e.name)),
-                new Ui.MenuItem(R.drawable.ic_trash, "移除记录", true,
-                        () -> confirmRemoveExternal(e))
-        ), false);
-    }
-
-    private void confirmRemoveExternal(Prefs.ExternalProject e) {
-        Ui.showDialog(this, "移除「" + e.name + "」？",
-                "只移除 PyNova 里的项目记录，不会删除文件夹和里面的任何文件。",
-                null,
-                new String[]{"取消", "移除"},
-                new boolean[]{false, true},
-                new Ui.DialogButton[]{null, () -> {
-                    prefs.removeExternalProject(e.treeUri);
-                    showDirectory();
-                }});
-    }
-
-    // ---------- Pickers / results ----------
 
     private void pickTree() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
@@ -526,7 +2629,6 @@ public class DirectoryActivity extends Activity {
     private void pickFile() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        // No MIME filter: document providers label .py differently.
         intent.setType("*/*");
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -538,41 +2640,6 @@ public class DirectoryActivity extends Activity {
         }
     }
 
-    private void returnSingleFile(Uri uri, String name) {
-        Intent out = new Intent();
-        out.putExtra("action", "openUri");
-        out.putExtra("uri", uri.toString());
-        out.putExtra("name", name);
-        String proj = inferredProjectName(uri);
-        if (proj != null) out.putExtra("projectName", proj);
-        setResult(RESULT_OK, out);
-        finish();
-    }
-
-    private void returnProjectFile(Uri treeUri, Uri fileUri, String name) {
-        String projName = treeDisplayName(this, treeUri);
-        prefs.addExternalProject(projName, treeUri.toString());
-        Intent out = new Intent();
-        out.putExtra("action", "openProjectFile");
-        out.putExtra("treeUri", treeUri.toString());
-        out.putExtra("uri", fileUri.toString());
-        out.putExtra("name", name);
-        out.putExtra("projectName", projName);
-        setResult(RESULT_OK, out);
-        finish();
-    }
-
-    private void returnProjectPath(File f) {
-        Intent data = new Intent();
-        data.putExtra("action", "openProjectPath");
-        data.putExtra("path", f.getAbsolutePath());
-        File parent = f.getParentFile();
-        data.putExtra("projectDir",
-                parent != null ? parent.getAbsolutePath() : "");
-        setResult(RESULT_OK, data);
-        finish();
-    }
-
     private void takePersistable(Uri uri) {
         try {
             getContentResolver().takePersistableUriPermission(uri,
@@ -582,93 +2649,87 @@ public class DirectoryActivity extends Activity {
             try {
                 getContentResolver().takePersistableUriPermission(uri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (Exception ignored2) {}
+            } catch (Exception ignored2) {
+            }
         }
     }
 
-    private void returnTree(Uri treeUri, String name) {
-        Intent data = new Intent();
-        data.putExtra("action", "openTree");
-        data.putExtra("treeUri", treeUri.toString());
-        data.putExtra("name", name);
-        setResult(RESULT_OK, data);
-        finish();
-    }
-
-    private void returnPath(String action, File f) {
-        Intent data = new Intent();
-        data.putExtra("action", action);
-        data.putExtra("path", f.getAbsolutePath());
-        setResult(RESULT_OK, data);
-        finish();
-    }
-
     private String queryDisplayName(Uri uri) {
-        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+        try (Cursor c = getContentResolver().query(uri, null, null, null,
+                null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0 && c.getString(idx) != null) return c.getString(idx);
+                if (idx >= 0 && c.getString(idx) != null) {
+                    return c.getString(idx);
+                }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
         return "外部文件.py";
     }
 
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null) return;
         if (requestCode == REQ_TREE) {
-            Uri treeUri = data.getData();
-            if (treeUri == null) return;
-            takePersistable(treeUri);
-            String name = treeDisplayName(this, treeUri);
-            prefs.addExternalProject(name, treeUri.toString());
-            returnTree(treeUri, name);
+            Uri tree = data.getData();
+            if (tree == null) return;
+            takePersistable(tree);
+            String name = treeDisplayName(this, tree);
+            prefs.addExternalProject(name, tree.toString());
+            // Opening a folder = entering it; its children are the
+            // project. No separate project page, no tab dump.
+            enterExternal(tree.toString(), name, null, null);
         } else if (requestCode == REQ_FILE) {
             Uri uri = data.getData();
             if (uri == null) return;
             takePersistable(uri);
             String name = queryDisplayName(uri);
             Uri covering = coveringTreeGrant(this, uri);
+            Intent out = new Intent();
+            putStateExtras(out);
             if (covering != null) {
-                returnProjectFile(covering, uri, name);
-                return;
+                String proj = treeDisplayName(this, covering);
+                prefs.addExternalProject(proj, covering.toString());
+                out.putExtra("action", "openProjectFile");
+                out.putExtra("treeUri", covering.toString());
+                out.putExtra("uri", uri.toString());
+                out.putExtra("name", name);
+                out.putExtra("projectName", proj);
+            } else {
+                File real = realPathFor(uri);
+                if (real != null) {
+                    out.putExtra("action", "openProjectPath");
+                    out.putExtra("path", real.getAbsolutePath());
+                    File parent = real.getParentFile();
+                    out.putExtra("projectDir",
+                            parent != null ? parent.getAbsolutePath() : "");
+                } else {
+                    out.putExtra("action", "openUri");
+                    out.putExtra("uri", uri.toString());
+                    out.putExtra("name", name);
+                    String proj = inferredProjectName(uri);
+                    if (proj != null) out.putExtra("projectName", proj);
+                }
             }
-            java.io.File real = realPathFor(uri);
-            if (real != null) {
-                returnProjectPath(real);
-                return;
-            }
-            // No folder grant and no readable path: open the file
-            // directly, project name inferred. Never a second picker.
-            returnSingleFile(uri, name);
-        } else if (requestCode == REQ_PROJECTS) {
-            // Forward the ProjectsActivity result protocol unchanged.
-            setResult(RESULT_OK, data);
+            resultLocked = true;
+            setResult(RESULT_OK, out);
             finish();
         }
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (browseDir != null) {
-            File parent = browseDir.getParentFile();
-            if (parent != null && parent.canRead()
-                    && !"/storage/emulated".equals(browseDir.getAbsolutePath())) {
-                browse(parent);
-                return;
-            }
-            showDirectory();
-            return;
-        }
-        super.onBackPressed();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         Ui.recreateIfThemeStale(this);
-        if (browseDir != null) renderBrowse();
-        else if (list != null && list.getChildCount() > 0) showDirectory();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        saveScroll();
+        syncState();
     }
 }

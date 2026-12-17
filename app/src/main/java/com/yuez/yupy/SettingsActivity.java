@@ -225,6 +225,7 @@ public class SettingsActivity extends Activity {
     }
 
     private void buildEditor(LinearLayout list) {
+        list.addView(section("编辑", true));
         LinearLayout editorGroup = group();
         editorGroup.addView(seekRow(R.drawable.ic_edit, "字号", "编辑器代码大小",
                 12, 22, Math.round(prefs.fontSize()), v -> prefs.setFontSize(v)));
@@ -237,10 +238,15 @@ public class SettingsActivity extends Activity {
         editorGroup.addView(insetDivider());
         editorGroup.addView(switchRow(R.drawable.ic_bulb, "启用自动补全", "输入时预测候选，点选插入",
                 prefs.completion(), prefs::setCompletion));
+        editorGroup.addView(insetDivider());
+        editorGroup.addView(valueRow(R.drawable.ic_keyboard, "底栏快捷键",
+                "短按/长按功能、插入文本、拖动排序", "",
+                v -> startActivity(new Intent(this, SymbolBarActivity.class))));
         list.addView(editorGroup);
     }
 
     private void buildAnalysis(LinearLayout list) {
+        list.addView(section("提示级别", true));
         LinearLayout analysisGroup = group();
         analysisGroup.addView(switchRow(R.drawable.ic_close, "显示致命错误", "括号/字符串未闭合，红色波浪线",
                 prefs.analysis(Analyzer.FATAL), v -> prefs.setAnalysis(Analyzer.FATAL, v)));
@@ -319,6 +325,7 @@ public class SettingsActivity extends Activity {
     }
 
     private void buildSystem(LinearLayout list) {
+        list.addView(section("终端与装包", true));
         LinearLayout sysGroup = group();
         sysGroup.addView(seekRow(R.drawable.ic_terminal, "终端字号", "终端与控制台输出",
                 11, 20, Math.round(prefs.termFontSize()), v -> prefs.setTermFontSize(v)));
@@ -368,6 +375,7 @@ public class SettingsActivity extends Activity {
      * model rows are gone; AiStore migrates the legacy config).
      */
     private void buildAi(LinearLayout list) {
+        list.addView(section("AI", true));
         String summary = "未设置";
         try {
             AiStore store = new AiStore(this);

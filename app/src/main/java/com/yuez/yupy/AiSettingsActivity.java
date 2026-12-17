@@ -147,6 +147,7 @@ public class AiSettingsActivity extends Activity {
             case "providers":
             case "assistants":
             case "mcp":
+            case "prefs":
             case "permissions":
             case "toollog":
                 show("home", "");
@@ -261,6 +262,11 @@ public class AiSettingsActivity extends Activity {
                 subtitleView.setText("开关控制是否提供给模型");
                 buildBuiltinTools();
                 break;
+            case "prefs":
+                titleView.setText("偏好设置");
+                subtitleView.setText("外观、联网、上下文与通知");
+                buildPrefs();
+                break;
             case "permissions":
                 titleView.setText("工具权限");
                 subtitleView.setText("AI 内置工具能做到哪一步，由你决定");
@@ -343,7 +349,13 @@ public class AiSettingsActivity extends Activity {
                 logCount == 0 ? "暂无记录" : logCount + " 条记录",
                 () -> show("toollog", "")));
 
-        // Grouped preferences (all switches really take effect)
+        list.addView(entryRow(R.drawable.ic_gear, "偏好设置",
+                "颜色模式、联网搜索、上下文压缩、通知",
+                () -> show("prefs", "")));
+        list.addView(spacerH(24));
+    }
+
+    private void buildPrefs() {
         Prefs prefs = new Prefs(this);
         list.addView(sectionHeader("颜色模式", null, null));
         LinearLayout colorGroup = group();
@@ -400,13 +412,7 @@ public class AiSettingsActivity extends Activity {
 
         list.addView(sectionHeader("常规", null, null));
         LinearLayout generalGroup = group();
-        int keep = store.contextKeepRecent();
-        generalGroup.addView(permissionRow("压缩上下文",
-                "发送保留最近消息数，完整记录仍在本机",
-                new String[]{"10 条", "20 条", "50 条", "不限"},
-                keep == 10 ? 0 : keep == 50 ? 2 : keep == 0 ? 3 : 1,
-                idx -> store.setContextKeepRecent(
-                        new int[]{10, 20, 50, 0}[idx])));
+        generalGroup.addView(contextStepperRow());
         list.addView(generalGroup);
 
         list.addView(sectionHeader("界面偏好", null, null));
@@ -436,7 +442,7 @@ public class AiSettingsActivity extends Activity {
         np.leftMargin = Ui.dp(this, 4);
         np.rightMargin = Ui.dp(this, 4);
         list.addView(note, np);
-        TextView openChat = Ui.button(this, "打开 AI 聊天", false);
+        TextView openChat = flatButton( "打开 AI 聊天", false);
         openChat.setOnClickListener(v ->
                 startActivity(new Intent(this, AiActivity.class)));
         LinearLayout.LayoutParams cp = matchWrap();
@@ -613,7 +619,7 @@ public class AiSettingsActivity extends Activity {
             JSONObject entry = logs.optJSONObject(i);
             if (entry == null) continue;
             LinearLayout box = Ui.col(this);
-            box.setBackground(Ui.flatBg(this));
+            box.setBackground(null);
             box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
             LinearLayout head = Ui.row(this);
             TextView tool = Ui.text(this, safe(entry.optString("tool", "")),
@@ -716,7 +722,7 @@ public class AiSettingsActivity extends Activity {
 
     private void addPickerMoreButton(int rendered, int totalModels) {
         if (rendered >= totalModels) return;
-        TextView more = Ui.button(this,
+        TextView more = flatButton(
                 "显示更多模型（已显示 " + rendered + " / " + totalModels + "）",
                 false);
         more.setOnClickListener(v -> {
@@ -732,7 +738,7 @@ public class AiSettingsActivity extends Activity {
     private View modelRow(String model, boolean isDefault, Runnable click,
                           Runnable delete) {
         LinearLayout box = Ui.row(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
@@ -828,6 +834,85 @@ public class AiSettingsActivity extends Activity {
         return tag;
     }
 
+    /** Flat text button (no filled card): primary = blue bold. */
+    private TextView flatButton(String label, boolean primary) {
+        TextView b = Ui.text(this, label, 14,
+                primary ? Ui.BLUE_DARK : Ui.TEXT, primary);
+        b.setGravity(android.view.Gravity.CENTER);
+        b.setMinHeight(Ui.dp(this, 40));
+        b.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                Ui.dp(this, 12), Ui.dp(this, 8));
+        b.setClickable(true);
+        Ui.addRipple(b, 8);
+        return b;
+    }
+
+    /** 压缩对话历史：附加说明 + 保留最近消息数步进器。 */
+    private View contextStepperRow() {
+        LinearLayout col = Ui.col(this);
+        col.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        col.addView(Ui.text(this, "压缩对话历史", 14, Ui.TEXT, true));
+        TextView sub = Ui.text(this,
+                "附加说明：只影响发送给模型的上下文，完整记录仍在本机；"
+                        + "不限则发送全部历史。",
+                12, Ui.MUTED, false);
+        sub.setLineSpacing(0, 1.35f);
+        LinearLayout.LayoutParams subP = matchWrap();
+        subP.topMargin = Ui.dp(this, 2);
+        col.addView(sub, subP);
+        final int[] steps = {2, 5, 10, 20, 30, 50, 80, 100, 0};
+        final int[] idx = {steps.length - 1};
+        int current = store.contextKeepRecent();
+        for (int i = 0; i < steps.length; i++) {
+            if (steps[i] == current) idx[0] = i;
+        }
+        LinearLayout row = Ui.row(this);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rp = matchWrap();
+        rp.topMargin = Ui.dp(this, 8);
+        row.setLayoutParams(rp);
+        row.addView(Ui.text(this, "保留最近消息数", 14, Ui.TEXT, false),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView minus = Ui.text(this, "−", 20, Ui.BLUE_DARK, true);
+        minus.setGravity(android.view.Gravity.CENTER);
+        minus.setMinWidth(Ui.dp(this, 44));
+        minus.setMinHeight(Ui.dp(this, 44));
+        minus.setClickable(true);
+        Ui.addRipple(minus, 8);
+        TextView value = Ui.text(this, "", 14, Ui.TEXT, true);
+        value.setGravity(android.view.Gravity.CENTER);
+        value.setMinWidth(Ui.dp(this, 64));
+        TextView plus = Ui.text(this, "＋", 18, Ui.BLUE_DARK, true);
+        plus.setGravity(android.view.Gravity.CENTER);
+        plus.setMinWidth(Ui.dp(this, 44));
+        plus.setMinHeight(Ui.dp(this, 44));
+        plus.setClickable(true);
+        Ui.addRipple(plus, 8);
+        Runnable update = () -> {
+            int v = steps[idx[0]];
+            value.setText(v == 0 ? "不限" : v + " 条");
+            minus.setTextColor(idx[0] == 0 ? Ui.FAINT : Ui.BLUE_DARK);
+            plus.setTextColor(idx[0] == steps.length - 1
+                    ? Ui.FAINT : Ui.BLUE_DARK);
+        };
+        minus.setOnClickListener(v -> {
+            if (idx[0] > 0) idx[0]--;
+            store.setContextKeepRecent(steps[idx[0]]);
+            update.run();
+        });
+        plus.setOnClickListener(v -> {
+            if (idx[0] < steps.length - 1) idx[0]++;
+            store.setContextKeepRecent(steps[idx[0]]);
+            update.run();
+        });
+        update.run();
+        row.addView(minus);
+        row.addView(value);
+        row.addView(plus);
+        col.addView(row);
+        return col;
+    }
+
     private View entryRow(int iconRes, String title, String subtitle, Runnable click) {
         return Ui.listRow(this, iconRes, title, subtitle, click, null);
     }
@@ -883,7 +968,7 @@ public class AiSettingsActivity extends Activity {
     }
 
     private TextView dangerButton(String label) {
-        TextView b = Ui.button(this, label, false);
+        TextView b = flatButton( label, false);
         b.setBackground(Ui.bg(Ui.RED_SOFT, 10, this));
         b.setTextColor(Ui.RED);
         return b;
@@ -940,7 +1025,7 @@ public class AiSettingsActivity extends Activity {
 
     private View providerRow(Provider p) {
         LinearLayout box = Ui.row(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
@@ -1071,7 +1156,7 @@ public class AiSettingsActivity extends Activity {
 
         // Tab pills: 配置 / 模型 / 高级设置
         LinearLayout tabBar = Ui.row(this);
-        tabBar.setBackground(Ui.flatBg(this));
+        tabBar.setBackground(null);
         tabBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         String[] tabNames = {"配置", "模型", "高级设置"};
@@ -1286,12 +1371,12 @@ public class AiSettingsActivity extends Activity {
         balanceGroup.addView(balanceView, bp);
         pageView.addView(balanceGroup);
 
-        TextView save = Ui.button(this, "保存供应商", true);
+        TextView save = flatButton( "保存供应商", true);
         save.setOnClickListener(v -> {
             if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
         });
         pageView.addView(save, matchWrap());
-        TextView test = Ui.button(this, "测试连接", false);
+        TextView test = flatButton( "测试连接", false);
         test.setOnClickListener(v -> testProvider());
         LinearLayout.LayoutParams tp = matchWrap();
         tp.topMargin = Ui.dp(this, 12);
@@ -1397,7 +1482,7 @@ public class AiSettingsActivity extends Activity {
         modelListView = Ui.col(this);
         pageView.addView(modelListView, matchWrap());
         renderModelRows();
-        TextView add = Ui.button(this, "＋ 添加新模型", true);
+        TextView add = flatButton( "＋ 添加新模型", true);
         add.setOnClickListener(v -> showAddModelsSheet());
         LinearLayout.LayoutParams ap = matchWrap();
         ap.topMargin = Ui.dp(this, 4);
@@ -1450,7 +1535,7 @@ public class AiSettingsActivity extends Activity {
         fBody.setGravity(Gravity.TOP | Gravity.START);
         pageView.addView(box);
 
-        TextView save = Ui.button(this, "保存供应商", true);
+        TextView save = flatButton( "保存供应商", true);
         save.setOnClickListener(v -> {
             if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
         });
@@ -1574,7 +1659,7 @@ public class AiSettingsActivity extends Activity {
             modelListView.addView(modelDetailRow(model, isDefault));
         }
         if (shown < total) {
-            TextView more = Ui.button(this,
+            TextView more = flatButton(
                     "显示更多（剩余 " + (total - shown) + " 个）", false);
             more.setOnClickListener(v -> {
                 modelRowsShown += MODEL_PAGE_SIZE;
@@ -1589,7 +1674,7 @@ public class AiSettingsActivity extends Activity {
     private View modelDetailRow(String model, boolean isDefault) {
         AiStore.ModelConfig cfg = workingConfig(model);
         LinearLayout box = Ui.row(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
@@ -1723,7 +1808,7 @@ public class AiSettingsActivity extends Activity {
         searchRow.addView(search, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         searchRow.addView(Ui.spacer(this, 8, 1));
-        TextView refreshBtn = Ui.button(this, "刷新", false);
+        TextView refreshBtn = flatButton( "刷新", false);
         refreshBtn.setContentDescription("重新拉取最新模型列表");
         searchRow.addView(refreshBtn);
         content.addView(searchRow, matchWrap());
@@ -1844,7 +1929,7 @@ public class AiSettingsActivity extends Activity {
                 empty.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 24));
                 rows.addView(empty, matchWrap());
             } else if (matched > shown) {
-                TextView more = Ui.button(this,
+                TextView more = flatButton(
                         "显示更多（已显示 " + shown + " / " + matched + "）",
                         false);
                 more.setOnClickListener(v -> {
@@ -1967,7 +2052,7 @@ public class AiSettingsActivity extends Activity {
         EditText manual = Ui.input(this, "手动输入模型名", "");
         manualRow.addView(manual, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         manualRow.addView(Ui.spacer(this, 8, 1));
-        TextView manualAdd = Ui.button(this, "加入", false);
+        TextView manualAdd = flatButton( "加入", false);
         manualAdd.setOnClickListener(v -> {
             String model = manual.getText().toString().trim();
             if (model.isEmpty()) return;
@@ -1988,13 +2073,13 @@ public class AiSettingsActivity extends Activity {
         LinearLayout.LayoutParams brp = matchWrap();
         brp.topMargin = Ui.dp(this, 16);
         final android.app.Dialog[] dialogRef = new android.app.Dialog[1];
-        TextView cancel = Ui.button(this, "取消", false);
+        TextView cancel = flatButton( "取消", false);
         cancel.setOnClickListener(v -> {
             if (dialogRef[0] != null) dialogRef[0].dismiss();
         });
         btnRow.addView(cancel, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         btnRow.addView(Ui.spacer(this, 10, 1));
-        TextView confirm = Ui.button(this, "完成", true);
+        TextView confirm = flatButton( "完成", true);
         confirmRef[0] = confirm;
         confirm.setOnClickListener(v -> {
             if (!selected.isEmpty()) {
@@ -2099,7 +2184,7 @@ public class AiSettingsActivity extends Activity {
         content.addView(sub, sp);
 
         LinearLayout tabBar = Ui.row(this);
-        tabBar.setBackground(Ui.flatBg(this));
+        tabBar.setBackground(null);
         tabBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         String[] tabNames = {"基本设置", "高级设置", "内置工具"};
@@ -2266,13 +2351,13 @@ public class AiSettingsActivity extends Activity {
         LinearLayout.LayoutParams brp = matchWrap();
         brp.topMargin = Ui.dp(this, 16);
         final android.app.Dialog[] dialogRef = new android.app.Dialog[1];
-        TextView cancel = Ui.button(this, "取消", false);
+        TextView cancel = flatButton( "取消", false);
         cancel.setOnClickListener(v -> {
             if (dialogRef[0] != null) dialogRef[0].dismiss();
         });
         btnRow.addView(cancel, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         btnRow.addView(Ui.spacer(this, 10, 1));
-        TextView saveBtn = Ui.button(this, "保存", true);
+        TextView saveBtn = flatButton( "保存", true);
         saveBtn.setOnClickListener(v -> {
             String body = mBody.getText().toString().trim();
             if (!body.isEmpty() && !validJsonObject(body)) {
@@ -2562,7 +2647,7 @@ public class AiSettingsActivity extends Activity {
 
     private View assistantRow(Assistant a, boolean isCurrent) {
         LinearLayout box = Ui.row(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
@@ -2673,7 +2758,7 @@ public class AiSettingsActivity extends Activity {
         box.addView(aPrompt, matchWrap());
         list.addView(box);
 
-        TextView save = Ui.button(this, "保存助手", true);
+        TextView save = flatButton( "保存助手", true);
         save.setOnClickListener(v -> {
             if (saveAssistantForm()) {
                 Ui.notice(this, "已保存");
@@ -2686,7 +2771,7 @@ public class AiSettingsActivity extends Activity {
             boolean isCurrent = safe(editingAssistant.id)
                     .equals(safe(store.currentAssistantId()));
             if (!isCurrent) {
-                TextView setCurrent = Ui.button(this, "设为当前助手", false);
+                TextView setCurrent = flatButton( "设为当前助手", false);
                 setCurrent.setOnClickListener(v -> {
                     if (!saveAssistantForm()) return;
                     store.setCurrentAssistantId(editingAssistant.id);
@@ -2741,7 +2826,7 @@ public class AiSettingsActivity extends Activity {
     private void buildMcpList() {
         // Top capsule tabs: 全部 / 内置工具 / 外部服务器
         LinearLayout tabBar = Ui.row(this);
-        tabBar.setBackground(Ui.flatBg(this));
+        tabBar.setBackground(null);
         tabBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         String[] tabNames = {"全部", "内置工具", "外部服务器"};
@@ -2780,7 +2865,7 @@ public class AiSettingsActivity extends Activity {
                 for (McpServer s : servers) list.addView(mcpRow(s));
             }
         }
-        TextView add = Ui.button(this, "＋ 添加 MCP 服务器", true);
+        TextView add = flatButton( "＋ 添加 MCP 服务器", true);
         add.setOnClickListener(v -> show("mcpEdit", ""));
         LinearLayout.LayoutParams ap = matchWrap();
         ap.topMargin = Ui.dp(this, 4);
@@ -2796,7 +2881,7 @@ public class AiSettingsActivity extends Activity {
             if (store.builtinToolEnabled(tool[0])) enabled++;
         }
         LinearLayout box = Ui.row(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
@@ -2895,7 +2980,7 @@ public class AiSettingsActivity extends Activity {
 
     private View mcpRow(McpServer s) {
         LinearLayout box = Ui.row(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
@@ -3029,18 +3114,18 @@ public class AiSettingsActivity extends Activity {
         box.addView(authRow, matchWrap());
         list.addView(box);
 
-        TextView save = Ui.button(this, "保存服务器", true);
+        TextView save = flatButton( "保存服务器", true);
         save.setOnClickListener(v -> saveMcpWithConnectionCheck());
         list.addView(save, matchWrap());
 
         list.addView(sectionHeader("操作", null, null));
-        TextView test = Ui.button(this, "测试连接", false);
+        TextView test = flatButton( "测试连接", false);
         test.setOnClickListener(v -> {
             McpServer probe = mcpFromForm();
             if (probe != null) testMcp(probe);
         });
         list.addView(test, matchWrap());
-        TextView tools = Ui.button(this, "查看工具列表", false);
+        TextView tools = flatButton( "查看工具列表", false);
         tools.setOnClickListener(v -> {
             McpServer probe = mcpFromForm();
             if (probe != null) showMcpTools(probe);

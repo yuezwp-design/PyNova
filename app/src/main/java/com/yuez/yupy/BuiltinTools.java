@@ -106,9 +106,9 @@ public final class BuiltinTools {
             case "delete_snippet":
                 return AiStore.CAT_FILE;
             case "run_terminal_command":
-            case "run_current_file":
             case "run_python_code":
             case "run_python_file":
+            case "run_current_file":
                 return AiStore.CAT_TERMINAL;
             case "pip_install":
             case "pip_uninstall":
@@ -144,6 +144,8 @@ public final class BuiltinTools {
             case "get_settings":
             case "set_setting":
             case "open_page":
+            case "run_python_code":
+            case "run_python_file":
             case "run_current_file":
             case "add_snippet":
             case "delete_snippet":
@@ -357,7 +359,7 @@ public final class BuiltinTools {
             JSONObject pageProps = new JSONObject();
             pageProps.put("page", enumProp("要打开的页面",
                     "editor", "terminal", "repl", "pip", "settings",
-                    "projects", "examples", "snippets", "ai", "ai_settings", "about", "learn"));
+                    "projects", "directory", "symbol_bar", "examples", "snippets", "ai", "ai_settings", "about", "learn"));
             tools.put(tool("open_page",
                     "打开 App 内的一个页面：editor 编辑器/terminal 终端/repl 解释器/"
                             + "pip 装包/settings 设置/projects 项目/examples 示例/"
@@ -540,6 +542,7 @@ public final class BuiltinTools {
             return denied;
         }
         String result;
+        long startedAt = System.currentTimeMillis();
         try {
             result = executeInner(name == null ? "" : name, args);
         } catch (Exception e) {
@@ -550,8 +553,16 @@ public final class BuiltinTools {
         String category = categoryOf(name);
         String permission = AiStore.CAT_READ.equals(category)
                 ? "read" : store.effectiveToolPermission(category);
+        String message = "";
+        try {
+            JSONObject r = new JSONObject(result);
+            message = r.optString("message", "");
+            if (message.isEmpty()) message = r.optString("error", "");
+        } catch (Exception ignored) {}
+        if (message.length() > 200) message = message.substring(0, 200);
         store.addToolLog(name == null ? "" : name, argsSummary(args),
-                statusOf(result), permission);
+                statusOf(result), permission, message,
+                System.currentTimeMillis() - startedAt);
         return result;
     }
 
@@ -724,6 +735,15 @@ public final class BuiltinTools {
     private static String statusOf(String result) {
         try {
             JSONObject o = new JSONObject(result);
+            // A run that died (exitCode=-1) or failed must not be
+            // logged ok just because the tool itself returned JSON.
+            if (o.has("exitCode") && o.optInt("exitCode", 0) != 0) {
+                return "error";
+            }
+            if (o.has("success") && !o.optBoolean("success", true)) {
+                return "error";
+            }
+            if (o.optBoolean("timedOut", false)) return "error";
             if (o.optBoolean("ok", false)) return "ok";
             String error = o.optString("error", "");
             if ("permission_denied".equals(error) || "user_rejected".equals(error)
@@ -1001,9 +1021,12 @@ public final class BuiltinTools {
                 entry.put("name", f.optString("name", ""));
                 entry.put("path", f.optString("path", ""));
                 entry.put("uri", f.optString("uri", ""));
+                if (f.optBoolean("isDir", false)) entry.put("isDir", true);
                 out.put(entry);
             }
             o.put("files", out);
+            o.put("note", "目录以 / 结尾并带 isDir（含 media、__pycache__）；"
+                    + "__pycache__/.git 只列目录不展开内部文件");
             o.put("total", total);
             o.put("truncated", total > show);
         }
@@ -1170,9 +1193,12 @@ public final class BuiltinTools {
             JSONObject entry = new JSONObject();
             entry.put("name", row[0]);
             entry.put("version", row.length > 1 ? row[1] : "");
-            boolean builtin = "内置".equals(row.length > 1 ? row[1] : "");
+            String ver = row.length > 1 ? row[1] : "";
+            boolean builtin = "内置".equals(ver) || "已禁用".equals(ver);
             entry.put("builtin", builtin);
-            entry.put("kind", builtin ? "内置预装" : "pip 已安装");
+            entry.put("kind", "已禁用".equals(ver) ? "内置已禁用"
+                    : builtin ? "内置预装"
+                    : "库包".equals(ver) ? "GitHub 库包" : "pip 已安装");
             packages.put(entry);
         }
         o.put("packages", packages);
@@ -2611,7 +2637,9 @@ public final class BuiltinTools {
         if (cls == ConsoleActivity.class) return "repl";
         if (cls == PipActivity.class) return "pip";
         if (cls == SettingsActivity.class) return "settings";
-        if (cls == ProjectsActivity.class) return "projects";
+        if (cls == ProjectsActivity.class) return "directory";
+        if (cls == DirectoryActivity.class) return "directory";
+        if (cls == SymbolBarActivity.class) return "symbol_bar";
         if (cls == ExamplesActivity.class) return "examples";
         if (cls == SnippetsActivity.class) return "snippets";
         if (cls == AiActivity.class) return "ai";
@@ -2655,8 +2683,18 @@ public final class BuiltinTools {
                 intent = new Intent(ctx, activity);
                 break;
             case "projects":
-                activity = ProjectsActivity.class;
-                label = "项目";
+            case "directory":
+                // Project page was deleted: opening a folder is
+                // the project. Go straight to file management
+                // (ProjectsActivity only forwards there and the
+                // resume poll then never confirmed).
+                activity = DirectoryActivity.class;
+                label = "文件管理";
+                intent = new Intent(ctx, activity);
+                break;
+            case "symbol_bar":
+                activity = SymbolBarActivity.class;
+                label = "底栏快捷键";
                 intent = new Intent(ctx, activity);
                 break;
             case "examples":
@@ -2692,7 +2730,7 @@ public final class BuiltinTools {
             default:
                 return errorJson("bad_page",
                         "未知页面 " + page + "；可选 editor/terminal/repl/pip/settings/"
-                                + "projects/examples/snippets/ai/ai_settings/about/learn");
+                                + "projects/directory/symbol_bar/examples/snippets/ai/ai_settings/about/learn");
         }
         String denied = gate("open_page", AiStore.CAT_APP, "AI 想打开页面",
                 "工具：open_page\n打开页面：" + label + "（" + target + "）");
@@ -3091,6 +3129,28 @@ public final class BuiltinTools {
 
     private JSONObject runHeadless(File runFile, File workDir, String stdin,
                                    int timeoutSeconds, RunConfig runCfg)
+            throws Exception {
+        JSONObject o = runHeadlessOnce(runFile, workDir, stdin,
+                timeoutSeconds, runCfg);
+        boolean died = "runner_unavailable".equals(o.optString("error", ""))
+                || (o.optInt("exitCode", 0) == -1
+                        && !o.optBoolean("timedOut", false));
+        if (died) {
+            // Runner process died / never came up: restart it once
+            // and retry, instead of handing back a bare -1.
+            Thread.sleep(800);
+            JSONObject retry = runHeadlessOnce(runFile, workDir, stdin,
+                    timeoutSeconds, runCfg);
+            retry.put("retriedAfterRunnerDeath", true);
+            retry.put("firstAttemptExitCode", o.optInt("exitCode", -1));
+            return retry;
+        }
+        return o;
+    }
+
+    private JSONObject runHeadlessOnce(File runFile, File workDir,
+                                       String stdin,
+                                       int timeoutSeconds, RunConfig runCfg)
             throws Exception {
         int timeout = Math.max(1, Math.min(MAX_COMMAND_TIMEOUT,
                 timeoutSeconds <= 0 ? DEFAULT_COMMAND_TIMEOUT : timeoutSeconds));

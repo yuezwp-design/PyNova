@@ -65,6 +65,7 @@
         <activity android:name=".SnippetsActivity" android:theme="@style/Theme.YuPy.Sheet" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".AiActivity" android:exported="false" android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".AiSettingsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".SymbolBarActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".AboutActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" />
         <service android:name=".AiGenerationService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".RunnerService" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" android:process=":run" />

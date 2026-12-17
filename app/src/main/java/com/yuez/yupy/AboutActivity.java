@@ -45,7 +45,7 @@ public class AboutActivity extends Activity {
                         + "你的代码在独立进程里运行，死循环也能用停止按钮停掉，不会拖死 App。");
         View support = section(R.drawable.ic_layers, "支持范围",
                 "仅支持 64 位 ARM 设备（arm64-v8a），Python 3.12。已预置 requests、tqdm、"
-                        + "colorama、numpy、pillow、matplotlib；其他原生包需要打包时预置，"
+                        + "colorama、numpy、pillow、matplotlib、flask（含 markupsafe）；其他原生包需要打包时预置，"
                         + "不能运行时 pip 安装，纯 Python 包可用 Pip 从清华源/官方源安装。");
         View privacySection = section(R.drawable.ic_lock, "隐私政策",
                 "你的代码、项目文件和设置都保存在本机 App 私有目录里，不会上传。\n\n"
@@ -54,8 +54,30 @@ public class AboutActivity extends Activity {
                         + "App 才会访问网络（Pip 访问所选装包源：清华源或 PyPI 官方源）。\n\n"
                         + "AI 接口全部由你在本机配置，API Key 用系统 Keystore 加密只存本机，聊天记录只存本机，"
                         + "内容只发给你自己配置的接口。App 不收集账号信息，不内置广告和第三方统计。你运行的代码能访问什么，取决于代码本身，请只运行你信任的代码。");
-        View openSource = section(R.drawable.ic_book, "开源组件",
-                "Python 解释器由 Chaquopy 提供（MIT 许可），CPython 遵循 Python Software Foundation 许可。");
+        View openSource = section(R.drawable.ic_book, "开源",
+                "PyNova 已开源（MIT 许可），源码地址：\n"
+                        + "https://github.com/yuezwp-design/PyNova\n\n"
+                        + "Python 解释器由 Chaquopy 提供（MIT 许可），CPython 遵循 Python Software Foundation 许可。");
+        openSource.setClickable(true);
+        Ui.addRipple(openSource, 0);
+        openSource.setContentDescription(
+                "开源地址 https://github.com/yuezwp-design/PyNova，点击打开");
+        openSource.setOnClickListener(v -> {
+            try {
+                startActivity(new android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse(
+                                "https://github.com/yuezwp-design/PyNova")));
+            } catch (Exception e) {
+                copyText("https://github.com/yuezwp-design/PyNova",
+                        "开源地址已复制");
+            }
+        });
+        openSource.setOnLongClickListener(v -> {
+            copyText("https://github.com/yuezwp-design/PyNova",
+                    "开源地址已复制");
+            return true;
+        });
         if (privacy) {
             list.addView(privacySection);
             list.addView(intro);
@@ -66,6 +88,10 @@ public class AboutActivity extends Activity {
             list.addView(privacySection);
         }
         list.addView(openSource);
+        if (!privacy) {
+            list.addView(updateSection());
+            list.addView(packSection());
+        }
 
         setContentView(root);
         Ui.safeBottom(root);
@@ -81,8 +107,7 @@ public class AboutActivity extends Activity {
         // on a white rounded tile with a hairline border so it
         // reads cleanly in both light and dark shells.
         FrameLayout tile = new FrameLayout(this);
-        tile.setBackground(Ui.flatBg(this));
-        tile.setElevation(Ui.dp(this, 2));
+        tile.setBackground(null);
         ImageView iv = new ImageView(this);
         iv.setImageResource(R.mipmap.ic_launcher);
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -114,7 +139,6 @@ public class AboutActivity extends Activity {
                         + " · " + BuildConfig.EDITION, 12, Ui.BLUE_DARK, true);
         version.setGravity(Gravity.CENTER);
         version.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
-        version.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
         LinearLayout.LayoutParams vp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         vp.topMargin = Ui.dp(this, 8);
@@ -125,8 +149,9 @@ public class AboutActivity extends Activity {
     /** Author section, same style as Linux命令手册 / Yu云签. */
     private View authorSection() {
         LinearLayout box = Ui.col(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        box.addView(Ui.divider(this));
         LinearLayout head = Ui.row(this);
         ImageView avatar = new ImageView(this);
         avatar.setImageResource(R.drawable.ic_sparkle);
@@ -159,13 +184,17 @@ public class AboutActivity extends Activity {
         LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         rp.topMargin = Ui.dp(this, 12);
-        TextView group = Ui.button(this, "官方群聊", true);
+        TextView group = Ui.text(this, "官方群聊", 14, Ui.BLUE_DARK, true);
+        group.setClickable(true);
+        Ui.addRipple(group, 0);
         group.setGravity(Gravity.CENTER);
         group.setMinHeight(Ui.dp(this, 44));
         group.setOnClickListener(v -> joinGroup());
         row.addView(group, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         row.addView(Ui.spacer(this, 8, 1));
-        TextView copy = Ui.button(this, "复制群号", false);
+        TextView copy = Ui.text(this, "复制群号", 14, Ui.MUTED, true);
+        copy.setClickable(true);
+        Ui.addRipple(copy, 0);
         copy.setGravity(Gravity.CENTER);
         copy.setMinHeight(Ui.dp(this, 44));
         copy.setOnClickListener(v -> copyText("565310763", "群号已复制"));
@@ -237,8 +266,9 @@ public class AboutActivity extends Activity {
 
     private View section(int iconRes, String title, String body) {
         LinearLayout box = Ui.col(this);
-        box.setBackground(Ui.flatBg(this));
+        box.setBackground(null);
         box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        box.addView(Ui.divider(this));
         LinearLayout head = Ui.row(this);
         FrameLayout tile = new FrameLayout(this);
         tile.setBackground(null);
@@ -261,6 +291,139 @@ public class AboutActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = Ui.dp(this, 8);
         box.addView(b, p);
+        return box;
+    }
+
+    /** GitHub update check: latest release tag vs this version.
+     *  Manual only (tap), never auto-checks on open. */
+    private View updateSection() {
+        LinearLayout box = Ui.col(this);
+        box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        box.addView(Ui.divider(this));
+        LinearLayout head = Ui.row(this);
+        TextView title = Ui.text(this, "检测更新", 15, Ui.TEXT, true);
+        head.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView btn = Ui.text(this, "检查", 13, Ui.BLUE_DARK, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setMinHeight(Ui.dp(this, 44));
+        btn.setMinWidth(Ui.dp(this, 64));
+        btn.setClickable(true);
+        Ui.addRipple(btn, 0);
+        head.addView(btn);
+        box.addView(head);
+        TextView status = Ui.text(this,
+                "当前版本 " + BuildConfig.VERSION_NAME
+                        + "，点「检查」从 GitHub 查看最新发布。",
+                13, Ui.MUTED, false);
+        status.setLineSpacing(0, 1.45f);
+        LinearLayout.LayoutParams sp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        sp.topMargin = Ui.dp(this, 8);
+        box.addView(status, sp);
+        btn.setOnClickListener(v -> {
+            btn.setText("检查中…");
+            btn.setEnabled(false);
+            new Thread(() -> {
+                String result;
+                String url = null;
+                try {
+                    java.net.HttpURLConnection conn =
+                            (java.net.HttpURLConnection) new java.net.URL(
+                                    "https://api.github.com/repos/"
+                                            + "yuezwp-design/PyNova/releases/latest")
+                                    .openConnection();
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(10000);
+                    conn.setRequestProperty("Accept",
+                            "application/vnd.github+json");
+                    conn.setRequestProperty("User-Agent", "PyNova");
+                    String body = new String(Io.readAll(conn.getInputStream()),
+                            java.nio.charset.StandardCharsets.UTF_8);
+                    org.json.JSONObject o = new org.json.JSONObject(body);
+                    String tag = o.optString("tag_name", "");
+                    url = o.optString("html_url", "");
+                    String latest = tag.startsWith("v")
+                            ? tag.substring(1) : tag;
+                    if (latest.isEmpty()) {
+                        result = "没读到最新版本信息，稍后再试。";
+                    } else if (PipCore.isNewer(latest,
+                            BuildConfig.VERSION_NAME)) {
+                        result = "有新版本 " + latest + "（当前 "
+                                + BuildConfig.VERSION_NAME
+                                + "），点这里打开 GitHub 下载。";
+                    } else {
+                        result = "已是最新版本 " + BuildConfig.VERSION_NAME
+                                + "（GitHub 最新 " + latest + "）。";
+                    }
+                } catch (Exception e) {
+                    result = "检查失败：网络不通或 GitHub 暂时不可用，稍后再试。";
+                }
+                final String text = result;
+                final String link = url;
+                runOnUiThread(() -> {
+                    btn.setText("检查");
+                    btn.setEnabled(true);
+                    status.setText(text);
+                    if (link != null && !link.isEmpty()
+                            && text.startsWith("有新版本")) {
+                        status.setClickable(true);
+                        Ui.addRipple(status, 0);
+                        status.setOnClickListener(x -> {
+                            try {
+                                startActivity(new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse(link)));
+                            } catch (Exception e) {
+                                copyText(link, "下载地址已复制");
+                            }
+                        });
+                    }
+                });
+            }).start();
+        });
+        return box;
+    }
+
+    /** Prebuilt native pack list (GitHub packs-v1), flat rows. */
+    private View packSection() {
+        LinearLayout box = Ui.col(this);
+        box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        box.addView(Ui.divider(this));
+        box.addView(Ui.text(this,
+                "预制库包（" + PipCore.GITHUB_PACKS.length + " 个）",
+                15, Ui.TEXT, true));
+        TextView note = Ui.text(this,
+                "原生库按需从 GitHub 下载安装（Pip → 方案），带 sha256 校验。",
+                13, Ui.MUTED, false);
+        note.setLineSpacing(0, 1.45f);
+        LinearLayout.LayoutParams np = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        np.topMargin = Ui.dp(this, 8);
+        box.addView(note, np);
+        PipCore core = new PipCore(this);
+        for (String[] pack : PipCore.GITHUB_PACKS) {
+            LinearLayout row = Ui.row(this);
+            row.setMinimumHeight(Ui.dp(this, 44));
+            TextView name = Ui.text(this, pack[1], 13, Ui.TEXT, false);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.addView(name, Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            long size = 0;
+            try { size = Long.parseLong(pack[3]); } catch (Exception ignored) {}
+            String sizeText = size >= 1024 * 1024
+                    ? String.format(java.util.Locale.US, "%.1f MB",
+                            size / 1048576.0)
+                    : Math.max(1, size / 1024) + " KB";
+            boolean installed = core.isPackInstalled(pack[0]);
+            TextView meta = Ui.text(this,
+                    sizeText + (installed ? " · 已安装" : ""),
+                    12, installed ? Ui.GREEN : Ui.FAINT, false);
+            row.addView(meta);
+            box.addView(row);
+        }
         return box;
     }
 

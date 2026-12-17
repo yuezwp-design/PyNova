@@ -47,6 +47,69 @@ public final class Ui {
 
     private Ui() {}
 
+    // Overlay registry so AI MCP observe/tap can see dialogs and
+    // menus (separate windows, invisible from the activity decor).
+    private static final java.util.List<Object[]> overlays =
+            new java.util.ArrayList<>();
+
+    public static void registerOverlay(View root, String kind,
+                                       Runnable dismiss) {
+        if (root == null) return;
+        synchronized (overlays) {
+            overlays.add(new Object[]{
+                    new java.lang.ref.WeakReference<>(root), kind, dismiss});
+        }
+    }
+
+    public static void unregisterOverlay(View root) {
+        synchronized (overlays) {
+            overlays.removeIf(o -> ((java.lang.ref.WeakReference<?>) o[0])
+                    .get() == root
+                    || ((java.lang.ref.WeakReference<?>) o[0]).get() == null);
+        }
+    }
+
+    public static View topOverlayRoot() {
+        synchronized (overlays) {
+            for (int i = overlays.size() - 1; i >= 0; i--) {
+                View v = (View) ((java.lang.ref.WeakReference<?>) overlays
+                        .get(i)[0]).get();
+                if (v != null && v.isAttachedToWindow()
+                        && v.getVisibility() == View.VISIBLE) return v;
+            }
+        }
+        return null;
+    }
+
+    public static String topOverlayKind() {
+        View root = topOverlayRoot();
+        if (root == null) return null;
+        synchronized (overlays) {
+            for (int i = overlays.size() - 1; i >= 0; i--) {
+                if (((java.lang.ref.WeakReference<?>) overlays.get(i)[0])
+                        .get() == root) return (String) overlays.get(i)[1];
+            }
+        }
+        return "overlay";
+    }
+
+    public static boolean dismissTopOverlay() {
+        View root = topOverlayRoot();
+        if (root == null) return false;
+        synchronized (overlays) {
+            for (int i = overlays.size() - 1; i >= 0; i--) {
+                if (((java.lang.ref.WeakReference<?>) overlays.get(i)[0])
+                        .get() == root) {
+                    Runnable r = (Runnable) overlays.get(i)[2];
+                    if (r != null) r.run();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+
     private static void setPalette(boolean d) {
         dark = d;
         if (d) {
@@ -77,7 +140,16 @@ public final class Ui {
         Window w = a.getWindow();
         if (w != null) {
             w.setStatusBarColor(CARD);
-            w.setNavigationBarColor(CARD);
+            // Nav bar same as page BG + no divider: CARD nav bar
+            // against BG page drew a second line at the bottom of
+            // every page (last row hairline + nav boundary).
+            w.setNavigationBarColor(BG);
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                w.setNavigationBarDividerColor(android.graphics.Color.TRANSPARENT);
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                w.setNavigationBarContrastEnforced(false);
+            }
             int flags = w.getDecorView().getSystemUiVisibility();
             if (dark) {
                 flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
@@ -148,7 +220,11 @@ public final class Ui {
      *  The tint argument is kept for call-site compatibility;
      *  blocks/rows read as plain text separated by lines. */
     public static Drawable flatTint(Context c, int color) {
-        return flatBg(c);
+        // Soft semantic fill (error/quote/code) with rounded
+        // corners but no border: colour means something again,
+        // without turning the block back into an outlined card.
+        if (color == BG || color == CARD) return flatBg(c);
+        return bg(color, 10, c);
     }
 
     /** Active tab/chip: rounded soft-blue selected background,
@@ -438,14 +514,18 @@ public final class Ui {
         }
         // Whole title block is the >=44dp tap target for seeing
         // the full (possibly ellipsized) title/subtitle.
-        titles.setMinimumHeight(dp(a, 40));
+        titles.setMinimumHeight(dp(a, 44));
         titles.setGravity(Gravity.CENTER_VERTICAL);
-        titles.setClickable(true);
         titles.setContentDescription(subtitle == null || subtitle.isEmpty()
                 ? title : title + "\n" + subtitle);
-        titles.setOnClickListener(v -> showInfoDialog(a, "完整标题",
-                subtitle == null || subtitle.isEmpty()
-                        ? title : title + "\n" + subtitle));
+        titles.setClickable(true);
+        titles.setOnClickListener(v -> {
+            String full = subtitle == null || subtitle.isEmpty()
+                    ? title : title + "\n" + subtitle;
+            if (full.length() > 24) {
+                showInfoDialog(a, title, full);
+            }
+        });
         bar.addView(titles, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         return bar;
     }
@@ -454,9 +534,9 @@ public final class Ui {
         ImageView iv = new ImageView(c);
         iv.setImageResource(res);
         iv.setContentDescription(desc);
-        int pad = dp(c, 10);
+        int pad = dp(c, 12);
         iv.setPadding(pad, pad, pad, pad);
-        iv.setLayoutParams(lp(dp(c, 40), dp(c, 40)));
+        iv.setLayoutParams(lp(dp(c, 44), dp(c, 44)));
         iv.setColorFilter(TEXT);
         iv.setBackground(ripple(c, 999));
         pressable(iv);
@@ -472,7 +552,7 @@ public final class Ui {
         sw.setShowText(false);
         Context c = sw.getContext();
         int onTrack = dark ? 0xFF3D8BFD : 0xFF1756C4;
-        int offTrack = dark ? 0xFF334154 : 0xFFC9D3E0;
+        int offTrack = dark ? 0xFF232E3F : 0xFFC9D3E0;
         android.graphics.drawable.StateListDrawable track =
                 new android.graphics.drawable.StateListDrawable();
         track.addState(new int[]{android.R.attr.state_checked},
@@ -484,16 +564,17 @@ public final class Ui {
         thumb.addState(new int[]{android.R.attr.state_checked},
                 switchThumb(c, Color.WHITE, onTrack));
         thumb.addState(new int[]{},
-                switchThumb(c, dark ? 0xFFC7D2E0 : Color.WHITE, offTrack));
+                switchThumb(c, dark ? 0xFF8FA3BC : Color.WHITE, dark ? 0xFF3A4A63 : offTrack));
         sw.setThumbDrawable(thumb);
         sw.setSwitchMinWidth(dp(c, 48));
-        sw.setMinimumHeight(dp(c, 40));
+        sw.setMinimumHeight(dp(c, 44));
     }
 
     private static GradientDrawable switchTrack(Context c, int color) {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
         d.setColor(color);
+        if (dark) d.setStroke(Math.max(1, dp(c, 1)), 0xFF3A4A63);
         d.setCornerRadius(dp(c, 999));
         d.setSize(dp(c, 48), dp(c, 28));
         return d;
@@ -526,8 +607,8 @@ public final class Ui {
         b.setGravity(Gravity.CENTER);
         b.setContentDescription(desc);
         b.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
-        b.setMinimumWidth(dp(c, 40));
-        b.setMinimumHeight(dp(c, 40));
+        b.setMinimumWidth(dp(c, 44));
+        b.setMinimumHeight(dp(c, 44));
         b.setBackground(ripple(c, 10));
         b.setClickable(true);
         pressable(b);
@@ -539,7 +620,7 @@ public final class Ui {
         b.setGravity(Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        b.setMinimumHeight(dp(c, 40));
+        b.setMinimumHeight(dp(c, 44));
         b.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
         // Rounded buttons: primary blue, secondary neutral track.
         b.setBackground(primary ? bg(BLUE, 12, c) : bg(TRACK, 12, c));
@@ -552,15 +633,17 @@ public final class Ui {
     public static TextView chip(Context c, String s, boolean active) {
         // Low flat text chip: active = blue bold on rounded soft
         // background (36dp tall, never a big circle).
-        TextView b = text(c, s, 13, active ? BLUE_DARK : MUTED, active);
+        // Small flat capsule: 12sp, tight padding, 8dp radius
+        // (not a big pill); 44dp height keeps the touch floor.
+        TextView b = text(c, s, 12, active ? BLUE_DARK : MUTED, active);
         b.setGravity(Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        b.setMinimumHeight(dp(c, 36));
-        b.setMinimumWidth(dp(c, 40));
-        b.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 4));
-        b.setBackground(active ? bg(BLUE_SOFT, 999, c) : null);
-        addRipple(b, 999);
+        b.setMinimumHeight(dp(c, 44));
+        b.setMinimumWidth(dp(c, 44));
+        b.setPadding(dp(c, 8), dp(c, 2), dp(c, 8), dp(c, 2));
+        b.setBackground(active ? bg(BLUE_SOFT, 8, c) : null);
+        addRipple(b, 8);
         b.setClickable(true);
         pressable(b);
         return b;
@@ -588,7 +671,7 @@ public final class Ui {
         e.setTextColor(TEXT);
         e.setHintTextColor(FAINT);
         e.setBackground(bgStroke(BG, BORDER, 12, c));
-        e.setMinimumHeight(dp(c, 40));
+        e.setMinimumHeight(dp(c, 44));
         e.setPadding(dp(c, 12), dp(c, 8), dp(c, 12), dp(c, 8));
         if (initial != null) e.setSelection(e.getText().length());
         return e;
@@ -940,6 +1023,8 @@ public final class Ui {
                 popup.showAsDropDown(anchor, xOff, dp(a, 4));
             }
         }
+        registerOverlay(panel, "menu", popup::dismiss);
+        popup.setOnDismissListener(() -> unregisterOverlay(panel));
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(170)
                 .setInterpolator(new DecelerateInterpolator())
                 .withEndAction(() -> { panel.setAlpha(1f); panel.setScaleX(1f); panel.setScaleY(1f); })
@@ -970,6 +1055,7 @@ public final class Ui {
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         panel.setBackground(bg);
         panel.setPadding(dp(a, 12), dp(a, 10), dp(a, 12), dp(a, 16));
+        safeBottom(panel);
         View handle = new View(a);
         handle.setBackground(bg(menuDark ? 0xFF334154 : BORDER, 999, a));
         LinearLayout.LayoutParams hp = lp(dp(a, 40), dp(a, 4));
@@ -1031,6 +1117,8 @@ public final class Ui {
         } catch (Exception e) {
             return;
         }
+        registerOverlay(panel, "bottom_menu", dialog::dismiss);
+        dialog.setOnDismissListener(d -> unregisterOverlay(panel));
         panel.post(() -> {
             if (!dialog.isShowing() || a.isFinishing() || a.isDestroyed()) return;
             panel.setTranslationY(panel.getHeight());
@@ -1046,12 +1134,13 @@ public final class Ui {
                                 boolean dark, Runnable onClick) {
         LinearLayout row = row(c);
         row.setPadding(dp(c, 8), dp(c, 6), dp(c, 8), dp(c, 6));
-        row.setMinimumHeight(dp(c, 46));
+        row.setMinimumHeight(dp(c, 44));
         row.setBackground(ripple(c, 10));
         row.setClickable(item.enabled);
         int labelColor = item.danger ? (dark ? 0xFFFF8589 : RED) : fg;
         if (item.iconRes != 0) {
             FrameLayout tile = new FrameLayout(c);
+            tile.setBackground(bg(dark ? 0xFF243146 : BLUE_SOFT, 9, c));
             ImageView iv = new ImageView(c);
             iv.setImageResource(item.iconRes);
             iv.setColorFilter(item.danger ? (dark ? 0xFFFF8589 : RED) : (dark ? MENU_DARK_FG : BLUE_DARK));
@@ -1121,6 +1210,7 @@ public final class Ui {
     /** Rounded dialog; buttons laid out right-aligned, last one primary. */
     public static Dialog showDialog(Activity a, String title, String message, View custom,
                                     String[] labels, boolean[] danger, DialogButton[] actions) {
+        if (a == null || a.isFinishing() || a.isDestroyed()) return null;
         Dialog dialog = new Dialog(a);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = col(a);
@@ -1128,6 +1218,9 @@ public final class Ui {
         panel.setPadding(dp(a, 20), dp(a, 18), dp(a, 20), dp(a, 16));
         if (title != null && !title.isEmpty()) {
             TextView t = text(a, title, 16, TEXT, true);
+            t.setSingleLine(true);
+            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            t.setContentDescription(title);
             panel.addView(t);
         }
         LinearLayout dialogBody = col(a);
@@ -1199,11 +1292,18 @@ public final class Ui {
                     b.setGravity(Gravity.CENTER);
                     b.setSingleLine(true);
                     b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                    b.setMinimumHeight(dp(a, 42));
+                    b.setMinimumHeight(dp(a, 44));
                     b.setPadding(dp(a, 8), dp(a, 10), dp(a, 8), dp(a, 10));
-                    b.setBackground(bg(isDanger && primary ? RED
-                            : primary ? BLUE : TRACK, 12, a));
-                    addRipple(b, 12);
+                    // Primary filled, others flat text: clear
+                    // hierarchy without card-like button stacks.
+                    if (primary) {
+                        b.setBackground(bg(isDanger ? RED : BLUE, 12, a));
+                        b.setTextColor(Color.WHITE);
+                    } else {
+                        b.setBackground(null);
+                        b.setTextColor(isDanger ? RED : MUTED);
+                        addRipple(b, 12);
+                    }
                     b.setClickable(true);
                     pressable(b);
                     b.setOnClickListener(v -> {
@@ -1229,7 +1329,13 @@ public final class Ui {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             w.setDimAmount(0.42f);
         }
-        dialog.show();
+        try {
+            dialog.show();
+        } catch (Exception e) {
+            return null;
+        }
+        registerOverlay(panel, "dialog", dialog::dismiss);
+        dialog.setOnDismissListener(d -> unregisterOverlay(panel));
         panel.setAlpha(0f);
         panel.setScaleX(0.95f);
         panel.setScaleY(0.95f);
@@ -1266,6 +1372,7 @@ public final class Ui {
         Dialog dialog = showDialog(a, title, null, input,
                 new String[]{"取消", confirmLabel}, null,
                 new DialogButton[]{null, () -> callback.onInput(input.getText().toString())});
+        if (dialog == null) return;
         input.requestFocus();
         input.postDelayed(() -> {
             android.view.inputmethod.InputMethodManager imm =
