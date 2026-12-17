@@ -16,25 +16,29 @@
 
 完整更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
-### 界面预览
-
-| 编辑器 | 终端 | 解释器 |
-| --- | --- | --- |
-| ![编辑器](docs/screenshots/01-editor.jpg) | ![终端](docs/screenshots/02-terminal.jpg) | ![解释器](docs/screenshots/03-interpreter.jpg) |
-
-| 控制台 | AI 助手 | 设置 |
-| --- | --- | --- |
-| ![控制台](docs/screenshots/04-console.jpg) | ![AI 助手](docs/screenshots/05-ai.jpg) | ![设置](docs/screenshots/06-settings.jpg) |
+### 界面预览（v2.0.0）
 
 | 编辑器工具 | 功能窗口 | 文件管理 |
 | --- | --- | --- |
-| ![编辑器工具](docs/screenshots/07-editor-tools.jpg) | ![功能窗口](docs/screenshots/08-function-window.jpg) | ![文件管理](docs/screenshots/09-file-manager.jpg) |
+| ![编辑器工具（v2.0.0）](docs/screenshots/07-editor-tools.jpg) | ![功能窗口（v2.0.0）](docs/screenshots/08-function-window.jpg) | ![文件管理（v2.0.0）](docs/screenshots/09-file-manager.jpg) |
 
 | AI 添加 | Pip 方案与库包 |  |
 | --- | --- | --- |
-| ![AI 添加](docs/screenshots/10-ai-add.jpg) | ![Pip 方案与库包](docs/screenshots/11-pip-packs.jpg) |  |
+| ![AI 添加（v2.0.0）](docs/screenshots/10-ai-add.jpg) | ![Pip 方案与库包（v2.0.0）](docs/screenshots/11-pip-packs.jpg) |  |
 
 ## 中文
+
+### 界面预览（v1.9.8）
+
+以下为 v1.9.8 的界面截图，v2.0.0 界面见上方。
+
+| 编辑器 | 终端 | 解释器 |
+| --- | --- | --- |
+| ![编辑器（v1.9.8）](docs/screenshots/01-editor.jpg) | ![终端（v1.9.8）](docs/screenshots/02-terminal.jpg) | ![解释器（v1.9.8）](docs/screenshots/03-interpreter.jpg) |
+
+| 控制台 | AI 助手 | 设置 |
+| --- | --- | --- |
+| ![控制台（v1.9.8）](docs/screenshots/04-console.jpg) | ![AI 助手（v1.9.8）](docs/screenshots/05-ai.jpg) | ![设置（v1.9.8）](docs/screenshots/06-settings.jpg) |
 
 ### 功能
 
