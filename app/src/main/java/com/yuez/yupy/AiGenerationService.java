@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 /**
  * Foreground keep-alive for one AI generation turn. The turn itself
@@ -24,6 +25,7 @@ import android.os.IBinder;
 public class AiGenerationService extends Service {
 
     private static final String CHANNEL = "yupy_ai_gen";
+    private PowerManager.WakeLock wakeLock;
     private static final int NOTIF_ID = 1002;
 
     public static void start(Context ctx) {
@@ -72,6 +74,21 @@ public class AiGenerationService extends Service {
                     .setContentIntent(pending)
                     .setOngoing(true)
                     .build();
+            // Partial wake lock for the turn: screen-off / doze
+            // froze the network thread mid-stream on long
+            // self-checks, which looked like random interruption.
+            try {
+                PowerManager pm = (PowerManager)
+                        getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK,
+                            "PyNova:ai-generation");
+                    wakeLock.setReferenceCounted(false);
+                    wakeLock.acquire(30 * 60 * 1000L);
+                }
+            } catch (Exception ignored) {
+            }
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIF_ID, notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -82,6 +99,18 @@ public class AiGenerationService extends Service {
             stopSelf();
         }
         return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        wakeLock = null;
+        super.onDestroy();
     }
 
     @Override

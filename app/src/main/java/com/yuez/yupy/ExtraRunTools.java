@@ -1888,12 +1888,28 @@ public final class ExtraRunTools {
             o.put("implementation", parsed.optString("implementation", ""));
             o.put("platform", parsed.optString("platform", ""));
             o.put("machine", parsed.optString("machine", ""));
-            o.put("cwd", parsed.optString("cwd", work.getAbsolutePath()));
+            o.put("cwd", Io.displayPath(parsed.optString("cwd", work.getAbsolutePath())));
             o.put("executable", parsed.optString("executable", ""));
             JSONArray sysPath = parsed.optJSONArray("sysPath");
-            o.put("sysPath", sysPath == null ? new JSONArray() : sysPath);
+            JSONArray sysPathOut = new JSONArray();
+            if (sysPath != null) {
+                for (int i = 0; i < sysPath.length(); i++) {
+                    sysPathOut.put(Io.displayPath(sysPath.optString(i, "")));
+                }
+            }
+            o.put("sysPath", sysPathOut);
             JSONObject env = parsed.optJSONObject("env");
-            o.put("env", env == null ? new JSONObject() : env);
+            JSONObject envOut = new JSONObject();
+            if (env != null) {
+                java.util.Iterator<String> keys = env.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    Object v = env.opt(k);
+                    envOut.put(k, v instanceof String
+                            ? Io.displayPath((String) v) : v);
+                }
+            }
+            o.put("env", envOut);
         } else {
             // Honest fallback: the bundled interpreter is 3.12, but
             // say plainly that this run did not measure it.
@@ -1908,8 +1924,8 @@ public final class ExtraRunTools {
             o.put("sysPath", sysPath);
             o.put("env", new JSONObject());
         }
-        o.put("sitePackages", RunnerService.sitePackagesPath(ctx));
-        o.put("projectDir", snap.optString("projectDir", ""));
+        o.put("sitePackages", Io.displayPath(RunnerService.sitePackagesPath(ctx)));
+        o.put("projectDir", Io.displayPath(snap.optString("projectDir", "")));
 
         JSONArray abis = new JSONArray();
         if (Build.SUPPORTED_ABIS != null) {
@@ -3693,7 +3709,8 @@ public final class ExtraRunTools {
         o.put("entries", entries);
         o.put("returned", entries.length());
         o.put("total", log.length());
-        o.put("note", "新到旧；status: ok/denied/error");
+        o.put("snapshotAt", System.currentTimeMillis());
+        o.put("note", "新到旧；status: ok/denied/error；total 是本次调用时刻的快照，不含本次 get_audit_log 本身，之后每次工具调用都会让页面条数增加，与稍后页面显示不同不算不一致，复核须同一时刻对比");
         return o.toString();
     }
 }

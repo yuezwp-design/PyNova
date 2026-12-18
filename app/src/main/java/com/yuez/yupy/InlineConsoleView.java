@@ -37,7 +37,7 @@ public class InlineConsoleView extends EditText {
     private int inputStart = 0;
     private boolean internal;
     private boolean inputEnabled = true;
-    private int inputColor = 0xFF9CC4FF;
+    private int inputColor = 0xFFC9B37E;
     private ForegroundColorSpan curColorSpan;
     private StyleSpan curStyleSpan;
     private CharSequence beforeSnapshot;
@@ -529,7 +529,7 @@ public class InlineConsoleView extends EditText {
             0xFF3A4452, 0xFFE5484D, 0xFF2FBF71, 0xFFF5C542,
             0xFF4C8DFF, 0xFFC792EA, 0xFF3EC6C6, 0xFFE8EDF4,
             0xFF7A8799, 0xFFFF7A72, 0xFF6FE3B4, 0xFFFFE08A,
-            0xFF7FB2FF, 0xFFE0B0FF, 0xFF7FE7E7, 0xFFFFFFFF
+            0xFFC9B37E, 0xFFE0B0FF, 0xFF7FE7E7, 0xFFFFFFFF
     };
 
     private static int color256(int n) {
@@ -768,7 +768,7 @@ public class InlineConsoleView extends EditText {
         if (a < 0 || b <= a) return;
         android.graphics.Paint paint = new android.graphics.Paint(
                 android.graphics.Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(0xFF2F7CF6);
+        paint.setColor(0xFFA18B4E);
         float r = Ui.dp(getContext(), 9);
         for (int offset : new int[]{a, b}) {
             float[] pos = handlePos(offset);

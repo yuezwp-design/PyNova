@@ -608,19 +608,16 @@ public class TerminalActivity extends Activity {
             case "source":
             case "config": {
                 if (args.size() >= 3) {
-                    String v = args.get(2);
-                    if (v.equals("tsinghua") || v.equals("清华") || v.equals("mirror")) {
-                        core.setUseMirror(true);
-                        printLine("已切换到清华源");
-                    } else if (v.equals("official") || v.equals("官方") || v.equals("pypi")) {
-                        core.setUseMirror(false);
-                        printLine("已切换到官方源");
+                    String id = PipCore.resolveSourceId(args.get(2));
+                    if (id != null) {
+                        core.setSourceId(id);
+                        printLine("已切换到" + core.sourceName());
                     } else {
-                        failLine("用法：pip source tsinghua|official", 2);
+                        failLine("用法：pip source tsinghua|aliyun|douban|ustc|huawei|tencent|official", 2);
                     }
                 } else {
                     printLine("当前源：" + core.sourceName()
-                            + "（pip source tsinghua|official 切换）");
+                            + "（pip source tsinghua|aliyun|douban|ustc|huawei|tencent|official 切换）");
                 }
                 prompt();
                 break;

@@ -956,7 +956,7 @@ public final class BuiltinTools {
                 : "path 与 uri 指向同一文件（uri 为 file:// 或 SAF 形式），"
                         + "propose_edit / read_project_file 传 path 或 uri 都可读写");
         o.put("project", snap.optString("projectName", ""));
-        o.put("projectDir", snap.optString("projectDir", ""));
+        o.put("projectDir", Io.displayPath(snap.optString("projectDir", "")));
         if (snap.has("cursorLine")) o.put("cursorLine", snap.optInt("cursorLine", 0));
         String selection = snap.optString("selection", "");
         if (!selection.isEmpty()) o.put("selection", truncate(selection, 2000));
@@ -1004,7 +1004,7 @@ public final class BuiltinTools {
         JSONObject snap = snapshot();
         JSONObject o = okJson();
         o.put("project", snap.optString("projectName", ""));
-        o.put("projectDir", snap.optString("projectDir", ""));
+        o.put("projectDir", Io.displayPath(snap.optString("projectDir", "")));
         o.put("area", tempOnly ? "temp" : wantTemp ? "all" : "project");
         if (!tempOnly) {
             JSONArray files = snap.optJSONArray("projectFiles");
@@ -1169,7 +1169,7 @@ public final class BuiltinTools {
         o.put("file", snap.optString("consoleFile", ""));
         if (snap.has("consoleExit")) o.put("exitCode", snap.optInt("consoleExit", 0));
         String cwd = snap.optString("consoleCwd", "");
-        if (!cwd.isEmpty()) o.put("cwd", cwd);
+        if (!cwd.isEmpty()) o.put("cwd", Io.displayPath(cwd));
         o.put("output", t.text);
         o.put("totalLines", total);
         o.put("omittedLines", Math.max(0, total - Math.max(0, returned)));
@@ -2336,7 +2336,8 @@ public final class BuiltinTools {
         settings.put("tab_width", prefs.tabWidth());
         settings.put("line_numbers", prefs.lineNumbers());
         settings.put("completion", prefs.completion());
-        settings.put("pip_source", prefs.pipMirror() ? "tsinghua" : "official");
+        settings.put("pip_source", prefs.pipSource());
+        settings.put("pip_source_name", new PipCore(ctx).sourceName());
         settings.put("interpreter_name", prefs.interpreterName());
         settings.put("max_line_length", prefs.maxLineLength());
         settings.put("omp_threads", prefs.ompThreads());
@@ -2357,7 +2358,7 @@ public final class BuiltinTools {
         writable.put(settingSpec("tab_width", "integer", "2-8"));
         writable.put(settingSpec("line_numbers", "boolean", "true/false"));
         writable.put(settingSpec("completion", "boolean", "true/false"));
-        writable.put(settingSpec("pip_source", "string", "tsinghua/official（清华源/官方源）"));
+        writable.put(settingSpec("pip_source", "string", "tsinghua/aliyun/douban/ustc/huawei/tencent/official（清华源/阿里云/豆瓣/中科大/华为云/腾讯云/官方源）"));
         writable.put(settingSpec("interpreter_name", "string", "1-40 字符，非空"));
         writable.put(settingSpec("max_line_length", "integer", "60-160"));
         writable.put(settingSpec("omp_threads", "integer", "0-8，0 为自动"));
@@ -2464,17 +2465,8 @@ public final class BuiltinTools {
             case "analysis_convention":
             case "analysis_refactor":
                 return asBool(raw);
-            case "pip_source": {
-                String v = asText(raw).toLowerCase(Locale.US);
-                if (v.equals("tsinghua") || v.equals("清华源") || v.equals("清华")) {
-                    return "tsinghua";
-                }
-                if (v.equals("official") || v.equals("官方源") || v.equals("官方")
-                        || v.equals("pypi")) {
-                    return "official";
-                }
-                return null;
-            }
+            case "pip_source":
+                return PipCore.resolveSourceId(asText(raw));
             case "interpreter_name": {
                 String v = asText(raw);
                 return !v.isEmpty() && v.length() <= 40 ? v : null;
@@ -2530,7 +2522,7 @@ public final class BuiltinTools {
             case "tab_width": return prefs.tabWidth();
             case "line_numbers": return prefs.lineNumbers();
             case "completion": return prefs.completion();
-            case "pip_source": return prefs.pipMirror() ? "tsinghua" : "official";
+            case "pip_source": return prefs.pipSource();
             case "interpreter_name": return prefs.interpreterName();
             case "max_line_length": return prefs.maxLineLength();
             case "omp_threads": return prefs.ompThreads();
@@ -2570,7 +2562,7 @@ public final class BuiltinTools {
                 prefs.setCompletion((Boolean) value);
                 break;
             case "pip_source":
-                prefs.setPipMirror("tsinghua".equals(value));
+                prefs.setPipSource((String) value);
                 break;
             case "interpreter_name":
                 prefs.setInterpreterName((String) value);

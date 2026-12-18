@@ -67,6 +67,7 @@ public class MainActivity extends Activity {
     private static final int REQ_DIRECTORY = 16;
     private static final int REQ_SNIPPETS = 17;
     private static final int REQ_LEARN = 18;
+    private static final int REQ_IMPORT_ANALYSIS = 19;
 
     private Prefs prefs;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -369,6 +370,7 @@ public class MainActivity extends Activity {
     private int lastGutterLines = -1;
     private Runnable drawerInfoTask;
 
+    private boolean pendingSaveAs;
     private String filePath;      // absolute path inside app storage, or null
     private Uri fileUri;          // SAF uri, or null
     private String treeUri;       // external folder project this tab belongs to
@@ -657,7 +659,7 @@ public class MainActivity extends Activity {
         // Expand button beside the tabs: file-management drawer.
         LinearLayout tabRow = Ui.row(this);
         tabRow.setBackgroundColor(Ui.CARD);
-        ImageView expandFiles = Ui.iconBtn(this, R.drawable.ic_chevrons_right,
+        ImageView expandFiles = Ui.iconBtn(this, R.drawable.ic_panel_left,
                 "展开文件管理");
         expandFiles.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         expandFiles.setOnClickListener(v -> setSidePanel("file"));
@@ -1159,7 +1161,7 @@ public class MainActivity extends Activity {
         ImageView fabTools = new ImageView(this);
         fabToolsBtn = fabTools;
         fabTools.setImageResource(R.drawable.ic_layers);
-        fabTools.setColorFilter(Ui.BLUE_DARK);
+        fabTools.setColorFilter(Ui.TEXT);
         fabTools.setScaleType(ImageView.ScaleType.CENTER);
         int ftp = Ui.dp(this, 11);
         fabTools.setPadding(ftp, ftp, ftp, ftp);
@@ -1928,7 +1930,7 @@ public class MainActivity extends Activity {
         tile.setBackground(Ui.bg(Ui.BLUE_SOFT, 11, this));
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
-        iv.setColorFilter(Ui.BLUE_DARK);
+        iv.setColorFilter(Ui.TEXT);
         int pad = Ui.dp(this, 9);
         iv.setPadding(pad, pad, pad, pad);
         tile.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 34), Ui.dp(this, 34)));
@@ -2211,7 +2213,7 @@ public class MainActivity extends Activity {
             case Analyzer.WARNING:
                 // Yellow wave for warnings (red for errors), bright
                 // enough to read as yellow on the light editor too.
-                return dark ? 0xFFFFC94D : 0xFFEAB308;
+                return dark ? 0xFFC9B37E : 0xFFA18B4E;
             default:
                 return dark ? 0xFF8A9BB0 : 0xFF8494A9;
         }
@@ -3474,12 +3476,30 @@ public class MainActivity extends Activity {
         // Debounce per file, so editing tab B never cancels tab A's draft.
         Runnable previous = draftTasks.remove(target.getAbsolutePath());
         if (previous != null) ui.removeCallbacks(previous);
-        final boolean clean = snapshot.equals(savedContent);
+        final boolean clean = snapshot.equals(savedContent)
+                && (filePath != null || fileUri != null
+                        || snapshot.trim().isEmpty());
+        final Tab editedTab = activeTab >= 0 && activeTab < tabs.size()
+                ? tabs.get(activeTab) : null;
+        final String editedPath = filePath;
         Runnable task = () -> {
             draftTasks.remove(target.getAbsolutePath());
             try {
                 if (clean) target.delete();
-                else Io.write(target, snapshot);
+                else if (prefs.autoSave() && editedPath != null) {
+                    Io.write(new File(editedPath), snapshot);
+                    target.delete();
+                    if (editedTab != null) {
+                        editedTab.savedContent = snapshot;
+                        editedTab.content = snapshot;
+                    }
+                    if (editedPath.equals(filePath)) {
+                        savedContent = snapshot;
+                        updateTitle();
+                    }
+                    lastTabSignature = "";
+                    renderTabs();
+                } else Io.write(target, snapshot);
             } catch (Exception ignored) {}
             persistTabs();
         };
@@ -3488,6 +3508,9 @@ public class MainActivity extends Activity {
     }
 
     private File draftFile() {
+        if (activeTab >= 0 && activeTab < tabs.size()) {
+            return draftFileFor(tabs.get(activeTab));
+        }
         String key = filePath != null ? filePath : (fileUri != null ? fileUri.toString() : "untitled");
         return new File(prefs.draftsDir(), Integer.toHexString(key.hashCode()) + ".draft");
     }
@@ -3884,7 +3907,7 @@ public class MainActivity extends Activity {
             boolean dirty = active ? isDirty() : t.dirty();
             LinearLayout tab = Ui.col(this);
             tab.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 4), 0);
-            tab.setMinimumHeight(Ui.dp(this, 36));
+            tab.setMinimumHeight(Ui.dp(this, 44));
             tab.setBackground(Ui.ripple(this));
             tab.setClickable(true);
             LinearLayout row = Ui.row(this);
@@ -3898,18 +3921,18 @@ public class MainActivity extends Activity {
             ImageView close = new ImageView(this);
             close.setImageResource(R.drawable.ic_close);
             close.setColorFilter(active ? Ui.BLUE : Ui.FAINT);
-            int cp = Ui.dp(this, 10);
+            int cp = Ui.dp(this, 14);
             close.setPadding(cp, cp, cp, cp);
             close.setBackground(Ui.ripple(this));
             close.setClickable(true);
             Ui.pressable(close);
             close.setContentDescription("关闭标签 " + t.displayName);
             close.setOnClickListener(v -> closeTab(index));
-            row.addView(close, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+            row.addView(close, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
             tab.addView(row);
             View underline = new View(this);
             underline.setBackground(Ui.bg(
-                    active ? Ui.BLUE : android.graphics.Color.TRANSPARENT, 999, this));
+                    active ? Ui.BLUE : android.graphics.Color.TRANSPARENT, 10, this));
             LinearLayout.LayoutParams up = Ui.lp(
                     ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 3));
             up.topMargin = Ui.dp(this, 0);
@@ -4088,8 +4111,11 @@ public class MainActivity extends Activity {
     }
 
     private File draftFileFor(Tab t) {
+        // Untitled tabs key by their stable aiId: sharing one
+        // "untitled" draft let tabs overwrite each other.
         String key = t.filePath != null ? t.filePath
-                : (t.fileUri != null ? t.fileUri.toString() : "untitled");
+                : (t.fileUri != null ? t.fileUri.toString()
+                        : "untitled:" + t.aiId + ":" + t.displayName);
         return new File(prefs.draftsDir(), Integer.toHexString(key.hashCode()) + ".draft");
     }
 
@@ -4178,6 +4204,14 @@ public class MainActivity extends Activity {
                 } else {
                     t.content = o.optString("content", "");
                     t.savedContent = o.optString("saved", t.content);
+                    File draft = draftFileFor(t);
+                    if (draft.isFile()) {
+                        String draftContent = Io.read(draft);
+                        if (!draftContent.isEmpty()
+                                && !draftContent.equals(t.content)) {
+                            t.content = draftContent;
+                        }
+                    }
                 }
                 restored.add(t);
             }
@@ -4388,7 +4422,71 @@ public class MainActivity extends Activity {
      * a fallback when no system picker exists.
      */
     private void saveWithNameDialog() {
-        saveAsSaf();
+        // No path yet: open the file drawer to choose the folder,
+        // then 另存到此文件夹 in its footer (Yue).
+        pendingSaveAs = true;
+        showBookmarks = false;
+        setSidePanel("file");
+        Ui.notice(this, "选择文件夹后点底部「另存到此文件夹」");
+    }
+
+    private void saveAsToDrawerDir() {
+        Ui.showInputDialog(this, "另存为", "文件名，如 main.py",
+                displayName, "保存", value -> {
+                    String name = Io.sanitizeName(value, "main.py");
+                    if (!name.contains(".")) name += ".py";
+                    final String saveName = name;
+                    final String oldAiIdentity = aiFileKey();
+                    Runnable doSaveAs = () -> {
+                    try {
+                        if (fmExternal) {
+                            Uri parentUri = android.provider.DocumentsContract
+                                    .buildDocumentUriUsingTree(
+                                            Uri.parse(fmExtTreeUri), fmCurrentDocId());
+                            Uri created = android.provider.DocumentsContract
+                                    .createDocument(getContentResolver(), parentUri,
+                                            DirectoryActivity.mimeForName(saveName), saveName);
+                            if (created == null) throw new IllegalStateException("创建失败");
+                            fileUri = created;
+                            filePath = null;
+                            treeUri = fmExtTreeUri;
+                            projectName = fmExtProject;
+                        } else {
+                            File target = new File(treeRootDir(), saveName);
+                            filePath = target.getAbsolutePath();
+                            fileUri = null;
+                            treeUri = null;
+                            projectName = null;
+                        }
+                        displayName = saveName;
+                        pendingSaveAs = false;
+                        if (saveCurrent(true)) {
+                            migrateAiFileIdentity(oldAiIdentity);
+                            if (filePath != null) prefs.setLastFile(filePath);
+                            setSidePanel(null);
+                        }
+                    } catch (Exception e) {
+                        Ui.notice(this, "保存失败：" + e.getMessage());
+                    }
+                    };
+                    boolean sameName;
+                    if (fmExternal) {
+                        sameName = false;
+                        for (DirectoryActivity.Doc d : DirectoryActivity
+                                .listChildrenOf(this, Uri.parse(fmExtTreeUri), fmCurrentDocId())) {
+                            if (d.name.equals(name)) { sameName = true; break; }
+                        }
+                    } else {
+                        sameName = new File(treeRootDir(), name).exists();
+                    }
+                    if (sameName) {
+                        Ui.showDialog(this, "同名文件已存在",
+                                "此文件夹已有「" + name + "」，覆盖它吗？",
+                                "覆盖", true, doSaveAs::run);
+                    } else {
+                        doSaveAs.run();
+                    }
+                });
     }
 
     private void saveWithNameFallback() {
@@ -4436,7 +4534,18 @@ public class MainActivity extends Activity {
      * grey with the reason as subtitle and do not respond to taps.
      */
     private void showFunctionWindow() {
-        String text = editor.getText().toString();
+        try {
+            showFunctionWindowInner();
+        } catch (Throwable t) {
+            // The function FAB must never crash the editor, whatever
+            // the analyzer makes of the current text.
+            Ui.notice(this, "功能窗口打开失败，请重试");
+        }
+    }
+
+    private void showFunctionWindowInner() {
+        String text = editor == null || editor.getText() == null
+                ? "" : editor.getText().toString();
         String ext = currentExt();
         boolean py = ext.isEmpty() || ext.equals("py") || ext.equals("pyw");
         String name = py ? wordAtCursor() : null;
@@ -4702,8 +4811,99 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    /** Class/function/import analysis: tap an item to jump to it. */
+    private void showClassImportAnalysis(View anchor) {
+        String[] lines = editor.getText().toString().split("\n", -1);
+        java.util.Set<String> installed = new java.util.HashSet<>();
+        try {
+            for (String[] row : new PipCore(this).listInstalled()) {
+                installed.add(PipCore.normalize(row[0]));
+            }
+        } catch (Exception ignored) {}
+        java.util.Set<String> stdlib = new java.util.HashSet<>(
+                Arrays.asList("os","sys","re","json","math","random","time",
+                "datetime","collections","itertools","functools","pathlib",
+                "typing","threading","asyncio","socket","hashlib","base64",
+                "urllib","http","sqlite3","csv","io","string","textwrap",
+                "dataclasses","enum","abc","contextlib","traceback","logging",
+                "subprocess","shutil","glob","tempfile","zipfile","tarfile",
+                "struct","array","heapq","bisect","queue","copy","pickle",
+                "unittest","argparse","configparser","decimal","fractions",
+                "statistics","calendar","locale","codecs","unicodedata"));
+        List<Ui.MenuItem> items = new ArrayList<>();
+        java.util.regex.Pattern clsPat = java.util.regex.Pattern.compile(
+                "^\\s*class\\s+([\\p{L}_][\\p{L}\\p{N}_]*)");
+        java.util.regex.Pattern fnPat = java.util.regex.Pattern.compile(
+                "^\\s*(?:async\\s+)?def\\s+([\\p{L}_][\\p{L}\\p{N}_]*)");
+        java.util.regex.Pattern impPat = java.util.regex.Pattern.compile(
+                "^\\s*(?:from\\s+([\\w.]+)\\s+import|import\\s+([\\w., ]+))");
+        for (int i = 0; i < lines.length; i++) {
+            final int lineNo = i + 1;
+            java.util.regex.Matcher m = clsPat.matcher(lines[i]);
+            if (m.find()) {
+                items.add(new Ui.MenuItem(R.drawable.ic_layers,
+                        "class " + m.group(1), "第 " + lineNo + " 行",
+                        () -> gotoLine(lineNo)));
+                continue;
+            }
+            m = fnPat.matcher(lines[i]);
+            if (m.find()) {
+                items.add(new Ui.MenuItem(R.drawable.ic_code,
+                        "def " + m.group(1) + "()", "第 " + lineNo + " 行",
+                        () -> gotoLine(lineNo)));
+                continue;
+            }
+            m = impPat.matcher(lines[i]);
+            if (m.find()) {
+                String raw = m.group(1) != null ? m.group(1) : m.group(2);
+                for (String part : raw.split(",")) {
+                    String mod = part.trim().split("\\s+as\\s+")[0]
+                            .split("\\.")[0].trim();
+                    if (mod.isEmpty()) continue;
+                    String norm = PipCore.normalize(mod);
+                    String state = stdlib.contains(mod) ? "标准库"
+                            : PipCore.BUILTIN.contains(norm) ? "内置库"
+                            : installed.contains(norm) ? "已安装"
+                            : "未安装（Pip 页可装）";
+                    items.add(new Ui.MenuItem(R.drawable.ic_package,
+                            "import " + mod, state + " · 第 " + lineNo + " 行",
+                            () -> gotoLine(lineNo)));
+                }
+            }
+        }
+        if (items.isEmpty()) {
+            Ui.notice(this, "当前文件没有类、函数或导入");
+            return;
+        }
+        Ui.showMenu(this, anchor, "类名/导入分析（" + items.size() + "）",
+                items, false);
+    }
+
+    private void openImportAnalysis() {
+        try {
+            File f = new File(getFilesDir(), "import-analysis.txt");
+            Io.write(f, editor.getText().toString());
+            Intent intent = new Intent(this, ImportAnalysisActivity.class);
+            intent.putExtra("codePath", f.getAbsolutePath());
+            intent.putExtra("name", displayName);
+            String dir = filePath != null
+                    ? new File(filePath).getParent() : "";
+            intent.putExtra("projectDir", dir == null ? "" : dir);
+            startActivityForResult(intent, REQ_IMPORT_ANALYSIS);
+        } catch (Exception e) {
+            Ui.notice(this, "打开失败：" + e.getMessage());
+        }
+    }
+
     private void showOverflow(View anchor) {
         Ui.showMenu(this, anchor, displayName, Arrays.asList(
+                new Ui.MenuItem(R.drawable.ic_save, "保存",
+                        filePath == null && fileUri == null ? "保存为新文件" : "保存当前文件",
+                        () -> {
+                            if (filePath == null && fileUri == null) saveWithNameDialog();
+                            else saveCurrent(true);
+                        }),
                 new Ui.MenuItem(R.drawable.ic_play, "调试运行",
                         breakpoints.isEmpty() ? "点行号设断点，长按运行按钮也可"
                                 : "断点 " + breakpointsText(),
@@ -4711,6 +4911,9 @@ public class MainActivity extends Activity {
                 new Ui.MenuItem(R.drawable.ic_gear, "运行配置",
                         "参数 / 输入 / 环境变量 / 工作目录",
                         this::showRunConfig),
+                new Ui.MenuItem(R.drawable.ic_layers, "导入分析",
+                        "代码需要的库，勾选复制 import",
+                        this::openImportAnalysis),
                 new Ui.MenuItem(R.drawable.ic_sparkle, "AI 辅助",
                         "解释 / 修改 / 生成",
                         () -> showAiMenu(anchor))
@@ -6376,6 +6579,11 @@ public class MainActivity extends Activity {
                 if (line > 0) gotoLine(line);
                 break;
             }
+            case REQ_IMPORT_ANALYSIS: {
+                int line = data.getIntExtra("line", -1);
+                if (line > 0) gotoLine(line);
+                break;
+            }
             case REQ_SNIPPETS:
                 if (data != null) insertSnippet(data.getStringExtra("code"));
                 break;
@@ -7050,14 +7258,35 @@ public class MainActivity extends Activity {
     }
 
 
+    private static String canonPath(File f) {
+        try { return f.getCanonicalPath(); }
+        catch (Exception e) { return f.getAbsolutePath(); }
+    }
+
+    /** App-private projects root (/data/user/0/<pkg>/files/projects):
+     *  reachable in the file manager, but its plumbing ancestors
+     *  (files/, <pkg>/, /data/...) are not browsable levels. */
+    private boolean isProjectsRoot(File f) {
+        return f != null && canonPath(f).equals(
+                canonPath(prefs.projectsDir()));
+    }
+
+    private boolean isProjectsAncestor(File f) {
+        if (f == null) return false;
+        String path = canonPath(f);
+        return canonPath(prefs.projectsDir()).startsWith(
+                path + File.separator);
+    }
+
     /** File manager must not leave /storage/emulated/0 upward
-     *  (Yue): ancestors of the storage root clamp back to it.
-     *  App-private project dirs stay reachable via bookmarks. */
-    private static File clampStorageRoot(File target) {
+     *  (Yue), except the app-private projects dir which is
+     *  reachable; ancestors of either root clamp back to
+     *  /storage/emulated/0. */
+    private File clampStorageRoot(File target) {
         if (target == null) return new File("/storage/emulated/0");
         String path = target.getAbsolutePath();
         if ("/storage".equals(path) || "/storage/emulated".equals(path)
-                || "/".equals(path)) {
+                || "/".equals(path) || isProjectsAncestor(target)) {
             return new File("/storage/emulated/0");
         }
         return target;
@@ -7110,9 +7339,9 @@ public class MainActivity extends Activity {
     private boolean fmCanGoUp() {
         if (showBookmarks || fmSelectMode) return true;
         if (fmExternal) return fmExtTrailIds.size() > 1;
-        return treeRootDir().getParentFile() != null
-                && !"/storage/emulated/0".equals(
-                        treeRootDir().getAbsolutePath());
+        // Projects root can go up too: straight to internal storage.
+        return !"/storage/emulated/0".equals(
+                treeRootDir().getAbsolutePath());
     }
 
     /** @return true when handled (up / exit bookmarks / cancel select) */
@@ -7140,9 +7369,19 @@ public class MainActivity extends Activity {
             }
             return false;
         }
-        File parent = treeRootDir().getParentFile();
-        if (parent != null && !"/storage/emulated/0".equals(
-                treeRootDir().getAbsolutePath())) {
+        File cur = treeRootDir();
+        if ("/storage/emulated/0".equals(cur.getAbsolutePath())) {
+            return false;
+        }
+        // From the private projects root (or any plumbing ancestor
+        // of it) up goes straight to internal storage, never
+        // through files/ -> <pkg>/ -> /data/... levels.
+        if (isProjectsRoot(cur) || isProjectsAncestor(cur)) {
+            enterFmInternal(new File("/storage/emulated/0"));
+            return true;
+        }
+        File parent = cur.getParentFile();
+        if (parent != null) {
             enterFmInternal(parent);
             return true;
         }
@@ -7197,6 +7436,11 @@ public class MainActivity extends Activity {
         treeContainer.addView(line);
     }
 
+    private void addFmRow(View row, boolean hl, String key) {
+        row.setTag(key);
+        addFmRow(row, hl);
+    }
+
     private void renderFmInternal() {
         File dir = treeRootDir();
         File[] kids = dir.listFiles();
@@ -7217,6 +7461,14 @@ public class MainActivity extends Activity {
             }
             return a.getName().compareToIgnoreCase(b.getName());
         });
+        // ".." at the top goes up (projects root -> internal storage).
+        if (!fmSelectMode && treeQuery.isEmpty()
+                && !"/storage/emulated/0".equals(dir.getAbsolutePath())) {
+            addFmRow(DirectoryActivity.fmRow(this, "..",
+                    isProjectsRoot(dir) || isProjectsAncestor(dir)
+                            ? "返回内部存储" : "返回上一级",
+                    true, false, null, () -> fmGoUp(), null), false);
+        }
         if (sorted.isEmpty()) {
             treeContainer.addView(Ui.emptyState(this, R.drawable.ic_folder,
                     treeQuery.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
@@ -7239,11 +7491,16 @@ public class MainActivity extends Activity {
                     isDir, hl,
                     fmSelectMode ? fmSelected.contains(key) : null,
                     () -> onFmInternalClick(kid),
-                    () -> onFmLongPress(key)), hl);
+                    () -> onFmLongPress(key)), hl, key);
         }
     }
 
     private void renderFmExternal() {
+        if (!fmSelectMode && treeQuery.isEmpty()
+                && fmExtTrailIds.size() > 1) {
+            addFmRow(DirectoryActivity.fmRow(this, "..", "返回上一级",
+                    true, false, null, () -> fmGoUp(), null), false);
+        }
         List<DirectoryActivity.Doc> docs = DirectoryActivity
                 .listChildrenOf(this, Uri.parse(fmExtTreeUri),
                         fmCurrentDocId());
@@ -7266,7 +7523,7 @@ public class MainActivity extends Activity {
                     d.isDir, hl,
                     fmSelectMode ? fmSelected.contains(d.documentId) : null,
                     () -> onFmExternalClick(d),
-                    () -> onFmLongPress(d.documentId)), hl);
+                    () -> onFmLongPress(d.documentId)), hl, d.documentId);
         }
         if (shown == 0) {
             treeContainer.addView(Ui.emptyState(this, R.drawable.ic_folder,
@@ -7364,8 +7621,19 @@ public class MainActivity extends Activity {
 
     private void toggleFmSelected(String key) {
         if (!fmSelected.remove(key)) fmSelected.add(key);
-        if (fmSelected.isEmpty()) fmSelectMode = false;
-        renderTree();
+        if (fmSelected.isEmpty()) {
+            fmSelectMode = false;
+            renderTree();
+        } else if (treeContainer != null) {
+            for (int i = 0; i < treeContainer.getChildCount(); i++) {
+                View row = treeContainer.getChildAt(i);
+                if (key.equals(row.getTag())) {
+                    DirectoryActivity.updateFmRowSelection(row,
+                            fmSelected.contains(key));
+                    break;
+                }
+            }
+        }
         rebuildFmFooter();
         updateFmTitle();
     }
@@ -7618,7 +7886,14 @@ public class MainActivity extends Activity {
                     items.add(new Ui.MenuItem(R.drawable.ic_folder,
                             "在此新建文件夹",
                             () -> promptCreateExternal(d.documentId, true)));
-                    items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                    items.add(new Ui.MenuItem(R.drawable.ic_folder_plus, "新建文件夹", () -> {
+            if (fmExternal) {
+                promptCreateExternal(fmCurrentDocId(), true);
+            } else {
+                promptCreateInternal(treeRootDir(), true);
+            }
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
                             () -> {
                                 boolean added =
                                         DirectoryActivity.addExtBookmark(
@@ -7904,13 +8179,12 @@ public class MainActivity extends Activity {
     private void fileDrawerMenu(View anchor) {
         ensureFmState();
         List<Ui.MenuItem> items = new ArrayList<>();
-        items.add(new Ui.MenuItem(R.drawable.ic_save, "保存当前文件",
+        items.add(new Ui.MenuItem(R.drawable.ic_save_as, "另存为",
                 () -> {
-                    if (filePath == null && fileUri == null) {
-                        saveWithNameDialog();
-                    } else {
-                        saveCurrent(true);
-                    }
+                    pendingSaveAs = true;
+                    showBookmarks = false;
+                    refreshFileTree();
+                    Ui.notice(this, "选择文件夹后点底部「另存到此文件夹」");
                 }));
         items.add(new Ui.MenuItem(R.drawable.ic_plus, "新建文件", () -> {
             if (fmExternal) {
@@ -7949,13 +8223,18 @@ public class MainActivity extends Activity {
         saveFmScroll();
         syncFmState();
         Intent i = new Intent(this, DirectoryActivity.class);
-        i.putExtra("fm_mode", fmExternal ? "external" : "internal");
-        i.putExtra("fm_path",
-                fmExternal ? "" : treeRootDir().getAbsolutePath());
+        // Full-screen manager also locates the current tab file.
+        File tabParent = filePath != null
+                ? new File(filePath).getParentFile() : null;
+        boolean locateTab = tabParent != null && tabParent.isDirectory();
+        i.putExtra("fm_mode", locateTab ? "internal"
+                : fmExternal ? "external" : "internal");
+        i.putExtra("fm_path", locateTab ? tabParent.getAbsolutePath()
+                : fmExternal ? "" : treeRootDir().getAbsolutePath());
         i.putExtra("fm_tree", fmExternal ? fmExtTreeUri : "");
         i.putExtra("fm_doc", fmExternal ? fmCurrentDocId() : "");
         i.putExtra("fm_project", fmExternal ? fmExtProject : "");
-        i.putExtra("fm_highlight", fmHighlight);
+        i.putExtra("fm_highlight", filePath != null ? filePath : fileUri != null ? fileUri.toString() : fmHighlight);
         i.putExtra("fm_trail_ids",
                 fmExternal ? DirectoryActivity.joinTrail(fmExtTrailIds)
                         : "");
@@ -8647,8 +8926,16 @@ public class MainActivity extends Activity {
         try {
             captureActiveTab();
             for (Tab t : tabs) {
-                if (t.dirty() && (t.filePath != null || t.fileUri != null)) {
-                    Io.write(draftFileFor(t), t.content);
+                if (t.dirty()) {
+                    if (prefs.autoSave() && t.filePath != null) {
+                        Io.write(new File(t.filePath), t.content);
+                        t.savedContent = t.content;
+                        draftFileFor(t).delete();
+                    } else {
+                        // Untitled tabs too: their only copy used to be
+                        // a cache snapshot the system may reclaim.
+                        Io.write(draftFileFor(t), t.content);
+                    }
                 }
             }
             persistTabs();
@@ -8766,8 +9053,7 @@ public class MainActivity extends Activity {
         }
         // No exit confirmation: drafts and open tabs are persisted and
         // restored automatically on the next launch.
-        captureActiveTab();
-        persistTabs();
+        flushDraftsNow();
         super.onBackPressed();
     }
 
@@ -8827,6 +9113,23 @@ public class MainActivity extends Activity {
         if (showFile) {
             // Full-screen page may have navigated: same state here.
             applyFmSharedState();
+            // Opening the folder drawer locates the current tab:
+            // jump to its folder (incl. the private projects dir)
+            // and scroll to the file, wherever the manager was.
+            if (filePath != null) {
+                File cur = new File(filePath);
+                File parent = cur.getParentFile();
+                if (parent != null && parent.isDirectory()) {
+                    fmExternal = false;
+                    treeRootOverride = parent;
+                    fmInitialized = true;
+                }
+                fmHighlight = filePath;
+            } else if (fileUri != null) {
+                fmHighlight = fileUri.toString();
+            }
+            showBookmarks = false;
+            fmScrollToHighlight = true;
             refreshFileTree();
         }
     }
@@ -8922,9 +9225,11 @@ public class MainActivity extends Activity {
                 showBookmarks ? "书签 · 点按打开，长按菜单" : fmDisplayPath(),
                 11, Ui.MUTED, false);
         pathView.setTypeface(Typeface.MONOSPACE);
-        pathView.setSingleLine(true);
-        pathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        pathView.setBackground(Ui.bg(Ui.TRACK, 8, this));
+        pathView.setSingleLine(false);
+        pathView.setMaxLines(3);
+        pathView.setEllipsize(null);
+        pathView.setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE);
+        pathView.setBackground(Ui.bg(Ui.TRACK, Ui.R_SELECT, this));
         pathView.setPadding(Ui.dp(this, 9), Ui.dp(this, 6),
                 Ui.dp(this, 9), Ui.dp(this, 6));
         pathView.setMinHeight(Ui.dp(this, 44));
@@ -8979,6 +9284,28 @@ public class MainActivity extends Activity {
         if (fmSelectMode) {
             fmFooterBox.addView(fmSelectionBar());
             return;
+        }
+        if (pendingSaveAs) {
+            LinearLayout saveBar = Ui.row(this);
+            saveBar.setGravity(Gravity.CENTER_VERTICAL);
+            saveBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 4));
+            TextView saveHere = Ui.text(this, "另存到此文件夹", 13, Ui.BLUE_DARK, true);
+            saveHere.setGravity(Gravity.CENTER);
+            saveHere.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
+            saveHere.setMinHeight(Ui.dp(this, 44));
+            saveHere.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
+            saveHere.setClickable(true);
+            Ui.addRipple(saveHere, Ui.R_SELECT);
+            saveHere.setOnClickListener(v -> saveAsToDrawerDir());
+            saveBar.addView(saveHere, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            TextView cancel = Ui.text(this, "取消", 13, Ui.MUTED, false);
+            cancel.setGravity(Gravity.CENTER);
+            cancel.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
+            cancel.setMinHeight(Ui.dp(this, 44));
+            cancel.setClickable(true);
+            cancel.setOnClickListener(v -> { pendingSaveAs = false; rebuildFmFooter(); });
+            saveBar.addView(cancel);
+            fmFooterBox.addView(saveBar);
         }
         LinearLayout footer = Ui.row(this);
         footer.setGravity(Gravity.CENTER_VERTICAL);
@@ -9037,15 +9364,46 @@ public class MainActivity extends Activity {
         TextView count = Ui.text(this, "已选 " + fmSelected.size(), 12.5f,
                 Ui.TEXT, true);
         bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(fmSelBtn("全选", this::selectAllFmVisible));
-        bar.addView(fmSelBtn("压缩", this::compressFmSelected));
-        bar.addView(fmSelBtn("解压", this::unzipFmSelected));
-        bar.addView(fmSelBtn("更多", () -> fmSelectionMoreMenu(bar)));
-        bar.addView(fmSelBtn("取消", () -> {
+        bar.addView(fmSelIcon(R.drawable.ic_select_all, "全选", this::selectAllFmVisible));
+        bar.addView(fmSelIcon(R.drawable.ic_invert, "反选", this::invertFmVisible));
+        bar.addView(fmSelIcon(R.drawable.ic_archive, "压缩", this::compressFmSelected));
+        bar.addView(fmSelIcon(R.drawable.ic_unarchive, "解压", this::unzipFmSelected));
+        bar.addView(fmSelIcon(R.drawable.ic_dots, "更多", () -> fmSelectionMoreMenu(bar)));
+        bar.addView(fmSelIcon(R.drawable.ic_close, "取消", () -> {
             clearFmSelection();
             refreshFileTree();
         }));
         return bar;
+    }
+
+    private ImageView fmSelIcon(int icon, String desc, Runnable action) {
+        ImageView b = Ui.iconBtn(this, icon, desc);
+        b.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private void invertFmVisible() {
+        java.util.Set<String> visible = new java.util.LinkedHashSet<>();
+        if (fmExternal) {
+            for (DirectoryActivity.Doc doc : DirectoryActivity
+                    .listChildrenOf(this, Uri.parse(fmExtTreeUri),
+                            fmCurrentDocId())) {
+                if (fmMatchesQuery(doc.name)) visible.add(doc.documentId);
+            }
+        } else {
+            File[] kids = treeRootDir().listFiles();
+            if (kids != null) for (File k : kids) {
+                if (fmMatchesQuery(k.getName())) visible.add(k.getAbsolutePath());
+            }
+        }
+        for (String k : visible) {
+            if (!fmSelected.remove(k)) fmSelected.add(k);
+        }
+        fmSelectMode = !fmSelected.isEmpty();
+        renderTree();
+        rebuildFmFooter();
+        updateFmTitle();
     }
 
     private TextView fmSelBtn(String label, Runnable action) {

@@ -1439,6 +1439,7 @@ public final class ExtraDevTools {
                     if (name.isEmpty()) continue;
                     String key = PipCore.normalize(name);
                     if (!installed.containsKey(key)
+                            && !PipCore.isRuntimeProvided(name)
                             && !core.packProvides(name)
                             && !PipCore.BUILTIN.contains(key)
                             && reported.add(key)) {

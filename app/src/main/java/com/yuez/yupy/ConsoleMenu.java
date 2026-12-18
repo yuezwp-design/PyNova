@@ -70,15 +70,18 @@ public final class ConsoleMenu {
                                boolean dark, Host host, String tabText) {
         HorizontalScrollView scroll = new HorizontalScrollView(a);
         scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setBackgroundColor(dark ? 0xFF121822 : 0xFFF0F3F8);
+        scroll.setBackgroundColor(dark ? 0xFF101114 : 0xFFF3F0E9);
         LinearLayout row = Ui.row(a);
         row.setPadding(Ui.dp(a, 2), 0, Ui.dp(a, 2), 0);
         scroll.addView(row);
-        // Primary keys share exactly one screen width so End/清屏/粘贴
-        // are never cut off on narrow phones; symbols scroll after.
+        // Every primary key gets a >=44dp touch target (11 keys,
+        // smallest weight 1.1 of 13.2 total -> 528dp); on narrow
+        // phones the strip scrolls horizontally instead of
+        // squeezing keys to ~31dp.
         LinearLayout primary = Ui.row(a);
         int screenW = a.getResources().getDisplayMetrics().widthPixels;
-        row.addView(primary, Ui.lp(screenW - Ui.dp(a, 4),
+        row.addView(primary, Ui.lp(Math.max(screenW - Ui.dp(a, 4),
+                        Ui.dp(a, 532)),
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         addKey(a, primary, dark, "Tab", 1.1f, () -> {
             console.insertAtInput(tabText);
@@ -118,7 +121,7 @@ public final class ConsoleMenu {
                                String label, float weight,
                                Runnable action) {
         // Flat low text key, no card chip; hairline divider after it.
-        TextView chip = Ui.text(a, label, 12, dark ? 0xFFD6DEE9 : 0xFF2A3646, false);
+        TextView chip = Ui.text(a, label, 12, dark ? 0xFFD8D5CC : 0xFF2E3036, false);
         chip.setGravity(android.view.Gravity.CENTER);
         chip.setBackground(null);
         chip.setPadding(0, 0, 0, 0);
@@ -141,7 +144,7 @@ public final class ConsoleMenu {
                 ? Ui.lp(0, Ui.dp(a, 44), weight)
                 : Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(a, 44)));
         View divider = new View(a);
-        divider.setBackgroundColor(dark ? 0xFF232E3F : 0xFFE7EBF1);
+        divider.setBackgroundColor(dark ? 0xFF2A2C31 : 0xFFE8E3D9);
         LinearLayout.LayoutParams dlp = Ui.lp(Math.max(1, Ui.dp(a, 1)),
                 Ui.dp(a, 14));
         dlp.gravity = android.view.Gravity.CENTER_VERTICAL;

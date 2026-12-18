@@ -848,6 +848,7 @@ public class DirectoryActivity extends Activity {
             int bp = Ui.dp(c, 5);
             box.setPadding(bp, bp, bp, bp);
             box.setContentDescription(selected ? "已选" : "未选");
+            box.setTag("fmCheck");
             row.addView(box, Ui.lp(Ui.dp(c, 32), Ui.dp(c, 32)));
         }
         ImageView icon = new ImageView(c);
@@ -895,6 +896,26 @@ public class DirectoryActivity extends Activity {
             });
         }
         return row;
+    }
+
+    /** In-place checkbox/background update: no list rebuild. */
+    public static void updateFmRowSelection(View row, boolean selected) {
+        if (!(row instanceof ViewGroup)) return;
+        row.setBackgroundColor(selected ? Ui.BLUE_SOFT : 0);
+        ViewGroup g = (ViewGroup) row;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View ch = g.getChildAt(i);
+            if ("fmCheck".equals(ch.getTag()) && ch instanceof ImageView) {
+                ImageView box = (ImageView) ch;
+                box.setImageResource(selected ? R.drawable.ic_checkbox
+                        : R.drawable.ic_square);
+                box.setColorFilter(selected ? Ui.BLUE : Ui.FAINT);
+                box.setContentDescription(selected ? "已选" : "未选");
+                box.animate().scaleX(1.15f).scaleY(1.15f).setDuration(70)
+                        .withEndAction(() -> box.animate().scaleX(1f)
+                                .scaleY(1f).setDuration(70).start()).start();
+            }
+        }
     }
 
     public static String fmMeta(long modified, boolean dir, long size,
@@ -972,6 +993,7 @@ public class DirectoryActivity extends Activity {
             highlight = sp.getString("fm_state_highlight", "");
         }
         if (highlight == null) highlight = "";
+        scrollToHighlight = !highlight.isEmpty();
         String ids = in.getStringExtra("fm_trail_ids");
         if (ids == null) ids = sp.getString("fm_state_trail_ids", "");
         String names = in.getStringExtra("fm_trail_names");
@@ -1002,6 +1024,16 @@ public class DirectoryActivity extends Activity {
             external = false;
             File start = path != null && !path.isEmpty()
                     ? new File(path) : null;
+            // Current-tab highlight file wins: open in its folder
+            // (incl. the private projects dir) and scroll to it.
+            if (highlight != null && !highlight.isEmpty()) {
+                File hlFile = new File(highlight);
+                File hlParent = hlFile.getParentFile();
+                if (hlFile.isFile() && hlParent != null
+                        && hlParent.isDirectory()) {
+                    start = hlParent;
+                }
+            }
             if (start != null && start.isFile()) {
                 highlight = start.getAbsolutePath();
                 start = start.getParentFile();
@@ -1117,9 +1149,11 @@ public class DirectoryActivity extends Activity {
         // Accurate current path; tap to type a path and jump.
         pathView = Ui.text(this, "", 11.5f, Ui.MUTED, false);
         pathView.setTypeface(Typeface.MONOSPACE);
-        pathView.setSingleLine(true);
-        pathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        pathView.setBackground(Ui.bg(Ui.TRACK, 8, this));
+        pathView.setSingleLine(false);
+        pathView.setMaxLines(3);
+        pathView.setEllipsize(null);
+        pathView.setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE);
+        pathView.setBackground(Ui.bg(Ui.TRACK, Ui.R_SELECT, this));
         pathView.setPadding(Ui.dp(this, 10), Ui.dp(this, 7),
                 Ui.dp(this, 10), Ui.dp(this, 7));
         pathView.setMinHeight(Ui.dp(this, 44));
@@ -1160,7 +1194,8 @@ public class DirectoryActivity extends Activity {
                 + "，点击输入路径跳转");
         boolean canUp = showBookmarks || selectMode
                 || (external ? trailIds.size() > 1
-                        : dir.getParentFile() != null);
+                        : !"/storage/emulated/0".equals(
+                                dir.getAbsolutePath()));
         upBtn.setColorFilter(canUp ? Ui.TEXT : Ui.FAINT);
         // First entry always starts at the top; a scroll position
         // saved by an earlier session must not reopen the list
@@ -1219,6 +1254,11 @@ public class DirectoryActivity extends Activity {
         listBox.addView(line);
     }
 
+    private void addRow(View row, boolean hl, String key) {
+        row.setTag(key);
+        addRow(row, hl);
+    }
+
     private void renderInternal() {
         if (needsAllFilesAccess(dir)) {
             addRow(fmRow(this, "授权「所有文件访问」显示全部文件",
@@ -1242,6 +1282,14 @@ public class DirectoryActivity extends Activity {
             }
             return a.getName().compareToIgnoreCase(b.getName());
         });
+        // ".." at the top goes up (projects root -> internal storage).
+        if (!selectMode && query.isEmpty()
+                && !"/storage/emulated/0".equals(dir.getAbsolutePath())) {
+            addRow(fmRow(this, "..",
+                    isProjectsRoot(dir) || isProjectsAncestor(dir)
+                            ? "返回内部存储" : "返回上一级",
+                    true, false, null, this::goUpOrExit, null), false);
+        }
         if (sorted.isEmpty()) {
             listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
                     query.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
@@ -1261,11 +1309,15 @@ public class DirectoryActivity extends Activity {
                     isDir, hl,
                     selectMode ? selected.contains(key) : null,
                     () -> onInternalClick(kid),
-                    () -> onLongPress(key)), hl);
+                    () -> onLongPress(key)), hl, key);
         }
     }
 
     private void renderExternal() {
+        if (!selectMode && query.isEmpty() && trailIds.size() > 1) {
+            addRow(fmRow(this, "..", "返回上一级",
+                    true, false, null, this::goUpOrExit, null), false);
+        }
         List<Doc> docs = listChildrenOf(this, Uri.parse(treeUriStr),
                 currentDocId());
         docs.sort((a, b) -> {
@@ -1285,7 +1337,7 @@ public class DirectoryActivity extends Activity {
                     d.isDir, hl,
                     selectMode ? selected.contains(d.documentId) : null,
                     () -> onExternalClick(d),
-                    () -> onLongPress(d.documentId)), hl);
+                    () -> onLongPress(d.documentId)), hl, d.documentId);
         }
         if (shown == 0) {
             listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
@@ -1359,14 +1411,33 @@ public class DirectoryActivity extends Activity {
     }
 
 
+    private static String canonPath(File f) {
+        try { return f.getCanonicalPath(); }
+        catch (Exception e) { return f.getAbsolutePath(); }
+    }
+
+    /** App-private projects root (/data/user/0/<pkg>/files/projects):
+     *  reachable, but its plumbing ancestors are not levels. */
+    private boolean isProjectsRoot(File f) {
+        return f != null && canonPath(f).equals(
+                canonPath(prefs.projectsDir()));
+    }
+
+    private boolean isProjectsAncestor(File f) {
+        if (f == null) return false;
+        return canonPath(prefs.projectsDir()).startsWith(
+                canonPath(f) + File.separator);
+    }
+
     /** File manager must not leave /storage/emulated/0 upward
-     *  (Yue): ancestors of the storage root clamp back to it.
-     *  App-private project dirs stay reachable via bookmarks. */
-    private static File clampStorageRoot(File target) {
+     *  (Yue), except the app-private projects dir which is
+     *  reachable; ancestors of either root clamp back to
+     *  /storage/emulated/0. */
+    private File clampStorageRoot(File target) {
         if (target == null) return new File("/storage/emulated/0");
         String path = target.getAbsolutePath();
         if ("/storage".equals(path) || "/storage/emulated".equals(path)
-                || "/".equals(path)) {
+                || "/".equals(path) || isProjectsAncestor(target)) {
             return new File("/storage/emulated/0");
         }
         return target;
@@ -1435,10 +1506,17 @@ public class DirectoryActivity extends Activity {
                 refresh();
                 return;
             }
-        } else {
+        } else if (!"/storage/emulated/0".equals(
+                dir.getAbsolutePath())) {
+            // From the private projects root (or a plumbing
+            // ancestor of it) back goes straight to internal
+            // storage, never through files/ -> <pkg>/ -> /data.
+            if (isProjectsRoot(dir) || isProjectsAncestor(dir)) {
+                enterInternal(new File("/storage/emulated/0"));
+                return;
+            }
             File parent = dir.getParentFile();
-            if (parent != null && !"/storage/emulated/0".equals(
-                    dir.getAbsolutePath())) {
+            if (parent != null) {
                 enterInternal(parent);
                 return;
             }
@@ -1855,15 +1933,45 @@ public class DirectoryActivity extends Activity {
         TextView count = Ui.text(this, "已选 " + selected.size(), 13,
                 Ui.TEXT, true);
         bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selBtn("全选", this::selectAllVisible));
-        bar.addView(selBtn("压缩", this::compressSelected));
-        bar.addView(selBtn("解压", this::unzipSelected));
-        bar.addView(selBtn("更多", () -> selectionMoreMenu(bar)));
-        bar.addView(selBtn("取消", () -> {
+        bar.addView(selIcon(R.drawable.ic_select_all, "全选", this::selectAllVisible));
+        bar.addView(selIcon(R.drawable.ic_invert, "反选", this::invertVisible));
+        bar.addView(selIcon(R.drawable.ic_archive, "压缩", this::compressSelected));
+        bar.addView(selIcon(R.drawable.ic_unarchive, "解压", this::unzipSelected));
+        bar.addView(selIcon(R.drawable.ic_dots, "更多", () -> selectionMoreMenu(bar)));
+        bar.addView(selIcon(R.drawable.ic_close, "取消", () -> {
             clearSelection();
             refresh();
         }));
         return bar;
+    }
+
+    private ImageView selIcon(int icon, String desc, Runnable action) {
+        ImageView b = Ui.iconBtn(this, icon, desc);
+        b.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private void invertVisible() {
+        java.util.Set<String> visible = new java.util.LinkedHashSet<>();
+        if (external) {
+            for (Doc doc : listChildrenOf(this, Uri.parse(treeUriStr),
+                    currentDocId())) {
+                if (matchesQuery(doc.name)) visible.add(doc.documentId);
+            }
+        } else {
+            File[] kids = dir.listFiles();
+            if (kids != null) for (File k : kids) {
+                if (matchesQuery(k.getName())) visible.add(k.getAbsolutePath());
+            }
+        }
+        for (String k : visible) {
+            if (!selected.remove(k)) selected.add(k);
+        }
+        selectMode = !selected.isEmpty();
+        renderList();
+        rebuildFooter();
+        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
     }
 
     private TextView selBtn(String label, Runnable action) {
@@ -1902,8 +2010,18 @@ public class DirectoryActivity extends Activity {
 
     private void toggleSelected(String key) {
         if (!selected.remove(key)) selected.add(key);
-        if (selected.isEmpty()) selectMode = false;
-        renderList();
+        if (selected.isEmpty()) {
+            selectMode = false;
+            renderList();
+        } else {
+            for (int i = 0; i < listBox.getChildCount(); i++) {
+                View row = listBox.getChildAt(i);
+                if (key.equals(row.getTag())) {
+                    updateFmRowSelection(row, selected.contains(key));
+                    break;
+                }
+            }
+        }
         rebuildFooter();
         titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
     }

@@ -4,6 +4,19 @@
 
 [中文](#中文) · [English](#english)
 
+## v2.0.1 更新介绍
+
+**这一版 UI 风格和配色整体换了**：从之前的蓝色主色 + 大量悬浮卡片，换成 **Minimal Studio 极简高级风**。
+
+- **新配色**：浅色暖白背景 `#F7F7F5`、墨黑文字 `#191A18`、雾灰分割线 `#E9E9E5`，橄榄金 `#A18B4E` 只做小面积强调；深色单独设计为炭黑 `#171815` + 柔和金点缀，不简单反色。蓝色渐变、浅黄色底块全部去掉。
+- **新排版**：少用卡片，改用分组标题 + 细分割线 + 扁平列表；页面边距、顶栏、列表行、按钮与输入框高度统一，图标统一细线条、无彩色底块。
+- **选择态**：选中项保持方形微圆角（6dp）柔和底色，不再点击变圆/变胶囊/变黑块；选择卡片等宽、文字留边距。秒数签等小标签同步方形微圆角。
+- **窗口与衔接**：全局窗口按 MD 风格统一圆角、边距、行高与按钮；标签切换、代码库弹出、工具/思考展开加轻量淡入过渡，整体更丝滑；状态栏颜色自动适配浅/深主题。
+- **AI 更稳**：流断开自动续写、连接错误自动重试、生成期间防息屏断网；中断后思考与工具调用按顺序保留、不丢失、不乱序；长上下文只渲染最近消息、加载更早锚定滚动。
+- **新功能与修复**：导入分析页（不管有没有 import 都列出代码需要的库，复选复制 import 语句，默认不选）；编辑器保存/另存为/新建文件夹与同名判断、文件管理自动定位当前文件、私有项目目录可达；Pip 源全处统一、更新真执行校验、搜索旧版显示「更新」；未保存草稿落盘、设置新增自动保存开关；收藏保位与实心金星、代码框仅 Python 显示运行/插入。
+
+包名与签名不变，可覆盖安装 v2.0.0，数据不丢。完整更新内容见 [CHANGELOG.md](CHANGELOG.md)。下方界面截图为 v2.0.0（旧配色），v2.0.1 新界面以实际安装为准。
+
 ## v2.0.0 更新介绍
 
 相对 v1.9.8 的大版本更新：
@@ -79,7 +92,7 @@ AI 通过内置 MCP 工具真正操作 App 与项目，共 **86 个**（客户�
 
 ### 更新日志
 
-见 [CHANGELOG.md](CHANGELOG.md)，v2.0.0 相对 v1.9.8 的更新内容在其中。
+见 [CHANGELOG.md](CHANGELOG.md)，v2.0.1（UI 风格与配色整体更换）与 v2.0.0 的更新内容在其中。
 
 ### 说明
 
@@ -109,6 +122,10 @@ gradle :app:assembleDebug
 ## English
 
 PyNova is a Python interpreter and code editor for Android (arm64), with Python 3.12 built in.
+
+### What's new in v2.0.1
+
+**The UI style and color scheme have been completely redesigned** — from the previous blue theme with many floating cards to a **Minimal Studio** look: warm-white background (`#F7F7F5`), ink text (`#191A18`), mist-gray dividers (`#E9E9E5`), and olive-gold (`#A18B4E`) used only as a small accent; dark mode is separately designed in charcoal (`#171815`) with soft gold accents. Layouts use flat lists, group titles, and hairlines instead of cards, with unified margins, row heights, and thin-line icons. Selected items stay square with slight rounding (6dp) in a soft fill instead of turning round or black on tap. Dialogs follow a unified MD style, transitions are smoother, and the status bar adapts to light/dark themes automatically. Also included: AI stream auto-resume/retry with thinking and tool calls preserved in order after interruption, an import-analysis page, editor save/save-as improvements, Pip source/update fixes, draft persistence with an auto-save toggle, and more. Same package and signature — installs over v2.0.0 without losing data. Screenshots below show v2.0.0 (previous color scheme). See [CHANGELOG.md](CHANGELOG.md).
 
 ### What's new in v2.0.0
 

@@ -283,8 +283,8 @@ public class ConsoleActivity extends Activity {
         status.setSingleLine(true);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         status.setMaxWidth(Ui.dp(this, 120));
-        status.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
-        status.setPadding(Ui.dp(this, 10), Ui.dp(this, 2), Ui.dp(this, 10), Ui.dp(this, 2));
+        status.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
+        status.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
         status.setMinHeight(Ui.dp(this, 28));
         status.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams statusP = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -353,12 +353,12 @@ public class ConsoleActivity extends Activity {
                 theme.barFg, true),
                 Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView close = Ui.text(this, "关闭", 12, theme.barFg, true);
-        close.setPadding(Ui.dp(this, 10), Ui.dp(this, 4),
-                Ui.dp(this, 10), Ui.dp(this, 4));
+        close.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
+                Ui.dp(this, 12), Ui.dp(this, 5));
         close.setMinHeight(Ui.dp(this, 36));
         close.setMinWidth(Ui.dp(this, 44));
         close.setGravity(Gravity.CENTER);
-        close.setBackground(Ui.bg(theme.chipBg, 999, this));
+        close.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
         close.setClickable(true);
         Ui.pressable(close);
         close.setOnClickListener(v -> panel.setVisibility(View.GONE));
@@ -499,7 +499,7 @@ public class ConsoleActivity extends Activity {
             iv.setImageBitmap(bmp);
             iv.setAdjustViewBounds(true);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            iv.setBackground(Ui.bg(theme.chipBg, 8, this));
+            iv.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
             iv.setContentDescription("生成的图片 " + file.getName()
                     + "，长按保存到相册");
             iv.setClickable(true);
@@ -626,11 +626,11 @@ public class ConsoleActivity extends Activity {
                     theme.barFg, true);
             btn.setGravity(Gravity.CENTER);
             btn.setSingleLine(true);
-            btn.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
-                    Ui.dp(this, 4), Ui.dp(this, 4));
+            btn.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
+                    Ui.dp(this, 12), Ui.dp(this, 5));
             btn.setMinHeight(Ui.dp(this, 38));
             btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            btn.setBackground(Ui.bg(theme.chipBg, 999, this));
+            btn.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
             btn.setClickable(true);
             btn.setContentDescription("调试：" + def[0]);
             btn.setOnClickListener(v -> sendDebugCommand(command));

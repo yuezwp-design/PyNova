@@ -143,9 +143,9 @@ public class PipActivity extends Activity {
             TextView seg = Ui.text(this, TAB_LABELS[i], 14, Ui.BLUE_DARK, true);
             seg.setGravity(Gravity.CENTER);
             seg.setSingleLine(true);
-            seg.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            seg.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
             seg.setMinHeight(Ui.dp(this, 44));
-            Ui.addRipple(seg, 8);
+            Ui.addRipple(seg, Ui.R_SELECT);
             seg.setClickable(true);
             seg.setOnClickListener(v -> switchTab(tab));
             tabViews.add(seg);
@@ -153,12 +153,12 @@ public class PipActivity extends Activity {
         }
         LinearLayout.LayoutParams segLp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        segLp.setMargins(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), 0);
+        segLp.setMargins(Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 6), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 2));
         root.addView(segments, segLp);
         updateTabs();
 
         statusRow = Ui.row(this);
-        statusRow.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
+        statusRow.setPadding(Ui.dp(this, Ui.PAGE_PAD), 0, Ui.dp(this, Ui.PAGE_PAD), 0);
         progress = new ProgressBar(this);
         progress.setVisibility(View.INVISIBLE);
         progress.setIndeterminateTintList(ColorStateList.valueOf(Ui.BLUE));
@@ -183,7 +183,7 @@ public class PipActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         list = Ui.col(this);
-        list.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 16), Ui.dp(this, 20));
+        list.setPadding(Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 2), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 20));
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
@@ -207,6 +207,7 @@ public class PipActivity extends Activity {
         currentTab = tab;
         updateTabs();
         render(true);
+        Ui.smoothShow(list);
     }
 
     private void render(boolean animate) {
@@ -337,9 +338,9 @@ public class PipActivity extends Activity {
                 tileBg = greenSoft();
                 tileFg = Ui.GREEN;
                 btnBg = greenSoft();
-                // Uninstall/delete is deprioritised: muted grey,
-                // never a loud red button competing with install.
-                btnFg = actionKind == ACT_UNINSTALL ? Ui.FAINT : Ui.GREEN;
+                // Uninstall/delete in clear soft red (Yue: brighten
+                // it) — FAINT grey was near-invisible.
+                btnFg = actionKind == ACT_UNINSTALL ? Ui.RED : Ui.GREEN;
                 break;
             case ACT_UNSUPPORTED:
                 tileBg = Ui.BORDER;
@@ -381,8 +382,7 @@ public class PipActivity extends Activity {
         }
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         row.addView(Ui.spacer(this, 8, 1));
-        TextView btn = Ui.text(this, actionLabel, 12, btnFg,
-                actionKind != ACT_UNINSTALL);
+        TextView btn = Ui.text(this, actionLabel, 12, btnFg, true);
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
         btn.setMinWidth(Ui.dp(this, 48));
@@ -446,30 +446,45 @@ public class PipActivity extends Activity {
     private View sourceRow(int topMarginDp) {
         LinearLayout col = Ui.col(this);
         col.addView(Ui.text(this, "装包源（默认清华）", 12, Ui.MUTED, true));
-        android.widget.HorizontalScrollView scroll =
-                new android.widget.HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = Ui.row(this);
-        row.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-        for (String[] src : PipCore.SOURCES) {
-            // Flat text label, no capsule card: selected = blue
-            // text + underline, same as the tab bars.
+        // Equal-width 4-column grid (7 sources = 4 + 3 + filler),
+        // every chip the same width with text padding inside.
+        LinearLayout row = null;
+        for (int i = 0; i < PipCore.SOURCES.length; i++) {
+            String[] src = PipCore.SOURCES[i];
+            if (i % 4 == 0) {
+                row = Ui.row(this);
+                LinearLayout.LayoutParams rp = Ui.lp(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                rp.topMargin = Ui.dp(this, i == 0 ? 6 : 4);
+                col.addView(row, rp);
+            }
             boolean active = src[0].equals(core.sourceId());
             TextView chip = Ui.text(this, src[1], 13,
                     active ? Ui.BLUE_DARK : Ui.MUTED, active);
             chip.setGravity(android.view.Gravity.CENTER);
+            chip.setSingleLine(true);
             chip.setMinHeight(Ui.dp(this, 44));
-            chip.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
+            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                    Ui.dp(this, 12), Ui.dp(this, 6));
             chip.setBackground(active ? Ui.tabUnderline(this) : null);
             chip.setClickable(true);
-            Ui.addRipple(chip, 0);
+            Ui.addRipple(chip, Ui.R_SELECT);
             chip.setOnClickListener(v -> switchSource(src[0]));
             actionViews.add(chip);
-            if (row.getChildCount() > 0) row.addView(Ui.spacer(this, 8, 1));
-            row.addView(chip);
+            LinearLayout.LayoutParams cp = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            if (i % 4 > 0) cp.leftMargin = Ui.dp(this, 8);
+            row.addView(chip, cp);
         }
-        scroll.addView(row);
-        col.addView(scroll);
+        int rem = PipCore.SOURCES.length % 4;
+        if (rem != 0 && row != null) {
+            for (int i = rem; i < 4; i++) {
+                LinearLayout.LayoutParams fp = Ui.lp(0, 1, 1);
+                fp.leftMargin = Ui.dp(this, 8);
+                row.addView(new View(this), fp);
+            }
+        }
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = Ui.dp(this, topMarginDp);
@@ -520,12 +535,18 @@ public class PipActivity extends Activity {
     // ---------- tab: 库 ----------
 
     private void buildLibrary() {
+        LinearLayout headRow = Ui.row(this);
+        headRow.setGravity(Gravity.CENTER_VERTICAL);
+        headRow.addView(Ui.text(this, "包管理", 16, Ui.TEXT, true),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView check = Ui.button(this,
                 checkingUpdates ? "检测中…" : "检测更新", false);
         check.setOnClickListener(v -> checkUpdates());
+        headRow.addView(check);
         LinearLayout.LayoutParams ckp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ckp.bottomMargin = Ui.dp(this, 12);
-        list.addView(check, ckp);
+        ckp.topMargin = Ui.dp(this, 8);
+        ckp.bottomMargin = Ui.dp(this, 4);
+        list.addView(headRow, ckp);
         Map<String, String> installed = installedMap();
         List<String[]> userRows = new ArrayList<>();
         for (String[] row : core.listInstalled()) {
@@ -541,17 +562,26 @@ public class PipActivity extends Activity {
             for (String[] row : userRows) {
                 String name = row[0];
                 String latest = latestMap.get(PipCore.normalize(name));
-                boolean hasUpdate = PipCore.isNewer(latest, row[1]);
+                boolean packDep = core.packProvides(name)
+                        && !core.isUserInstalled(name);
+                boolean hasUpdate = core.canPipUpgrade(name)
+                        && PipCore.isNewer(latest, row[1]);
                 String subtitle = (row[1].isEmpty() ? "已安装到本机"
                         : "库包".equals(row[1]) ? "GitHub 库包已安装"
                         : "版本 " + row[1])
-                        + (latest == null ? ""
+                        + (packDep ? " · 库包依赖，随库包更新"
+                                : latest == null ? ""
                                 : hasUpdate ? " · 最新 " + latest + " 有更新"
                                 : " · 已是最新");
                 if (hasUpdate) {
                     addRow(group, pkgRow(name, subtitle, "更新", ACT_INSTALL,
                             () -> install(name, latest),
                             () -> installedMenu(name)));
+                } else if (packDep) {
+                    addRow(group, pkgRow(name, subtitle, "随库包", ACT_DONE,
+                            () -> Ui.notice(this, name
+                                    + " 是库包带入的原生依赖，随库包更新，不能单独升级"),
+                            null));
                 } else {
                     addRow(group, pkgRow(name, subtitle, "卸载", ACT_UNINSTALL,
                             () -> confirmUninstall(name),
@@ -580,8 +610,9 @@ public class PipActivity extends Activity {
             }
         }
         list.addView(builtin);
-        list.addView(note("内置库可删除（禁用导入）并随时恢复；删除不占空间回收，"
-                + "文件随 App 预置。numpy、pillow、matplotlib 是原生包，只能预置。"));
+        list.addView(note("内置包分类规则：随 App 预置、不走 PyPI 升级（升级随 App 版本）；"
+                + "可删除（禁用导入）并随时恢复，删除不回收空间；同名纯 Python 包手动安装后"
+                + "以 site-packages 版本优先。GitHub 库包在「方案」里更新。"));
     }
 
     /** Check PyPI latest versions for installed + builtin packages. */
@@ -592,21 +623,34 @@ public class PipActivity extends Activity {
         exec.execute(() -> {
             List<String> names = new ArrayList<>();
             for (String[] row : core.listInstalled()) {
-                if ("内置".equals(row[1]) || "已禁用".equals(row[1])) continue;
+                // Builtin/pack rows never upgrade via PyPI: builtin
+                // upgrades ship with the app, packs via GitHub.
+                if ("内置".equals(row[1]) || "已禁用".equals(row[1])
+                        || "库包".equals(row[1])) continue;
+                if (!core.canPipUpgrade(row[0])) continue;
                 names.add(row[0]);
             }
             int updates = 0;
-            Map<String, String> found = new HashMap<>();
+            Map<String, String> found = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(4);
+            java.util.List<java.util.concurrent.Future<?>> jobs = new ArrayList<>();
             for (String name : names) {
-                try {
-                    String latest = core.latestVersion(name);
-                    if (!latest.isEmpty()) {
-                        found.put(PipCore.normalize(name), latest);
-                    }
-                } catch (Exception ignored) {}
+                jobs.add(pool.submit(() -> {
+                    try {
+                        String latest = core.latestVersion(name);
+                        if (!latest.isEmpty()) {
+                            found.put(PipCore.normalize(name), latest);
+                        }
+                    } catch (Exception ignored) {}
+                }));
             }
+            for (java.util.concurrent.Future<?> j : jobs) {
+                try { j.get(); } catch (Exception ignored) {}
+            }
+            pool.shutdown();
             for (String[] row : core.listInstalled()) {
-                if ("内置".equals(row[1]) || "已禁用".equals(row[1])) continue;
+                if (!core.canPipUpgrade(row[0])) continue;
                 if (PipCore.isNewer(found.get(PipCore.normalize(row[0])),
                         row[1])) updates++;
             }
@@ -713,8 +757,24 @@ public class PipActivity extends Activity {
                 addRow(group, pkgRow(name, subtitle, "内置", ACT_BUILTIN,
                         () -> builtinNotice(name), null));
             } else if (installed.containsKey(PipCore.normalize(name))) {
-                addRow(group, pkgRow(name, subtitle, "已装", ACT_DONE,
-                        () -> Ui.notice(this, name + " 已安装到本机"), null));
+                String have = installed.get(PipCore.normalize(name));
+                if (core.canPipUpgrade(name)
+                        && PipCore.isNewer(version, have)) {
+                    addRow(group, pkgRow(name,
+                            subtitle + " · 已装 " + have + "，可更新",
+                            "更新", ACT_INSTALL,
+                            () -> install(name, version), null));
+                } else {
+                    addRow(group, pkgRow(name,
+                            subtitle + (have == null || have.isEmpty()
+                                    || "库包".equals(have) ? ""
+                                    : " · 已装 " + have),
+                            "已装", ACT_DONE,
+                            () -> Ui.notice(this, core.packProvides(name)
+                                    && !core.isUserInstalled(name)
+                                    ? name + " 已随库包安装，随库包更新"
+                                    : name + " 已安装到本机"), null));
+                }
             } else if (noPure || isUnsupported(name)) {
                 addRow(group, pkgRow(name, subtitle, "暂不支持", ACT_UNSUPPORTED,
                         () -> unsupportedDialog(name), null));
@@ -1330,6 +1390,29 @@ public class PipActivity extends Activity {
                     appendLog(note);
                     if (note.contains("已跳过") || note.contains("安装失败")) warnings.add(note);
                     if (note.contains("已随 App 预置") || note.endsWith(" 已安装")) already = note;
+                }
+                if (version != null && !version.isEmpty()) {
+                    String now = core.installedVersion(name);
+                    if (!version.equals(now)) {
+                        appendLog("更新未生效：" + name + " 仍是 "
+                                + (now.isEmpty() ? "未安装" : now));
+                        setBusy(false, "");
+                        setStatus("更新未生效：" + name + " 仍是 "
+                                + (now.isEmpty() ? "未安装" : now), Ui.RED);
+                        ui.post(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            refreshAfterChange();
+                            Ui.showDialog(this, "更新未生效",
+                                    name + " 没有更新到 " + version
+                                            + "，当前仍是 "
+                                            + (now.isEmpty() ? "未安装" : now)
+                                            + "。原生/库包依赖不能单独升级。",
+                                    null, new String[]{"知道了"}, null,
+                                    new Ui.DialogButton[]{null});
+                        });
+                        return;
+                    }
+                    latestMap.put(PipCore.normalize(name), version);
                 }
                 setBusy(false, already != null ? already
                         : name + " 安装完成，重新运行代码即可 import");

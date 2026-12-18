@@ -12,6 +12,18 @@ import java.nio.charset.StandardCharsets;
 public final class Io {
     private Io() {}
 
+    /** One display prefix for app-private paths: Python reports
+     *  the canonical /data/data/<pkg>/... while Java reports
+     *  /data/user/0/<pkg>/... for the same directory. Normalize
+     *  every user/tool-visible path to the /data/user/0 form. */
+    public static String displayPath(String path) {
+        if (path == null) return null;
+        if (path.startsWith("/data/data/")) {
+            return "/data/user/0/" + path.substring("/data/data/".length());
+        }
+        return path;
+    }
+
     /** Strip a leading UTF-8 BOM wherever text enters the app. */
     public static String stripBom(String text) {
         if (text == null) return null;

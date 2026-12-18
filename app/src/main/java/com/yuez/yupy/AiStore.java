@@ -892,6 +892,17 @@ public final class AiStore {
         for (Assistant a : out) {
             if (SelfCheck.ASSISTANT_ID.equals(a.id)) hasSelfCheck = true;
         }
+        if (BuildConfig.DEV_TOOLS) {
+            boolean promptUpdated = false;
+            for (Assistant a : out) {
+                if (SelfCheck.ASSISTANT_ID.equals(a.id)
+                        && !SelfCheck.PROMPT_FULL.equals(a.systemPrompt)) {
+                    a.systemPrompt = SelfCheck.PROMPT_FULL;
+                    promptUpdated = true;
+                }
+            }
+            if (promptUpdated) writeAssistants(out);
+        }
         if (BuildConfig.DEV_TOOLS && !hasSelfCheck && !out.isEmpty()) {
             out.add(builtinAssistant(SelfCheck.ASSISTANT_ID,
                     SelfCheck.ASSISTANT_NAME, SelfCheck.PROMPT_FULL));

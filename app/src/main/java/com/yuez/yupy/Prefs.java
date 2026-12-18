@@ -180,9 +180,12 @@ public final class Prefs {
             return sp.getBoolean("pip_mirror_tsinghua", true)
                     ? "tsinghua" : "official";
         }
-        return id;
+        String valid = PipCore.resolveSourceId(id);
+        return valid != null ? valid : "tsinghua";
     }
     public void setPipSource(String id) {
+        String valid = PipCore.resolveSourceId(id);
+        if (valid != null) id = valid;
         sp.edit().putString("pip_source", id)
                 .putBoolean("pip_mirror_tsinghua", !"official".equals(id))
                 .apply();
@@ -196,6 +199,8 @@ public final class Prefs {
     public boolean lineNumbers() { return sp.getBoolean("line_numbers", true); }
     public void setLineNumbers(boolean v) { sp.edit().putBoolean("line_numbers", v).apply(); }
     public boolean completion() { return sp.getBoolean("completion", true); }
+    public boolean autoSave() { return sp.getBoolean("auto_save", true); }
+    public void setAutoSave(boolean v) { sp.edit().putBoolean("auto_save", v).apply(); }
     public void setCompletion(boolean v) { sp.edit().putBoolean("completion", v).apply(); }
     public boolean storageGuideShown() { return sp.getBoolean("storage_guide_shown", false); }
     public void setStorageGuideShown() { sp.edit().putBoolean("storage_guide_shown", true).apply(); }

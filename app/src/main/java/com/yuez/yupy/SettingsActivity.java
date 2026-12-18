@@ -65,7 +65,8 @@ public class SettingsActivity extends Activity {
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
         LinearLayout bar = Ui.row(this);
-        bar.setBackgroundColor(Ui.CARD);
+        // BG, not CARD: status bar is BG, CARD drew a seam under it.
+        bar.setBackgroundColor(Ui.BG);
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         ImageView back = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         back.setOnClickListener(v -> onBackPressed());
@@ -238,6 +239,10 @@ public class SettingsActivity extends Activity {
         editorGroup.addView(insetDivider());
         editorGroup.addView(switchRow(R.drawable.ic_bulb, "启用自动补全", "输入时预测候选，点选插入",
                 prefs.completion(), prefs::setCompletion));
+        editorGroup.addView(insetDivider());
+        editorGroup.addView(switchRow(R.drawable.ic_save, "自动保存",
+                "有路径的文件编辑后自动写回原文件；未命名文件存草稿",
+                prefs.autoSave(), prefs::setAutoSave));
         editorGroup.addView(insetDivider());
         editorGroup.addView(valueRow(R.drawable.ic_keyboard, "底栏快捷键",
                 "短按/长按功能、插入文本、拖动排序", "",
@@ -463,7 +468,7 @@ public class SettingsActivity extends Activity {
         tile.setBackground(null);
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
-        iv.setColorFilter(Ui.BLUE_DARK);
+        iv.setColorFilter(Ui.TEXT);
         int pad = Ui.dp(this, 8);
         iv.setPadding(pad, pad, pad, pad);
         tile.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
@@ -503,7 +508,7 @@ public class SettingsActivity extends Activity {
             if (i < dotColors.length - 1) dots.addView(Ui.spacer(this, 5, 1));
         }
         preview.addView(dots);
-        preview.addView(codeLine(dark ? 0xFF7FB2FF : Ui.BLUE_DARK, 44, 0));
+        preview.addView(codeLine(dark ? 0xFFC9B37E : Ui.BLUE_DARK, 44, 0));
         preview.addView(codeLine(dark ? Ui.YELLOW : 0xFFB26A00, 30, 10));
         preview.addView(codeLine(dark ? 0xFF6FE3B4 : Ui.GREEN, 40, 10));
         option.addView(preview, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -703,7 +708,7 @@ public class SettingsActivity extends Activity {
         value.setGravity(Gravity.CENTER);
         value.setMinWidth(Ui.dp(this, 40));
         value.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
-        value.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
+        value.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
         row.addView(value);
         col.addView(row);
         SeekBar bar = new SeekBar(this);
@@ -760,6 +765,7 @@ public class SettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (Ui.recreateIfThemeStale(this)) return;
+        Ui.applyTheme(this); // reassert status/nav bar after subpages
         // Default-model summary may have changed inside AI settings.
         if ("ai".equals(currentCategory)) showCategory("ai");
     }

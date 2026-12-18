@@ -32,7 +32,7 @@ public class AboutActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         LinearLayout list = Ui.col(this);
-        list.setPadding(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), Ui.dp(this, 24));
+        list.setPadding(Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 4), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 24));
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
@@ -90,7 +90,6 @@ public class AboutActivity extends Activity {
         list.addView(openSource);
         if (!privacy) {
             list.addView(updateSection());
-            list.addView(packSection());
         }
 
         setContentView(root);
@@ -151,15 +150,14 @@ public class AboutActivity extends Activity {
         LinearLayout box = Ui.col(this);
         box.setBackground(null);
         box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-        box.addView(Ui.divider(this));
         LinearLayout head = Ui.row(this);
         ImageView avatar = new ImageView(this);
         avatar.setImageResource(R.drawable.ic_sparkle);
-        avatar.setColorFilter(Ui.BLUE_DARK);
-        avatar.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
+        avatar.setColorFilter(Ui.TEXT);
+        avatar.setBackground(null);
         int ap = Ui.dp(this, 10);
         avatar.setPadding(ap, ap, ap, ap);
-        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        avatar.setScaleType(ImageView.ScaleType.FIT_CENTER);
         // True circular avatar once the QQ photo loads.
         avatar.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override
@@ -268,13 +266,12 @@ public class AboutActivity extends Activity {
         LinearLayout box = Ui.col(this);
         box.setBackground(null);
         box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-        box.addView(Ui.divider(this));
         LinearLayout head = Ui.row(this);
         FrameLayout tile = new FrameLayout(this);
         tile.setBackground(null);
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
-        iv.setColorFilter(Ui.BLUE_DARK);
+        iv.setColorFilter(Ui.TEXT);
         int pad = Ui.dp(this, 8);
         iv.setPadding(pad, pad, pad, pad);
         tile.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
@@ -299,7 +296,6 @@ public class AboutActivity extends Activity {
     private View updateSection() {
         LinearLayout box = Ui.col(this);
         box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-        box.addView(Ui.divider(this));
         LinearLayout head = Ui.row(this);
         TextView title = Ui.text(this, "检测更新", 15, Ui.TEXT, true);
         head.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));

@@ -37,9 +37,12 @@ public final class Ui {
     public static boolean dark;
     public static int BG, CARD, BORDER, TEXT, MUTED, FAINT, TRACK;
     public static int BLUE, BLUE_DARK, BLUE_SOFT, YELLOW, RED, RED_SOFT, GREEN;
-    public static final int MENU_DARK_BG = 0xFF1C2534;
-    public static final int MENU_DARK_FG = 0xFFF2F5FA;
-    public static final int MENU_DARK_MUTED = 0xFFA7B4C6;
+    public static final int MENU_DARK_BG = 0xFF1F201D;
+    public static final int MENU_DARK_FG = 0xFFF2F1EC;
+    public static final int MENU_DARK_MUTED = 0xFFA8A9A2;
+    // Minimal Studio tokens: one radius/spacing/type scale app-wide.
+    public static final int PAGE_PAD = 20, R_CARD = 14, R_INFO = 16,
+            R_SHEET = 24, R_CTRL = 12, ROW_H = 64, ICON = 22;
     private static final java.util.Map<Activity, String> appliedSignatures =
             new java.util.WeakHashMap<>();
 
@@ -113,19 +116,21 @@ public final class Ui {
     private static void setPalette(boolean d) {
         dark = d;
         if (d) {
-            // Layered slate-indigo dark: deep background, lifted cards,
-            // soft borders, bright-but-not-glaring text, one blue accent.
-            BG = 0xFF0E1219; CARD = 0xFF161D28; BORDER = 0xFF232E3F; TRACK = 0xFF1C2635;
-            TEXT = 0xFFF2F5FA; MUTED = 0xFFA7B4C6; FAINT = 0xFF718096;
-            BLUE = 0xFF4C9AFF; BLUE_DARK = 0xFFA8CCFF; BLUE_SOFT = 0xFF1D2F4D;
-            YELLOW = 0xFFF5C66B; RED = 0xFFFF8589; RED_SOFT = 0xFF40242B;
-            GREEN = 0xFF45D69A;
+            // Minimal Studio dark: charcoal, lifted neutral surfaces,
+            // soft olive-gold only as a small accent.
+            BG = 0xFF171815; CARD = 0xFF1F201D; BORDER = 0xFF2C2D29; TRACK = 0xFF262723;
+            TEXT = 0xFFF2F1EC; MUTED = 0xFFA8A9A2; FAINT = 0xFF777872;
+            BLUE = 0xFFA18B4E; BLUE_DARK = 0xFFC9B37E; BLUE_SOFT = 0xFF262723;
+            YELLOW = 0xFFC9B37E; RED = 0xFFE08A8A; RED_SOFT = 0xFF332222;
+            GREEN = 0xFF5FBF8F;
         } else {
-            BG = 0xFFFBFCFD; CARD = 0xFFFFFFFF; BORDER = 0xFFE7EBF1; TRACK = 0xFFEDF1F6;
-            TEXT = 0xFF1B2430; MUTED = 0xFF6B7787; FAINT = 0xFF9AA6B5;
-            BLUE = 0xFF2F7CF6; BLUE_DARK = 0xFF1756C4; BLUE_SOFT = 0xFFEAF2FE;
-            YELLOW = 0xFFFFC94D; RED = 0xFFE5484D; RED_SOFT = 0xFFFDECEC;
-            GREEN = 0xFF1F9D66;
+            // Minimal Studio light: warm white, ink, graphite,
+            // olive-gold accent; soft fills stay neutral, not cream.
+            BG = 0xFFF7F7F5; CARD = 0xFFFFFFFF; BORDER = 0xFFE9E9E5; TRACK = 0xFFEFEFEC;
+            TEXT = 0xFF191A18; MUTED = 0xFF777872; FAINT = 0xFFA5A69F;
+            BLUE = 0xFF191A18; BLUE_DARK = 0xFFA18B4E; BLUE_SOFT = 0xFFEFEFEC;
+            YELLOW = 0xFFA18B4E; RED = 0xFFC0453E; RED_SOFT = 0xFFF6E9E8;
+            GREEN = 0xFF39966B;
         }
     }
 
@@ -139,7 +144,7 @@ public final class Ui {
         appliedSignatures.put(a, prefs.themeSignature());
         Window w = a.getWindow();
         if (w != null) {
-            w.setStatusBarColor(CARD);
+            w.setStatusBarColor(BG);
             // Nav bar same as page BG + no divider: CARD nav bar
             // against BG page drew a second line at the bottom of
             // every page (last row hairline + nav boundary).
@@ -159,6 +164,23 @@ public final class Ui {
                 flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             }
             w.getDecorView().setSystemUiVisibility(flags);
+            // Status bar auto-adapts: icon brightness follows the
+            // actual bar colour luminance, not just the theme flag.
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                double lum = (0.299 * android.graphics.Color.red(BG)
+                        + 0.587 * android.graphics.Color.green(BG)
+                        + 0.114 * android.graphics.Color.blue(BG)) / 255.0;
+                android.view.WindowInsetsController ic =
+                        w.getInsetsController();
+                if (ic != null) {
+                    int mask = android.view.WindowInsetsController
+                            .APPEARANCE_LIGHT_STATUS_BARS
+                            | android.view.WindowInsetsController
+                            .APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    ic.setSystemBarsAppearance(lum > 0.6 ? mask : 0, mask);
+                }
+                w.setStatusBarContrastEnforced(false);
+            }
             w.setBackgroundDrawable(new ColorDrawable(BG));
         }
     }
@@ -224,13 +246,25 @@ public final class Ui {
         // corners but no border: colour means something again,
         // without turning the block back into an outlined card.
         if (color == BG || color == CARD) return flatBg(c);
-        return bg(color, 10, c);
+        return bg(color, R_CARD, c);
     }
 
     /** Active tab/chip: rounded soft-blue selected background,
      *  low and harmonious, never a sharp square or big circle. */
+    public static final float R_SELECT = 6;
+    /** Selected tab/chip/Pip label: rectangular, slight 6dp radius,
+     *  vertically inset so a 44dp touch target never reads as a
+     *  circle/pill. Never 999/half-height here. */
+    public static Drawable selectionBg(Context c) {
+        return new android.graphics.drawable.InsetDrawable(
+                bg(BLUE_SOFT, R_SELECT, c), 0, dp(c, 4), 0, dp(c, 4));
+    }
+    public static Drawable selectionBg(Context c, int color) {
+        return new android.graphics.drawable.InsetDrawable(
+                bg(color, R_SELECT, c), 0, dp(c, 4), 0, dp(c, 4));
+    }
     public static Drawable tabUnderline(Context c) {
-        return bg(BLUE_SOFT, 999, c);
+        return selectionBg(c);
     }
 
     /** Compatibility alias for pages not yet migrated to flat rows. */
@@ -410,7 +444,7 @@ public final class Ui {
     }
 
     public static android.graphics.drawable.Drawable ripple(Context c, float radiusDp) {
-        int color = dark ? 0x33FFFFFF : 0x1F1756C4;
+        int color = dark ? 0x33FFFFFF : 0x14191A18;
         GradientDrawable mask = bg(0xFFFFFFFF, radiusDp, c);
         return new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(color), null, mask);
@@ -444,6 +478,15 @@ public final class Ui {
         });
     }
 
+    /** Smooth tab/page handoff: short fade+rise, ends fully visible. */
+    public static void smoothShow(View v) {
+        v.setVisibility(View.VISIBLE);
+        v.animate().cancel();
+        v.setAlpha(0f); v.setTranslationY(dp(v.getContext(), 4));
+        v.animate().alpha(1f).translationY(0f).setDuration(180)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(() -> { v.setAlpha(1f); v.setTranslationY(0f); }).start();
+    }
     /** Fade + rise entrance for a view (list rows, cards, bars). */
     public static void enter(View v, int delayMs) {
         v.setAlpha(0f);
@@ -483,9 +526,9 @@ public final class Ui {
 
     public static LinearLayout topBar(Activity a, String title, String subtitle, boolean back) {
         LinearLayout bar = row(a);
-        bar.setBackgroundColor(CARD);
-        bar.setPadding(dp(a, 4), dp(a, 2), dp(a, 8), dp(a, 2));
-        bar.setMinimumHeight(dp(a, 52));
+        bar.setBackgroundColor(BG);
+        bar.setPadding(dp(a, 8), dp(a, 2), dp(a, 12), dp(a, 2));
+        bar.setMinimumHeight(dp(a, 56));
         if (back) {
             ImageView iv = iconBtn(a, R.drawable.ic_back, "返回");
             iv.setOnClickListener(v -> a.onBackPressed());
@@ -534,7 +577,7 @@ public final class Ui {
         ImageView iv = new ImageView(c);
         iv.setImageResource(res);
         iv.setContentDescription(desc);
-        int pad = dp(c, 12);
+        int pad = dp(c, 11);
         iv.setPadding(pad, pad, pad, pad);
         iv.setLayoutParams(lp(dp(c, 44), dp(c, 44)));
         iv.setColorFilter(TEXT);
@@ -551,8 +594,8 @@ public final class Ui {
     public static void styleSwitch(android.widget.Switch sw) {
         sw.setShowText(false);
         Context c = sw.getContext();
-        int onTrack = dark ? 0xFF3D8BFD : 0xFF1756C4;
-        int offTrack = dark ? 0xFF232E3F : 0xFFC9D3E0;
+        int onTrack = dark ? 0xFFA18B4E : 0xFF191A18;
+        int offTrack = dark ? 0xFF2C2D29 : 0xFFD9D9D4;
         android.graphics.drawable.StateListDrawable track =
                 new android.graphics.drawable.StateListDrawable();
         track.addState(new int[]{android.R.attr.state_checked},
@@ -564,7 +607,7 @@ public final class Ui {
         thumb.addState(new int[]{android.R.attr.state_checked},
                 switchThumb(c, Color.WHITE, onTrack));
         thumb.addState(new int[]{},
-                switchThumb(c, dark ? 0xFF8FA3BC : Color.WHITE, dark ? 0xFF3A4A63 : offTrack));
+                switchThumb(c, dark ? 0xFFA8A9A2 : Color.WHITE, dark ? 0xFF45463F : offTrack));
         sw.setThumbDrawable(thumb);
         sw.setSwitchMinWidth(dp(c, 48));
         sw.setMinimumHeight(dp(c, 44));
@@ -574,7 +617,7 @@ public final class Ui {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
         d.setColor(color);
-        if (dark) d.setStroke(Math.max(1, dp(c, 1)), 0xFF3A4A63);
+        if (dark) d.setStroke(Math.max(1, dp(c, 1)), 0xFF45463F);
         d.setCornerRadius(dp(c, 999));
         d.setSize(dp(c, 48), dp(c, 28));
         return d;
@@ -607,7 +650,7 @@ public final class Ui {
         b.setGravity(Gravity.CENTER);
         b.setContentDescription(desc);
         b.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
-        b.setMinimumWidth(dp(c, 44));
+        b.setMinimumWidth(dp(c, 56));
         b.setMinimumHeight(dp(c, 44));
         b.setBackground(ripple(c, 10));
         b.setClickable(true);
@@ -616,18 +659,31 @@ public final class Ui {
     }
 
     public static TextView button(Context c, String s, boolean primary) {
-        TextView b = text(c, s, 14, primary ? Color.WHITE : BLUE_DARK, true);
+        TextView b = text(c, s, 14, primary ? (dark ? 0xFF191A18 : Color.WHITE) : TEXT, true);
         b.setGravity(Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        b.setMinimumHeight(dp(c, 44));
-        b.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
-        // Rounded buttons: primary blue, secondary neutral track.
-        b.setBackground(primary ? bg(BLUE, 12, c) : bg(TRACK, 12, c));
-        addRipple(b, 12);
+        b.setMinimumHeight(dp(c, 48));
+        b.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
+        // Primary ink (olive-gold in dark), secondary neutral track.
+        b.setBackground(primary ? bg(BLUE, R_CTRL, c) : bg(TRACK, R_CTRL, c));
+        addRipple(b, R_CTRL);
         b.setClickable(true);
         pressable(b);
         return b;
+    }
+
+    /** One soft selected style for every chip/filter/search-provider:
+     *  neutral soft fill + ink bold text when active, transparent +
+     *  muted text otherwise. Never an ink/black block with white text,
+     *  so tapping a chip does not flash a harsh colour change. */
+    public static void styleChip(Context c, TextView b, boolean active) {
+        b.setTextColor(active ? TEXT : MUTED);
+        b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        b.setBackground(active ? selectionBg(c) : null);
+        int px = Math.max(b.getPaddingLeft(), dp(c, 16));
+        int py = Math.max(b.getPaddingTop(), dp(c, 6));
+        b.setPadding(px, py, px, py);
     }
 
     public static TextView chip(Context c, String s, boolean active) {
@@ -635,15 +691,15 @@ public final class Ui {
         // background (36dp tall, never a big circle).
         // Small flat capsule: 12sp, tight padding, 8dp radius
         // (not a big pill); 44dp height keeps the touch floor.
-        TextView b = text(c, s, 12, active ? BLUE_DARK : MUTED, active);
+        TextView b = text(c, s, 12, active ? TEXT : MUTED, active);
         b.setGravity(Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setMinimumHeight(dp(c, 44));
-        b.setMinimumWidth(dp(c, 44));
-        b.setPadding(dp(c, 8), dp(c, 2), dp(c, 8), dp(c, 2));
-        b.setBackground(active ? bg(BLUE_SOFT, 8, c) : null);
-        addRipple(b, 8);
+        b.setMinimumWidth(dp(c, 56));
+        b.setPadding(dp(c, 16), dp(c, 6), dp(c, 16), dp(c, 6));
+        b.setBackground(active ? selectionBg(c) : null);
+        addRipple(b, R_SELECT);
         b.setClickable(true);
         pressable(b);
         return b;
@@ -656,8 +712,8 @@ public final class Ui {
         t.setContentDescription(s);
         LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.topMargin = dp(c, 14);
-        p.bottomMargin = dp(c, 6);
+        p.topMargin = dp(c, 24);
+        p.bottomMargin = dp(c, 8);
         t.setLayoutParams(p);
         return t;
     }
@@ -670,9 +726,9 @@ public final class Ui {
         e.setTextSize(14);
         e.setTextColor(TEXT);
         e.setHintTextColor(FAINT);
-        e.setBackground(bgStroke(BG, BORDER, 12, c));
-        e.setMinimumHeight(dp(c, 44));
-        e.setPadding(dp(c, 12), dp(c, 8), dp(c, 12), dp(c, 8));
+        e.setBackground(bgStroke(CARD, BORDER, R_CTRL, c));
+        e.setMinimumHeight(dp(c, 48));
+        e.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
         if (initial != null) e.setSelection(e.getText().length());
         return e;
     }
@@ -698,16 +754,16 @@ public final class Ui {
         LinearLayout row = row(c);
         row.setBackground(flatBg(c));
         addRipple(row, 12);
-        row.setPadding(0, dp(c, 8), 0, dp(c, 8));
-        row.setMinimumHeight(dp(c, 48));
+        row.setPadding(0, dp(c, 10), 0, dp(c, 10));
+        row.setMinimumHeight(dp(c, ROW_H));
         row.setClickable(true);
         if (iconRes != 0) {
             FrameLayout tile = new FrameLayout(c);
             // Bare icon, no tile card behind it.
             ImageView iv = new ImageView(c);
             iv.setImageResource(iconRes);
-            iv.setColorFilter(BLUE_DARK);
-            int pad = dp(c, 8);
+            iv.setColorFilter(TEXT);
+            int pad = dp(c, 7);
             iv.setPadding(pad, pad, pad, pad);
             tile.addView(iv, new FrameLayout.LayoutParams(dp(c, 36), dp(c, 36)));
             row.addView(tile, lp(dp(c, 36), dp(c, 36)));
@@ -720,7 +776,7 @@ public final class Ui {
         t.setContentDescription(title);
         texts.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
-            TextView sub = text(c, subtitle, 12, MUTED, false);
+            TextView sub = text(c, subtitle, 13, MUTED, false);
             sub.setSingleLine(true);
             sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
             sub.setContentDescription(subtitle);
@@ -819,7 +875,7 @@ public final class Ui {
             pill.setContentDescription(s);
             pill.setPadding(dp(activity, 16), dp(activity, 10),
                     dp(activity, 16), dp(activity, 10));
-            pill.setBackground(bg(MENU_DARK_BG, 999, activity));
+            pill.setBackground(bg(MENU_DARK_BG, R_SELECT, activity));
             pill.setElevation(dp(activity, 8));
             FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -916,13 +972,14 @@ public final class Ui {
         int muted = menuDark ? MENU_DARK_MUTED : MUTED;
         LinearLayout panel = col(a);
         panel.setBackground(bgStroke(menuDark ? MENU_DARK_BG : CARD,
-                menuDark ? 0xFF334154 : BORDER, 12, a));
-        panel.setPadding(dp(a, 4), dp(a, 4), dp(a, 4), dp(a, 4));
+                menuDark ? 0xFF34352F : BORDER, 16, a));
+        panel.setElevation(dp(a, 8));
+        panel.setPadding(dp(a, 12), dp(a, 10), dp(a, 12), dp(a, 10));
         if (title != null && !title.isEmpty()) {
             TextView t = text(a, title, 13, muted, true);
             t.setSingleLine(true);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            t.setPadding(dp(a, 12), dp(a, 8), dp(a, 12), dp(a, 4));
+            t.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 8));
             t.setContentDescription(title);
             panel.addView(t);
         }
@@ -966,7 +1023,9 @@ public final class Ui {
         popup.setElevation(dp(a, 10));
         popup.setOutsideTouchable(true);
 
-        for (MenuItem item : items) {
+        for (int idx = 0; idx < items.size(); idx++) {
+            final MenuItem item = items.get(idx);
+            if (idx > 0) list.addView(menuDivider(a, menuDark));
             list.addView(menuRow(a, item, fg, muted, menuDark, () -> {
                 if (item.submenu != null) {
                     popup.dismiss();
@@ -1051,22 +1110,23 @@ public final class Ui {
         LinearLayout panel = col(a);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(menuDark ? MENU_DARK_BG : CARD);
-        float r = dp(a, 16);
+        float r = dp(a, R_SHEET);
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         panel.setBackground(bg);
-        panel.setPadding(dp(a, 12), dp(a, 10), dp(a, 12), dp(a, 16));
+        panel.setElevation(dp(a, 8));
+        panel.setPadding(dp(a, PAGE_PAD), dp(a, 10), dp(a, PAGE_PAD), dp(a, 16));
         safeBottom(panel);
         View handle = new View(a);
-        handle.setBackground(bg(menuDark ? 0xFF334154 : BORDER, 999, a));
+        handle.setBackground(bg(menuDark ? 0xFF34352F : BORDER, 999, a));
         LinearLayout.LayoutParams hp = lp(dp(a, 40), dp(a, 4));
         hp.gravity = Gravity.CENTER_HORIZONTAL;
         hp.bottomMargin = dp(a, 12);
         panel.addView(handle, hp);
         if (title != null && !title.isEmpty()) {
-            TextView t = text(a, title, 15, fg, true);
+            TextView t = text(a, title, 17, fg, true);
             t.setSingleLine(true);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            t.setPadding(dp(a, 8), 0, dp(a, 8), 0);
+            t.setPadding(0, 0, 0, 0);
             t.setContentDescription(title);
             LinearLayout.LayoutParams tp = lp(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1088,7 +1148,9 @@ public final class Ui {
         scroll.addView(list);
         panel.addView(scroll, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        for (MenuItem item : items) {
+        for (int idx = 0; idx < items.size(); idx++) {
+            final MenuItem item = items.get(idx);
+            if (idx > 0) list.addView(menuDivider(a, menuDark));
             list.addView(menuRow(a, item, fg, muted, menuDark, () -> {
                 if (item.submenu != null) {
                     dialog.dismiss();
@@ -1110,7 +1172,11 @@ public final class Ui {
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             w.setGravity(Gravity.BOTTOM);
-            w.setDimAmount(0.42f);
+            w.setDimAmount(0.32f);
+            w.setNavigationBarColor(menuDark ? MENU_DARK_BG : CARD);
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                w.setNavigationBarDividerColor(menuDark ? MENU_DARK_BG : CARD);
+            }
         }
         try {
             dialog.show();
@@ -1130,28 +1196,36 @@ public final class Ui {
         enterChildren(list, 10);
     }
 
+    private static View menuDivider(Context c, boolean dark) {
+        View v = new View(c);
+        v.setBackgroundColor(dark ? 0xFF34352F : BORDER);
+        LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(1, dp(c, 1)));
+        p.leftMargin = dp(c, 52);
+        v.setLayoutParams(p);
+        return v;
+    }
+
     private static View menuRow(Context c, MenuItem item, int fg, int muted,
                                 boolean dark, Runnable onClick) {
         LinearLayout row = row(c);
-        row.setPadding(dp(c, 8), dp(c, 6), dp(c, 8), dp(c, 6));
-        row.setMinimumHeight(dp(c, 44));
-        row.setBackground(ripple(c, 10));
+        row.setPadding(dp(c, 8), dp(c, 10), dp(c, 8), dp(c, 10));
+        row.setMinimumHeight(dp(c, 56));
+        row.setBackground(ripple(c, R_CTRL));
         row.setClickable(item.enabled);
-        int labelColor = item.danger ? (dark ? 0xFFFF8589 : RED) : fg;
+        int labelColor = item.danger ? (dark ? 0xFFE08A8A : RED) : fg;
         if (item.iconRes != 0) {
-            FrameLayout tile = new FrameLayout(c);
-            tile.setBackground(bg(dark ? 0xFF243146 : BLUE_SOFT, 9, c));
+            // Bare 20dp line icon, no coloured tile behind it.
             ImageView iv = new ImageView(c);
             iv.setImageResource(item.iconRes);
-            iv.setColorFilter(item.danger ? (dark ? 0xFFFF8589 : RED) : (dark ? MENU_DARK_FG : BLUE_DARK));
-            int pad = dp(c, 6);
+            iv.setColorFilter(item.danger ? (dark ? 0xFFE08A8A : RED) : fg);
+            int pad = dp(c, 5);
             iv.setPadding(pad, pad, pad, pad);
-            tile.addView(iv, new FrameLayout.LayoutParams(dp(c, 30), dp(c, 30)));
-            row.addView(tile, lp(dp(c, 30), dp(c, 30)));
-            row.addView(spacer(c, 8, 1));
+            row.addView(iv, lp(dp(c, 32), dp(c, 32)));
+            row.addView(spacer(c, 12, 1));
         }
         LinearLayout texts = col(c);
-        TextView label = text(c, item.label, 14, labelColor, false);
+        TextView label = text(c, item.label, 15, labelColor, false);
         label.setSingleLine(true);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setContentDescription(item.label);
@@ -1214,10 +1288,12 @@ public final class Ui {
         Dialog dialog = new Dialog(a);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = col(a);
-        panel.setBackground(bgStroke(CARD, BORDER, 20, a));
-        panel.setPadding(dp(a, 20), dp(a, 18), dp(a, 20), dp(a, 16));
+        // MD3 dialog: 28dp corners, 24dp padding, soft elevation.
+        panel.setBackground(bgStroke(CARD, BORDER, 28, a));
+        panel.setElevation(dp(a, 6));
+        panel.setPadding(dp(a, 24), dp(a, 24), dp(a, 24), dp(a, 20));
         if (title != null && !title.isEmpty()) {
-            TextView t = text(a, title, 16, TEXT, true);
+            TextView t = text(a, title, 18, TEXT, true);
             t.setSingleLine(true);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             t.setContentDescription(title);
@@ -1292,17 +1368,24 @@ public final class Ui {
                     b.setGravity(Gravity.CENTER);
                     b.setSingleLine(true);
                     b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                    b.setMinimumHeight(dp(a, 44));
+                    b.setMinimumHeight(dp(a, 48));
                     b.setPadding(dp(a, 8), dp(a, 10), dp(a, 8), dp(a, 10));
                     // Primary filled, others flat text: clear
                     // hierarchy without card-like button stacks.
-                    if (primary) {
-                        b.setBackground(bg(isDanger ? RED : BLUE, 12, a));
-                        b.setTextColor(Color.WHITE);
+                    if (primary && isDanger) {
+                        // MD tonal danger: soft red fill + red text,
+                        // clear but not a bright red block.
+                        b.setBackground(bg(RED_SOFT, 999, a));
+                        b.setTextColor(RED);
+                        addRipple(b, 999);
+                    } else if (primary) {
+                        b.setBackground(bg(BLUE, 999, a));
+                        b.setTextColor(dark ? 0xFF191A18 : Color.WHITE);
+                        addRipple(b, 999);
                     } else {
-                        b.setBackground(null);
-                        b.setTextColor(isDanger ? RED : MUTED);
-                        addRipple(b, 12);
+                        b.setBackground(bg(TRACK, 999, a));
+                        b.setTextColor(isDanger ? RED : TEXT);
+                        addRipple(b, 999);
                     }
                     b.setClickable(true);
                     pressable(b);
@@ -1327,7 +1410,7 @@ public final class Ui {
             int screenW = a.getResources().getDisplayMetrics().widthPixels;
             w.setLayout(Math.min(dp(a, 360), screenW - dp(a, 40)),
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            w.setDimAmount(0.42f);
+            w.setDimAmount(0.32f);
         }
         try {
             dialog.show();
@@ -1399,17 +1482,17 @@ public final class Ui {
             this.dark = dark;
             if (dark) {
                 // Mature terminal palette: soft slate, no pure black/white.
-                bg = 0xFF121822; fg = 0xFFDFE7F2; gutterBg = 0xFF0E131C; gutterFg = 0xFF5F7189;
-                keyword = 0xFF8AB8FF; string = 0xFFF2C879; comment = 0xFF718096;
-                number = 0xFFF0A58A; builtin = 0xFF7FD8B2; decorator = 0xFFC4A7E7;
-                barBg = 0xFF141B26; barFg = 0xFFC9D4E3; selLine = 0xFF1B2636;
-                inputFg = 0xFFA8CCFF; chipBg = 0xFF1E2837;
+                bg = 0xFF171815; fg = 0xFFF2F1EC; gutterBg = 0xFF1F201D; gutterFg = 0xFF777872;
+                keyword = 0xFFC9B37E; string = 0xFFB7C49A; comment = 0xFF777872;
+                number = 0xFFD9A679; builtin = 0xFF9DB8A6; decorator = 0xFFC7B299;
+                barBg = 0xFF1F201D; barFg = 0xFFD8D9D2; selLine = 0xFF262723;
+                inputFg = 0xFFC9B37E; chipBg = 0xFF262723;
             } else {
-                bg = 0xFFFBFCFE; fg = 0xFF273142; gutterBg = 0xFFF0F3F8; gutterFg = 0xFF93A2B5;
-                keyword = 0xFF1D5FC4; string = 0xFF9A6206; comment = 0xFF8494A9;
-                number = 0xFFB44A12; builtin = 0xFF0B7A55; decorator = 0xFF7C3AED;
-                barBg = 0xFFF7F8FA; barFg = 0xFF334155; selLine = 0xFFE8F0FE;
-                inputFg = 0xFF1D5FC4; chipBg = 0xFFFFFFFF;
+                bg = 0xFFFFFFFF; fg = 0xFF191A18; gutterBg = 0xFFF7F7F5; gutterFg = 0xFFA5A69F;
+                keyword = 0xFF8A7440; string = 0xFF5F6F3E; comment = 0xFFA5A69F;
+                number = 0xFFA65A2E; builtin = 0xFF4F7263; decorator = 0xFF7A6A53;
+                barBg = 0xFFF7F7F5; barFg = 0xFF3A3B37; selLine = 0xFFEFEFEC;
+                inputFg = 0xFF8A7440; chipBg = 0xFFFFFFFF;
             }
         }
 

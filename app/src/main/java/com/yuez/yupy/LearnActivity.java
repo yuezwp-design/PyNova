@@ -69,7 +69,7 @@ public class LearnActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
-        content.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 28));
+        content.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 28));
         scroll.addView(content);
         return scroll;
     }
@@ -77,10 +77,10 @@ public class LearnActivity extends Activity {
     private int tagColor(String tag) {
         switch (tag) {
             case "重点": return Ui.RED;
-            case "难点": return Ui.dark ? 0xFFFFC94D : 0xFFB7791F;
+            case "难点": return Ui.BLUE_DARK;
             case "实战": return Ui.GREEN;
-            case "项目": return Ui.dark ? 0xFFC4A7E7 : 0xFF7C3AED;
-            case "进阶": return Ui.dark ? 0xFF7FD8B2 : 0xFF0B7A55;
+            case "项目": return Ui.TEXT;
+            case "进阶": return Ui.GREEN;
             default: return Ui.BLUE_DARK;
         }
     }
@@ -88,10 +88,10 @@ public class LearnActivity extends Activity {
     private int tagSoft(String tag) {
         switch (tag) {
             case "重点": return Ui.RED_SOFT;
-            case "难点": return Ui.dark ? 0xFF3A2F1A : 0xFFFFF3D6;
-            case "实战": return Ui.dark ? 0xFF17352A : 0xFFE3F5EC;
-            case "项目": return Ui.dark ? 0xFF2E2440 : 0xFFF0EAFE;
-            case "进阶": return Ui.dark ? 0xFF17352A : 0xFFE3F5EC;
+            case "难点": return Ui.TRACK;
+            case "实战": return Ui.TRACK;
+            case "项目": return Ui.TRACK;
+            case "进阶": return Ui.TRACK;
             default: return Ui.BLUE_SOFT;
         }
     }
@@ -99,8 +99,8 @@ public class LearnActivity extends Activity {
     private TextView tagCapsule(String tag) {
         TextView t = Ui.text(this, tag, 11, tagColor(tag), true);
         t.setGravity(Gravity.CENTER);
-        t.setBackground(Ui.bg(tagSoft(tag), 999, this));
-        t.setPadding(Ui.dp(this, 7), Ui.dp(this, 2), Ui.dp(this, 7), Ui.dp(this, 2));
+        t.setBackground(Ui.bg(tagSoft(tag), Ui.R_SELECT, this));
+        t.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
         return t;
     }
 
@@ -315,7 +315,7 @@ public class LearnActivity extends Activity {
         }
         if (next >= 0) {
             TextView cont = Ui.button(this,
-                    "继续学习 · 第 " + (next + 1) + " 章 " + LearnData.CHAPTERS[next].title, true);
+                    "继续学习 · " + LearnData.CHAPTERS[next].title, true);
             cont.setTextSize(13);
             LinearLayout.LayoutParams cp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -364,7 +364,7 @@ public class LearnActivity extends Activity {
         TextView num = Ui.text(this, done ? "✓" : String.valueOf(idx + 1), 14,
                 done ? android.graphics.Color.WHITE : Ui.BLUE_DARK, true);
         num.setGravity(Gravity.CENTER);
-        num.setBackground(Ui.bg(done ? Ui.GREEN : Ui.BLUE_SOFT, 10, this));
+        num.setBackground(Ui.bg(done ? Ui.GREEN : Ui.BLUE_SOFT, Ui.R_SELECT, this));
         row.addView(num, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         row.addView(Ui.spacer(this, 10, 1));
 
@@ -606,8 +606,8 @@ public class LearnActivity extends Activity {
         page.addView(pitTitle);
         anchors.add(pitTitle);
         page.addView(textBlock(LearnData.PITFALLS[idx],
-                Ui.dark ? 0xFF2A2118 : 0xFFFFF8EC,
-                Ui.dark ? 0xFF4A3A22 : 0xFFF3DFB8));
+                Ui.CARD,
+                Ui.BORDER));
 
         List<String[]> examples = new ArrayList<>();
         for (String[] ex : ch.examples) examples.add(ex);

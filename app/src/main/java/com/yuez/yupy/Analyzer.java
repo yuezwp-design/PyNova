@@ -548,7 +548,7 @@ public final class Analyzer {
                     if (d == '\n') {
                         state[0]++;
                         state[1] = i + 1;
-                        if (state[0] - 1 < ctx.stringCont.length)
+                        if (ctx.stringCont != null && state[0] - 1 < ctx.stringCont.length)
                             ctx.stringCont[state[0] - 1] = true;
                     } else {
                         m[i] = ' ';
@@ -569,7 +569,7 @@ public final class Analyzer {
                 if (d == '\n') {
                     state[0]++;
                     state[1] = i + 1;
-                    if (state[0] - 1 < ctx.stringCont.length)
+                    if (ctx.stringCont != null && state[0] - 1 < ctx.stringCont.length)
                         ctx.stringCont[state[0] - 1] = true;
                     i++;
                     continue;
@@ -660,7 +660,7 @@ public final class Analyzer {
                 if (i + 1 < n && s.charAt(i + 1) == '\n') {
                     state[0]++;
                     state[1] = i + 2;
-                    if (state[0] - 1 < ctx.stringCont.length)
+                    if (ctx.stringCont != null && state[0] - 1 < ctx.stringCont.length)
                         ctx.stringCont[state[0] - 1] = true;
                 } else if (i + 1 < n) {
                     m[i + 1] = ' ';
@@ -672,7 +672,7 @@ public final class Analyzer {
                 if (!triple) break;
                 state[0]++;
                 state[1] = i + 1;
-                if (state[0] - 1 < ctx.stringCont.length)
+                if (ctx.stringCont != null && state[0] - 1 < ctx.stringCont.length)
                     ctx.stringCont[state[0] - 1] = true;
                 i++;
                 continue;
@@ -2774,6 +2774,7 @@ public final class Analyzer {
         Ctx ctx = new Ctx();
         ctx.source = raw == null ? "" : raw;
         ctx.rawLines = ctx.source.split("\n", -1);
+        ctx.stringCont = new boolean[ctx.rawLines.length];
         ctx.lineStarts = new int[ctx.rawLines.length];
         int pos = 0;
         for (int i = 0; i < ctx.rawLines.length; i++) {

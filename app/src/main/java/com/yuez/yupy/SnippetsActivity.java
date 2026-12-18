@@ -37,6 +37,29 @@ public class SnippetsActivity extends Activity {
     private TextView countView;
     private EditText search;
     private String category = "全部";
+    private View backdropView;
+    private View sheetView;
+    private boolean closing;
+    private boolean firstRefresh = true;
+    private final android.os.Handler searchHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable pendingRefresh;
+    // Fewer, wider tabs (Yue: 标签减少): data categories stay
+    // as-is, the tab row groups them.
+    private static final String[] TABS = {"全部", "我的", "控制流",
+            "函数与类", "数据", "文件与网络", "工具"};
+
+    private boolean inTab(String cat) {
+        if ("全部".equals(category)) return true;
+        if ("数据".equals(category)) {
+            return "字符串".equals(cat) || "列表与字典".equals(cat)
+                    || "数据处理".equals(cat);
+        }
+        if ("文件与网络".equals(category)) {
+            return "文件".equals(cat) || "网络".equals(cat);
+        }
+        return category.equals(cat);
+    }
     private final List<String[]> custom = new ArrayList<>();
     // Built-in edits: key = category + "\0" + original title,
     // value = {editedTitle, editedCode}. Reset removes the entry.
@@ -58,6 +81,7 @@ public class SnippetsActivity extends Activity {
         getWindow().setBackgroundDrawable(
                 new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
         FrameLayout backdrop = new FrameLayout(this);
+        backdropView = backdrop;
         backdrop.setBackgroundColor(0x66000000);
         backdrop.setOnClickListener(v -> finish());
 
@@ -73,6 +97,7 @@ public class SnippetsActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, (int) (screenH * 0.88f));
         sheetLp.gravity = Gravity.BOTTOM;
         backdrop.addView(sheet, sheetLp);
+        sheetView = sheet;
 
         View handle = new View(this);
         handle.setBackground(Ui.bg(Ui.BORDER, 999, this));
@@ -104,7 +129,13 @@ public class SnippetsActivity extends Activity {
         search = Ui.input(this, "搜索片段", "");
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { refresh(); }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                if (pendingRefresh != null) {
+                    searchHandler.removeCallbacks(pendingRefresh);
+                }
+                pendingRefresh = () -> refresh();
+                searchHandler.postDelayed(pendingRefresh, 120);
+            }
             @Override public void afterTextChanged(Editable s) {}
         });
         searchRow.addView(search, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -129,11 +160,43 @@ public class SnippetsActivity extends Activity {
         sheet.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         Ui.safeBottom(list);
         setContentView(backdrop);
+        // Smooth popup: sheet slides up with decelerate easing,
+        // backdrop fades in (was a hard cut).
+        backdrop.setAlpha(0f);
+        backdrop.animate().alpha(1f).setDuration(200).start();
+        sheet.post(() -> {
+            sheet.setTranslationY(sheet.getHeight() * 0.35f);
+            sheet.setAlpha(0.6f);
+            sheet.animate().translationY(0f).alpha(1f)
+                    .setDuration(280)
+                    .setInterpolator(new android.view.animation
+                            .DecelerateInterpolator(1.6f))
+                    .start();
+        });
+    }
+
+    @Override
+    public void finish() {
+        if (closing || sheetView == null) {
+            super.finish();
+            return;
+        }
+        closing = true;
+        if (backdropView != null) {
+            backdropView.animate().alpha(0f).setDuration(180).start();
+        }
+        sheetView.animate()
+                .translationY(sheetView.getHeight() * 0.4f)
+                .alpha(0.4f).setDuration(200)
+                .setInterpolator(new android.view.animation
+                        .AccelerateInterpolator(1.4f))
+                .withEndAction(super::finish)
+                .start();
     }
 
     private void buildChips() {
         chipRow.removeAllViews();
-        for (String cat : Snippets.CATEGORIES) {
+        for (String cat : TABS) {
             TextView chip = Ui.chip(this, cat, cat.equals(category));
             chip.setOnClickListener(v -> {
                 category = cat;
@@ -160,7 +223,7 @@ public class SnippetsActivity extends Activity {
                     : new String[]{s[0], s[1], s[2], key});
         }
         for (String[] s : all) {
-            if (!"全部".equals(category) && !category.equals(s[0])) continue;
+            if (!inTab(s[0])) continue;
             if (!q.isEmpty() && !(s[1].toLowerCase(java.util.Locale.ROOT).contains(q)
                     || s[2].toLowerCase(java.util.Locale.ROOT).contains(q))) continue;
             out.add(s);
@@ -181,7 +244,10 @@ public class SnippetsActivity extends Activity {
         for (String[] item : items) {
             list.addView(row(index++, item));
         }
-        Ui.enterChildren(list, 0);
+        if (firstRefresh) {
+            firstRefresh = false;
+            Ui.enterChildren(list, 12);
+        }
     }
 
     private View row(int index, String[] item) {
@@ -209,8 +275,6 @@ public class SnippetsActivity extends Activity {
         pp.topMargin = Ui.dp(this, 2);
         texts.addView(preview, pp);
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView tag = Ui.text(this, item[0], 11, Ui.FAINT, false);
-        row.addView(tag);
         Ui.addRipple(row, 0);
         row.setClickable(true);
         row.setMinimumHeight(Ui.dp(this, 48));

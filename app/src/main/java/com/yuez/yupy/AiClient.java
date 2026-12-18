@@ -63,6 +63,11 @@ public final class AiClient {
     private final String model;
 
     public volatile boolean cancelled = false;
+    /** Live snapshot of the turn history (assistant/tool
+     *  round-trips so far). Stop/error paths adopt this so
+     *  completed thinking and tool cards keep their order
+     *  instead of collapsing into one merged blob. */
+    public volatile JSONArray workSnapshot;
     /** Chars streamed in the current round (retry guard). */
     private volatile int streamedThisRound;
     private volatile HttpURLConnection current;
@@ -278,7 +283,7 @@ public final class AiClient {
                 int code = conn.getResponseCode();
                 body = readAll(conn, code);
                 if (code < 200 || code >= 300) {
-                    throw new Exception(friendly(code, body));
+                    throw new HttpStatusException(code, friendly(code, body));
                 }
             } catch (java.io.IOException e) {
                 throw new Exception(friendlyError(e));
@@ -1054,6 +1059,29 @@ public final class AiClient {
         int promptTokens = -1;
         int completionTokens = -1;
         int cachedTokens = -1;
+        /** Stream ended abnormally (drop / truncated tool call):
+         *  the turn must auto-continue instead of ending here. */
+        boolean dropped;
+    }
+
+    /** HTTP failure carrying its status for retry decisions. */
+    private static final class HttpStatusException extends Exception {
+        final int code;
+        HttpStatusException(int code, String message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    private static boolean retryable(Throwable e) {
+        if (isConnectionError(e)) return true;
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof HttpStatusException) {
+                int c = ((HttpStatusException) t).code;
+                return c == 408 || c == 429 || c >= 500;
+            }
+        }
+        return false;
     }
 
     public void chat(JSONArray messages, JSONArray toolsOrNull,
@@ -1087,6 +1115,7 @@ public final class AiClient {
         }
         boolean useTools = toolsOrNull != null && toolsOrNull.length() > 0;
         StringBuilder fullText = new StringBuilder();
+        int autoContinues = 0;
         try {
             for (int round = 0; round < MAX_ROUNDS; round++) {
                 if (cancelled) {
@@ -1094,31 +1123,61 @@ public final class AiClient {
                     return;
                 }
                 JSONArray promptSnapshot = work;
-                streamedThisRound = 0;
-                RoundResult r;
-                try {
-                    r = requestRound(work, useTools ? toolsOrNull : null, cb);
-                } catch (CancelledException | ToolsUnsupportedException e) {
-                    throw e;
-                } catch (Exception e) {
-                    // Transient failures retry once automatically:
-                    // connection errors on any round (incl. the
-                    // first), other errors only on follow-up rounds
-                    // so a bad request is not sent twice.
-                    // Never retry after partial streaming: the
-                    // replay would duplicate text already shown.
-                    // The partial turn is preserved via
-                    // onErrorHistory instead.
-                    if (cancelled || streamedThisRound > 0
-                            || (round == 0 && !isConnectionError(e))) {
+                RoundResult r = null;
+                // Transient failures (connection drop, 408/429/5xx)
+                // retry with backoff instead of killing the turn:
+                // gateways and mobile networks hiccup constantly
+                // during long tool chains, and one hiccup used to
+                // end the whole generation ("容易中断"). A round
+                // that already streamed visible content is never
+                // replayed (duplication); mid-stream drops are
+                // handled by auto-continue below instead.
+                for (int attempt = 0; ; attempt++) {
+                    streamedThisRound = 0;
+                    try {
+                        r = requestRound(work,
+                                useTools ? toolsOrNull : null, cb);
+                        break;
+                    } catch (CancelledException
+                            | ToolsUnsupportedException e) {
                         throw e;
+                    } catch (Exception e) {
+                        if (cancelled || streamedThisRound > 0
+                                || attempt >= 3 || !retryable(e)) {
+                            throw e;
+                        }
+                        Thread.sleep(attempt == 0 ? 1500
+                                : attempt == 1 ? 4000 : 9000);
+                        if (cancelled) {
+                            finishCancelled(cb, fullText, work, "");
+                            return;
+                        }
                     }
+                }
+                if (r.dropped && r.toolCalls.isEmpty()
+                        && autoContinues < 3 && !cancelled) {
+                    // Mid-stream drop: keep the partial text and
+                    // ask the model to continue from the break
+                    // point in the next round instead of ending
+                    // the turn half-written.
+                    autoContinues++;
+                    fullText.append(r.content);
+                    JSONObject partialMsg = new JSONObject();
+                    partialMsg.put("role", "assistant");
+                    partialMsg.put("content", r.content);
+                    if (!r.reasoning.isEmpty()) {
+                        partialMsg.put("reasoning_content", r.reasoning);
+                    }
+                    work.put(partialMsg);
+                    JSONObject cont = new JSONObject();
+                    cont.put("role", "user");
+                    cont.put("content", "（网络中断，上一条回复被截断）"
+                            + "请从截断处继续，不要重复已输出的内容，"
+                            + "也不要提及这次中断。");
+                    work.put(cont);
+                    reportUsage(r, promptSnapshot, cb);
                     Thread.sleep(1200);
-                    if (cancelled) {
-                        finishCancelled(cb, fullText, work, "");
-                        return;
-                    }
-                    r = requestRound(work, useTools ? toolsOrNull : null, cb);
+                    continue;
                 }
                 fullText.append(r.content);
 
@@ -1145,6 +1204,7 @@ public final class AiClient {
                     assistant.put("tool_calls", calls);
                 }
                 work.put(assistant);
+                workSnapshot = snapshotOf(work);
 
                 reportUsage(r, promptSnapshot, cb);
 
@@ -1270,6 +1330,7 @@ public final class AiClient {
                     }
                     toolMsg.put("content", modelResult);
                     work.put(toolMsg);
+                    workSnapshot = snapshotOf(work);
                     if (!images.isEmpty()) {
                         pendingImageMsgs.add(toolImageMessage(name, images));
                     }
@@ -1344,8 +1405,15 @@ public final class AiClient {
         }
     }
 
+    private static JSONArray snapshotOf(JSONArray work) {
+        JSONArray copy = new JSONArray();
+        for (int i = 0; i < work.length(); i++) copy.put(work.opt(i));
+        return copy;
+    }
+
     private void finishCancelled(Callback cb, StringBuilder fullText,
                                  JSONArray work, String partial) {
+        workSnapshot = snapshotOf(work);
         try {
             if (partial != null && !partial.isEmpty()) {
                 fullText.append(partial);
@@ -1491,6 +1559,8 @@ public final class AiClient {
         TreeMap<Integer, JSONObject> callsByIndex = new TreeMap<>();
         StringBuilder raw = new StringBuilder();
         boolean sawSse = false;
+        boolean sawDone = false;
+        boolean streamError = false;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 conn.getInputStream(), StandardCharsets.UTF_8), 1024)) {
             String line;
@@ -1501,7 +1571,7 @@ public final class AiClient {
                 if (!trimmed.startsWith("data:")) continue;
                 sawSse = true;
                 String data = trimmed.substring(5).trim();
-                if (data.equals("[DONE]")) break;
+                if (data.equals("[DONE]")) { sawDone = true; break; }
                 if (data.isEmpty()) continue;
                 JSONObject chunk;
                 try {
@@ -1519,6 +1589,11 @@ public final class AiClient {
                 if (choices == null || choices.length() == 0) continue;
                 JSONObject choice = choices.optJSONObject(0);
                 if (choice == null) continue;
+                if (!choice.isNull("finish_reason")
+                        && !choice.optString("finish_reason", "")
+                                .isEmpty()) {
+                    sawDone = true;
+                }
                 JSONObject delta = choice.optJSONObject("delta");
                 if (delta == null) delta = choice.optJSONObject("message");
                 if (delta == null) continue;
@@ -1540,8 +1615,12 @@ public final class AiClient {
             throw e;
         } catch (Exception e) {
             if (cancelled) throw new CancelledException(content.toString());
-            if (content.length() == 0 && callsByIndex.isEmpty()) throw e;
-            // Mid-stream drop after partial content: keep what arrived.
+            if (content.length() == 0 && callsByIndex.isEmpty()
+                    && reasoningAll.length() == 0) throw e;
+            // Mid-stream drop after partial content: keep what
+            // arrived and flag it so the caller auto-continues
+            // instead of treating the truncation as the end.
+            streamError = true;
         }
         if (!sawSse && content.length() == 0 && callsByIndex.isEmpty()) {
             parseWholeJson(raw.toString(), result, content, callsByIndex, cb);
@@ -1550,6 +1629,32 @@ public final class AiClient {
         result.reasoning = reasoningEnabled()
                 ? reasoningAll.toString() : "";
         result.toolCalls = new ArrayList<>(callsByIndex.values());
+        // Truncated tool calls (arguments cut mid-JSON by a drop)
+        // must not execute: drop them and auto-continue so the
+        // model re-issues the call whole.
+        boolean badCall = false;
+        for (JSONObject call : result.toolCalls) {
+            JSONObject fn = call.optJSONObject("function");
+            String name = fn == null ? "" : fn.optString("name", "");
+            String args = fn == null ? "" : fn.optString("arguments", "");
+            if (name.isEmpty()) { badCall = true; break; }
+            if (!args.trim().isEmpty()) {
+                try { new JSONObject(args); }
+                catch (Exception bad) { badCall = true; break; }
+            }
+        }
+        if (badCall) result.toolCalls.clear();
+        result.dropped = sawSse && (streamError || badCall
+                || (!sawDone && !responseApi()
+                        && (content.length() > 0
+                                || !callsByIndex.isEmpty())));
+        if (result.dropped && !result.toolCalls.isEmpty()
+                && !badCall && !streamError) {
+            // Clean close with complete tool calls but no DONE
+            // marker (some gateways): the calls are whole, run
+            // them; only text truncation needs auto-continue.
+            result.dropped = false;
+        }
         return result;
     }
 

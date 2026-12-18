@@ -125,6 +125,7 @@ public class AiSettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (Ui.recreateIfThemeStale(this)) return;
+        Ui.applyTheme(this); // reassert status/nav bar after subpages
         // List pages refresh (default/current may have changed in chat);
         // form pages keep the user's half-typed input untouched.
         if ("home".equals(page) || "providers".equals(page) || "picker".equals(page)
@@ -173,7 +174,8 @@ public class AiSettingsActivity extends Activity {
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
         LinearLayout bar = Ui.row(this);
-        bar.setBackgroundColor(Ui.CARD);
+        // BG, not CARD: status bar is BG, CARD drew a seam under it.
+        bar.setBackgroundColor(Ui.BG);
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         ImageView back = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         back.setOnClickListener(v -> onBackPressed());
@@ -209,7 +211,7 @@ public class AiSettingsActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         list = Ui.col(this);
-        list.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 28));
+        list.setPadding(Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 8), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 28));
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         frame.addView(root, new FrameLayout.LayoutParams(
@@ -580,8 +582,8 @@ public class AiSettingsActivity extends Activity {
             final int index = i;
             TextView chip = Ui.chip(this, labels[i], i == sel);
             chipViews[i] = chip;
-            chip.setPadding(Ui.dp(this, 6), Ui.dp(this, 6),
-                    Ui.dp(this, 6), Ui.dp(this, 6));
+            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                    Ui.dp(this, 12), Ui.dp(this, 6));
             chip.setOnClickListener(v -> {
                 for (int j = 0; j < chipViews.length; j++) {
                     boolean active = j == index;
@@ -815,7 +817,7 @@ public class AiSettingsActivity extends Activity {
         tile.setBackground(null);
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
-        iv.setColorFilter(Ui.BLUE_DARK);
+        iv.setColorFilter(Ui.TEXT);
         int pad = Ui.dp(this, 8);
         iv.setPadding(pad, pad, pad, pad);
         tile.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
@@ -830,7 +832,7 @@ public class AiSettingsActivity extends Activity {
         tag.setMaxWidth(Ui.dp(this, 150));
         tag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         tag.setContentDescription(label);
-        tag.setBackground(Ui.bg(bg, 999, this));
+        tag.setBackground(Ui.bg(bg, Ui.R_SELECT, this));
         return tag;
     }
 
@@ -969,7 +971,7 @@ public class AiSettingsActivity extends Activity {
 
     private TextView dangerButton(String label) {
         TextView b = flatButton( label, false);
-        b.setBackground(Ui.bg(Ui.RED_SOFT, 10, this));
+        b.setBackground(Ui.bg(Ui.RED_SOFT, Ui.R_SELECT, this));
         b.setTextColor(Ui.RED);
         return b;
     }
@@ -1594,16 +1596,16 @@ public class AiSettingsActivity extends Activity {
     // ---------- Model rows ----------
 
     private static String contextLabel(int tokens) {
-        if (tokens >= 1000000) return (tokens / 1000000) + "M 上下文";
-        if (tokens >= 1000) return (tokens / 1000) + "K 上下文";
-        return tokens + " 上下文";
+        if (tokens >= 1000000) return (tokens / 1000000) + "M";
+        if (tokens >= 1000) return (tokens / 1000) + "K";
+        return String.valueOf(tokens);
     }
 
     private void addCapabilityTags(LinearLayout row, AiStore.ModelConfig cfg) {
         boolean first = true;
         String[][] caps = {
                 {cfg.capChat ? "聊天" : "", ""},
-                {cfg.supportsVision() ? "文本+图片" : "", ""},
+                {cfg.supportsVision() ? "图片" : "", ""},
                 {cfg.capTools ? "工具" : "", ""},
                 {cfg.capReasoning ? "推理" : "", ""},
         };
@@ -1705,10 +1707,7 @@ public class AiSettingsActivity extends Activity {
         LinearLayout.LayoutParams tagP = matchWrap();
         tagP.topMargin = Ui.dp(this, 6);
         addCapabilityTags(tagRow, cfg);
-        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        tagScroll.setHorizontalScrollBarEnabled(false);
-        tagScroll.addView(tagRow);
-        texts.addView(tagScroll, tagP);
+        texts.addView(tagRow, tagP);
         box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "模型操作");
         dots.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
@@ -1752,12 +1751,15 @@ public class AiSettingsActivity extends Activity {
         LinearLayout panel = Ui.col(this);
         GradientDrawable sheetBg = new GradientDrawable();
         sheetBg.setColor(Ui.CARD);
-        float sheetR = Ui.dp(this, 16);
+        float sheetR = Ui.dp(this, 24);
         sheetBg.setCornerRadii(new float[]{sheetR, sheetR, sheetR, sheetR,
                 0, 0, 0, 0});
         panel.setBackground(sheetBg);
-        panel.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
-                Ui.dp(this, 16), Ui.dp(this, 16));
+        panel.setPadding(Ui.dp(this, 20), Ui.dp(this, 10),
+                Ui.dp(this, 20), Ui.dp(this, 20));
+        // Bottom double-line fix: sheet extends into the nav-bar
+        // inset with the same colour, no contrasting strip/line.
+        Ui.safeBottom(panel);
         View handle = new View(this);
         handle.setBackground(Ui.bg(Ui.BORDER, 999, this));
         LinearLayout.LayoutParams hp = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 4));
@@ -1787,6 +1789,10 @@ public class AiSettingsActivity extends Activity {
             window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             window.setWindowAnimations(android.R.style.Animation_InputMethod);
+            window.setNavigationBarColor(Ui.CARD);
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                window.setNavigationBarDividerColor(Ui.CARD);
+            }
         }
         dialog.show();
         return dialog;
@@ -1891,10 +1897,7 @@ public class AiSettingsActivity extends Activity {
                     tagRow.addView(Ui.spacer(this, 5, 1));
                     tagRow.addView(tagView("已添加", Ui.TRACK, Ui.MUTED));
                 }
-                HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        tagScroll.setHorizontalScrollBarEnabled(false);
-        tagScroll.addView(tagRow);
-        texts.addView(tagScroll, tagP);
+                texts.addView(tagRow, tagP);
                 row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                 if (!already) {
                     final ImageView boxRef = box;
@@ -1963,7 +1966,7 @@ public class AiSettingsActivity extends Activity {
         };
         ImageView selectAllIcon = new ImageView(this);
         selectAllIcon.setImageResource(R.drawable.ic_select_all);
-        selectAllIcon.setColorFilter(Ui.BLUE_DARK);
+        selectAllIcon.setColorFilter(Ui.TEXT);
         int saiPad = Ui.dp(this, 4);
         selectAllIcon.setPadding(saiPad, saiPad, saiPad, saiPad);
         selectRow.addView(selectAllIcon, Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28)));
@@ -1971,7 +1974,7 @@ public class AiSettingsActivity extends Activity {
         selectAll.setMinHeight(Ui.dp(this, 36));
         selectAll.setGravity(Gravity.CENTER);
         selectAll.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
-        Ui.addRipple(selectAll, 999);
+        Ui.addRipple(selectAll, Ui.R_SELECT);
         selectAll.setClickable(true);
         selectAll.setOnClickListener(v -> {
             for (String model : available) {
@@ -1987,7 +1990,7 @@ public class AiSettingsActivity extends Activity {
         selectNone.setMinHeight(Ui.dp(this, 36));
         selectNone.setGravity(Gravity.CENTER);
         selectNone.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
-        Ui.addRipple(selectNone, 999);
+        Ui.addRipple(selectNone, Ui.R_SELECT);
         selectNone.setClickable(true);
         selectNone.setOnClickListener(v -> {
             selected.clear();
@@ -2013,15 +2016,14 @@ public class AiSettingsActivity extends Activity {
                             ? android.graphics.Typeface.DEFAULT_BOLD
                             : android.graphics.Typeface.DEFAULT);
                     filterViews[j].setBackground(active
-                            ? Ui.bg(Ui.BLUE_SOFT, 999, this) : null);
+                            ? Ui.selectionBg(this) : null);
                 }
                 rowsShown[0] = MODEL_PAGE_SIZE;
                 renderRows.run();
             });
             filterViews[i] = chip;
-            LinearLayout.LayoutParams chipP = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams chipP = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
             filterRow.addView(chip, chipP);
         }
@@ -2202,7 +2204,7 @@ public class AiSettingsActivity extends Activity {
                     boolean active = j == index;
                     tabViews[j].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
                     tabViews[j].setBackground(active ? Ui.tabUnderline(this) : null);
-                    pages[j].setVisibility(active ? View.VISIBLE : View.GONE);
+                    if (active) Ui.smoothShow(pages[j]); else pages[j].setVisibility(View.GONE);
                 }
             });
             tabViews[i] = tab;
@@ -2228,9 +2230,8 @@ public class AiSettingsActivity extends Activity {
                 restyleChips(typeViews, index);
             });
             typeViews[i] = chip;
-            LinearLayout.LayoutParams chipP = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams chipP = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
             typeRow.addView(chip, chipP);
         }
@@ -2277,9 +2278,8 @@ public class AiSettingsActivity extends Activity {
                 if (index < 3) ctxSel[0] = ctxValues[index];
             });
             ctxViews[i] = chip;
-            LinearLayout.LayoutParams chipP = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams chipP = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
             ctxRow.addView(chip, chipP);
         }
@@ -2423,7 +2423,7 @@ public class AiSettingsActivity extends Activity {
                     ? android.graphics.Typeface.DEFAULT_BOLD
                     : android.graphics.Typeface.DEFAULT);
             views[i].setBackground(active
-                    ? Ui.bg(Ui.BLUE_SOFT, 999, this) : null);
+                    ? Ui.selectionBg(this) : null);
         }
     }
 
@@ -2441,11 +2441,10 @@ public class AiSettingsActivity extends Activity {
                         ? android.graphics.Typeface.DEFAULT_BOLD
                         : android.graphics.Typeface.DEFAULT);
                 chip.setBackground(now
-                        ? Ui.bg(Ui.BLUE_SOFT, 999, this) : null);
+                        ? Ui.selectionBg(this) : null);
             });
-            LinearLayout.LayoutParams chipP = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams chipP = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
             row.addView(chip, chipP);
         }

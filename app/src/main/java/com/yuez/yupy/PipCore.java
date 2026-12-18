@@ -183,6 +183,29 @@ public final class PipCore {
             {"official", "官方源", "https://pypi.org/simple"},
     };
 
+    /** Resolve any source id / Chinese name / alias to its id, or null. */
+    public static String resolveSourceId(String v) {
+        if (v == null) return null;
+        String s = v.trim().toLowerCase(Locale.US);
+        if (s.equals("mirror")) return "tsinghua";
+        if (s.equals("pypi")) return "official";
+        for (String[] src : SOURCES) {
+            if (src[0].equals(s) || src[1].equals(v.trim())
+                    || src[1].replace("源", "").equals(v.trim())) {
+                return src[0];
+            }
+        }
+        return null;
+    }
+
+    /** Chaquopy runtime components shipped with the app (e.g.
+     *  chaquopy-libcxx required by pandas): present in the APK,
+     *  never in site-packages, so pip_check must not flag them. */
+    public static boolean isRuntimeProvided(String name) {
+        String key = normalize(name);
+        return key.startsWith("chaquopy-") || key.equals("chaquopy");
+    }
+
     public String sourceId() {
         android.content.SharedPreferences sp = ctx.getSharedPreferences(
                 "yupy", Context.MODE_PRIVATE);
@@ -420,7 +443,26 @@ public final class PipCore {
 
     /** Latest version on PyPI (download still follows the source). */
     public String latestVersion(String name) throws Exception {
-        return fetchJson(name).getJSONObject("info").optString("version", "");
+        try {
+            return fetchJson(name).getJSONObject("info").optString("version", "");
+        } catch (Exception e) {
+            // Mirror JSON endpoint as fallback (official may be slow).
+            String base = sourceUrl().replace("/simple", "");
+            HttpURLConnection conn = (HttpURLConnection) new URL(
+                    base + "/pypi/" + URLEncoder.encode(normalize(name), "UTF-8")
+                            + "/json").openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("User-Agent", "PyNova/" + BuildConfig.VERSION_NAME);
+            if (conn.getResponseCode() != 200) throw e;
+            try (InputStream in = conn.getInputStream()) {
+                return new JSONObject(new String(Io.readAll(in),
+                        StandardCharsets.UTF_8)).getJSONObject("info")
+                        .optString("version", "");
+            } finally {
+                conn.disconnect();
+            }
+        }
     }
 
     public static boolean isNewer(String latest, String current) {
@@ -559,6 +601,12 @@ public final class PipCore {
             return;
         }
         if (packProvides(name)) {
+            String want0 = depth == 0 && version != null ? version.trim() : "";
+            if (!want0.isEmpty() && !want0.equals(installedVersion(name))) {
+                throw new IllegalStateException(name + " " + installedVersion(name)
+                        + " 是 GitHub 库包带入的原生依赖，不能单独升级到 "
+                        + want0 + "，随库包更新");
+            }
             if (depth == 0) notes.add(name + " 已通过 GitHub 库包安装，可直接 import");
             return;
         }
@@ -1124,6 +1172,30 @@ public final class PipCore {
 
     public boolean isPackInstalled(String id) {
         return loadPackMeta().has(id);
+    }
+
+    /** Installed version from listInstalled, or "" when absent. */
+    public String installedVersion(String name) {
+        String key = normalize(name);
+        for (String[] row : listInstalled()) {
+            if (normalize(row[0]).equals(key)) return row[1];
+        }
+        return "";
+    }
+
+    /** True when the user installed it via pip (meta record), as
+     *  opposed to a dist-info that arrived inside a GitHub pack. */
+    public boolean isUserInstalled(String name) {
+        return loadMeta().has(normalize(name));
+    }
+
+    /** Only user-installed pure packages can upgrade via PyPI.
+     *  Pack dependencies (cffi inside cryptography, ...) are
+     *  native and version-locked to their pack: offering a PyPI
+     *  "update" for them silently did nothing. */
+    public boolean canPipUpgrade(String name) {
+        return isUserInstalled(name) && !packProvides(name)
+                && !BUILTIN.contains(normalize(name));
     }
 
     /** True when a GitHub pack providing this package is installed. */

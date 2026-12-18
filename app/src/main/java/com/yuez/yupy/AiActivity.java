@@ -118,6 +118,8 @@ public class AiActivity extends Activity {
     private static volatile boolean generationSelfCheck;
     private static volatile String activeConvId = "";
     private static volatile AiClient activeClient;
+    private static volatile JSONObject lastPayloadMsgStatic;
+    private static volatile boolean suppressReasoningAppend;
     private static volatile WeakReference<AiActivity> liveAiActivity;
     private static final StringBuilder SHARED_STREAM_BUF =
             new StringBuilder();
@@ -937,7 +939,7 @@ public class AiActivity extends Activity {
         ImageView fabIcon = new ImageView(this);
         fabIcon.setImageResource(R.drawable.ic_chevron);
         fabIcon.setRotation(90f);
-        fabIcon.setColorFilter(Ui.BLUE_DARK);
+        fabIcon.setColorFilter(Ui.TEXT);
         int fabPad = Ui.dp(this, 10);
         fabIcon.setPadding(fabPad + Ui.dp(this, 4),
                 fabPad + Ui.dp(this, 4), fabPad + Ui.dp(this, 4),
@@ -1529,12 +1531,12 @@ public class AiActivity extends Activity {
         }
         if (busy || generationBusy) {
             sendBtn.setImageResource(R.drawable.ic_stop);
-            sendBtn.setColorFilter(Color.WHITE);
+            sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
             sendBtn.setBackground(insetCircle(Ui.bg(Ui.RED, 999, this)));
             sendBtn.setContentDescription("停止生成");
         } else {
             sendBtn.setImageResource(R.drawable.ic_send);
-            sendBtn.setColorFilter(Color.WHITE);
+            sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
             sendBtn.setBackground(insetCircle(Ui.bg(Ui.BLUE, 999, this)));
             sendBtn.setContentDescription("发送");
         }
@@ -1589,8 +1591,6 @@ public class AiActivity extends Activity {
         List<Ui.MenuItem> items = new ArrayList<>();
         if (!isMainConversation(conv)) {
             items.add(new Ui.MenuItem(R.drawable.ic_edit, "重命名会话", this::renameCurrent));
-            items.add(new Ui.MenuItem(R.drawable.ic_sparkle, "AI 生成标题",
-                    () -> maybeAutoTitle(conv, true)));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_sparkle, "助手选择", () -> showAssistantMenu(anchor)));
         if (BuildConfig.DEV_TOOLS) {
@@ -1829,16 +1829,13 @@ public class AiActivity extends Activity {
                 store.setWebSearchProvider(WebSearch.PROVIDERS[index]);
                 for (int j = 0; j < providerViews.length; j++) {
                     boolean on = j == index;
-                    providerViews[j].setTextColor(on ? Color.WHITE : Ui.BLUE_DARK);
-                    providerViews[j].setBackground(Ui.bg(
-                            on ? Ui.BLUE : Ui.BLUE_SOFT, 999, this));
+                    Ui.styleChip(this, providerViews[j], on);
                 }
                 refreshChips();
             });
             providerViews[i] = chip;
-            LinearLayout.LayoutParams chipP = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams chipP = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) chipP.leftMargin = Ui.dp(this, 8);
             providerRow.addView(chip, chipP);
         }
@@ -1892,7 +1889,7 @@ public class AiActivity extends Activity {
         tile.setClickable(true);
         ImageView icon = new ImageView(this);
         icon.setImageResource(iconRes);
-        icon.setColorFilter(Ui.BLUE_DARK);
+        icon.setColorFilter(Ui.TEXT);
         icon.setBackground(null);
         int pad = Ui.dp(this, 12);
         icon.setPadding(pad, pad, pad, pad);
@@ -1923,8 +1920,6 @@ public class AiActivity extends Activity {
         LinearLayout content = Ui.col(this);
         final int[] tab = {0};
         final Dialog[] dialogRef = new Dialog[1];
-        HorizontalScrollView capsuleScroll = new HorizontalScrollView(this);
-        capsuleScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout capsules = Ui.row(this);
         capsules.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
         TextView[] capsuleViews = new TextView[EXT_LABELS.length];
@@ -1934,29 +1929,24 @@ public class AiActivity extends Activity {
             final int index = i;
             TextView capsule = Ui.chip(this, EXT_LABELS[i], i == 0);
             capsule.setSingleLine(true);
-            capsule.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
-                    Ui.dp(this, 16), Ui.dp(this, 9));
+            capsule.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
+                    Ui.dp(this, 8), Ui.dp(this, 9));
             capsule.setOnClickListener(v -> {
                 tab[0] = index;
                 for (int j = 0; j < capsuleViews.length; j++) {
                     boolean active = j == index;
-                    capsuleViews[j].setTextColor(
-                            active ? Color.WHITE : Ui.BLUE_DARK);
-                    capsuleViews[j].setBackground(Ui.bg(
-                            active ? Ui.BLUE : Ui.BLUE_SOFT, 999, this));
-                    Ui.addRipple(capsuleViews[j], 999);
+                    Ui.styleChip(this, capsuleViews[j], active);
                 }
                 render.run();
             });
             capsuleViews[i] = capsule;
-            LinearLayout.LayoutParams cp = Ui.lp(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams cp = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) cp.leftMargin = Ui.dp(this, 8);
             capsules.addView(capsule, cp);
         }
-        capsuleScroll.addView(capsules);
-        content.addView(capsuleScroll);
+        content.addView(capsules, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         content.addView(body);
         dialogRef[0] = showBottomSheet("扩展管理", content);
         render.run();
@@ -1992,7 +1982,7 @@ public class AiActivity extends Activity {
             empty.setPadding(0, Ui.dp(this, 32), 0, Ui.dp(this, 12));
             ImageView icon = new ImageView(this);
             icon.setImageResource(EXT_ICONS[tab]);
-            icon.setColorFilter(Ui.BLUE_DARK);
+            icon.setColorFilter(Ui.TEXT);
             icon.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
             int pad = Ui.dp(this, 20);
             icon.setPadding(pad, pad, pad, pad);
@@ -2046,7 +2036,7 @@ public class AiActivity extends Activity {
                 item.name == null || item.name.isEmpty()
                         ? EXT_LABELS[tab] : item.name,
                 15, Ui.TEXT, true);
-        name.setSingleLine(true);
+        name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(name);
         String preview = item.content == null ? ""
@@ -2336,7 +2326,7 @@ public class AiActivity extends Activity {
             } else {
                 ImageView icon = new ImageView(this);
                 icon.setImageResource(R.drawable.ic_file);
-                icon.setColorFilter(Ui.BLUE_DARK);
+                icon.setColorFilter(Ui.TEXT);
                 int pad = Ui.dp(this, 5);
                 icon.setPadding(pad, pad, pad, pad);
                 chipCard.addView(icon, Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28)));
@@ -2510,7 +2500,7 @@ public class AiActivity extends Activity {
 
         SketchView(Context context) {
             super(context);
-            paint.setColor(0xFF1F2A37);
+            paint.setColor(0xFF22242A);
             paint.setStrokeWidth(Ui.dp(context, 3));
             paint.setStyle(android.graphics.Paint.Style.STROKE);
             paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
@@ -2688,7 +2678,7 @@ public class AiActivity extends Activity {
         row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this, title, 14, Ui.TEXT, true);
-        name.setSingleLine(true);
+        name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(name);
         TextView sub = Ui.text(this, subtitle, 12, Ui.MUTED, false);
@@ -2961,29 +2951,32 @@ public class AiActivity extends Activity {
                     TextView capsule = Ui.chip(this, label, i == 0);
                     capsule.setSingleLine(true);
                     capsule.setEllipsize(TextUtils.TruncateAt.END);
-                    capsule.setMaxWidth(Ui.dp(this, 140));
+                    if (capsuleViews.length > 4) capsule.setMaxWidth(Ui.dp(this, 96));
                     capsule.setOnClickListener(v -> {
                         modelSheetProviderFilter = capsuleIds[index];
                         for (int j = 0; j < capsuleViews.length; j++) {
                             boolean active = j == index;
-                            capsuleViews[j].setTextColor(active
-                                    ? Color.WHITE : Ui.BLUE_DARK);
-                            capsuleViews[j].setBackground(Ui.bg(active
-                                    ? Ui.BLUE : Ui.BLUE_SOFT, 999, this));
-                            Ui.addRipple(capsuleViews[j], 999);
+                            Ui.styleChip(this, capsuleViews[j], active);
                         }
                         applyFilter.accept(search.getText().toString()
                                 .trim().toLowerCase(Locale.ROOT));
                     });
                     capsuleViews[i] = capsule;
-                    LinearLayout.LayoutParams capsuleP = Ui.lp(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    LinearLayout.LayoutParams capsuleP = capsuleViews.length <= 4
+                            ? Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1)
+                            : Ui.lp(Ui.dp(this, 96),
+                                    ViewGroup.LayoutParams.WRAP_CONTENT);
                     if (i > 0) capsuleP.leftMargin = Ui.dp(this, 8);
                     capsules.addView(capsule, capsuleP);
                 }
-                capsuleScroll.addView(capsules);
-                capsuleHolder.addView(capsuleScroll);
+                if (capsuleViews.length <= 4) {
+                    capsuleHolder.addView(capsules, Ui.lp(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+                } else {
+                    capsuleScroll.addView(capsules);
+                    capsuleHolder.addView(capsuleScroll);
+                }
                 applyFilter.accept(search.getText().toString().trim()
                         .toLowerCase(Locale.ROOT));
             });
@@ -3072,17 +3065,17 @@ public class AiActivity extends Activity {
         if (!reason.isEmpty() || noModels) {
             TextView badge = Ui.text(this, !reason.isEmpty() ? reason : "未添加模型",
                     11, Ui.RED, true);
-            badge.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
-            badge.setBackground(Ui.bg(Ui.RED_SOFT, 999, this));
+            badge.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
+            badge.setBackground(Ui.bg(Ui.RED_SOFT, Ui.R_SELECT, this));
             head.addView(badge);
             head.addView(Ui.spacer(this, 6, 1));
             TextView go = Ui.text(this, "去设置", 12, Ui.BLUE_DARK, true);
-            go.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+            go.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
             go.setMinHeight(Ui.dp(this, 44));
             go.setMinWidth(Ui.dp(this, 44));
             go.setGravity(Gravity.CENTER);
-            go.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
-            Ui.addRipple(go, 999);
+            go.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
+            Ui.addRipple(go, Ui.R_SELECT);
             go.setClickable(true);
             Ui.pressable(go);
             go.setOnClickListener(v -> {
@@ -3116,8 +3109,9 @@ public class AiActivity extends Activity {
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this, model, 15,
                 current ? Ui.BLUE_DARK : Ui.TEXT, current);
-        name.setSingleLine(true);
+        name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setContentDescription(model);
         texts.addView(name);
         AiStore.ModelConfig cfg = provider.configFor(model);
         LinearLayout tagRow = Ui.row(this);
@@ -3125,7 +3119,7 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         tagP.topMargin = Ui.dp(this, 4);
         String[] capLabels = {cfg.capChat ? "聊天" : "",
-                cfg.supportsVision() ? "文本+图片" : "",
+                cfg.supportsVision() ? "图片" : "",
                 cfg.capTools ? "工具" : "",
                 cfg.capReasoning ? "推理" : ""};
         boolean firstTag = true;
@@ -3134,25 +3128,27 @@ public class AiActivity extends Activity {
             if (!firstTag) tagRow.addView(Ui.spacer(this, 5, 1));
             firstTag = false;
             TextView tag = Ui.text(this, cap, 11, Ui.BLUE_DARK, true);
+            tag.setSingleLine(true);
             tag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
-                    Ui.dp(this, 8), Ui.dp(this, 3));
-            tag.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
+                    Ui.dp(this, 8), Ui.dp(this, 4));
+            tag.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
             tagRow.addView(tag);
         }
         if (!firstTag) tagRow.addView(Ui.spacer(this, 5, 1));
         TextView ctxTag = Ui.text(this,
                 cfg.contextLength >= 1000000
-                        ? (cfg.contextLength / 1000000) + "M 上下文"
-                        : (cfg.contextLength / 1000) + "K 上下文",
+                        ? (cfg.contextLength / 1000000) + "M"
+                        : (cfg.contextLength / 1000) + "K",
                 11, Ui.MUTED, true);
+        ctxTag.setSingleLine(true);
         ctxTag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
-                Ui.dp(this, 8), Ui.dp(this, 3));
-        ctxTag.setBackground(Ui.bg(Ui.BG, 999, this));
+                Ui.dp(this, 8), Ui.dp(this, 4));
+        ctxTag.setContentDescription("上下文 " + cfg.contextLength);
+        ctxTag.setBackground(Ui.bg(Ui.BG, Ui.R_SELECT, this));
         tagRow.addView(ctxTag);
-        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        tagScroll.setHorizontalScrollBarEnabled(false);
-        tagScroll.addView(tagRow);
-        texts.addView(tagScroll, tagP);
+        // Short tags fit one line; a horizontal scroller clipped
+        // the last tag against the star/check and stole touches.
+        texts.addView(tagRow, tagP);
         if (!selectable) {
             TextView sub = Ui.text(this, reason + "，不可选", 12, Ui.RED, false);
             LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3163,7 +3159,8 @@ public class AiActivity extends Activity {
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         String favoriteKey = safe(provider.id) + "\u0001" + model;
         boolean favorite = favorites.contains(favoriteKey);
-        ImageView star = Ui.iconBtn(this, R.drawable.ic_star,
+        ImageView star = Ui.iconBtn(this,
+                favorite ? R.drawable.ic_star_filled : R.drawable.ic_star,
                 favorite ? "取消收藏" : "收藏模型");
         star.setColorFilter(favorite ? Ui.YELLOW : Ui.FAINT);
         star.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
@@ -3174,6 +3171,7 @@ public class AiActivity extends Activity {
             boolean nowFavorite = !favorites.contains(favoriteKey);
             if (nowFavorite) favorites.add(favoriteKey);
             else favorites.remove(favoriteKey);
+            star.setImageResource(nowFavorite ? R.drawable.ic_star_filled : R.drawable.ic_star);
             star.setColorFilter(nowFavorite ? Ui.YELLOW : Ui.FAINT);
             star.setContentDescription(nowFavorite ? "取消收藏" : "收藏模型");
         });
@@ -3237,8 +3235,16 @@ public class AiActivity extends Activity {
         if (conv != null) {
             conv.assistantId = SelfCheck.ASSISTANT_ID;
             store.setCurrentAssistantId(SelfCheck.ASSISTANT_ID);
+            // Title auto-switches to 自检助手 (header + history);
+            // the main conversation keeps its fixed name, and the
+            // one-shot auto-title must not rename a self-check chat.
+            if (!isMainConversation(conv) && !conv.titleManual) {
+                conv.title = "自检助手";
+                conv.titleAuto = true;
+            }
             if (convPersisted) saveConv();
             refreshHeader();
+            refreshDrawerList();
         }
         String text = "开始 AI 自检：先调用 self_check 工具取证，"
                 + "再检测缺陷、环境、功能缺口（有什么要补充）、错误和便利性，"
@@ -3596,7 +3602,11 @@ public class AiActivity extends Activity {
      */
     private void maybeAutoTitle(AiStore.Conversation target, boolean force) {
         if (target == null || isMainConversation(target)) return;
-        if (!force && (target.titleManual || target.titleAuto)) return;
+        // Auto-generate exactly once: no menu entry, and a failed or
+        // empty attempt still counts (titleAuto is set as the
+        // attempted marker before the request starts).
+        if (target.titleManual || target.titleAuto) return;
+        if (SelfCheck.ASSISTANT_ID.equals(target.assistantId)) return;
         if (target.messages == null || target.messages.length() == 0) {
             if (force) Ui.toast(this, "这个对话还没有内容，先聊几句");
             return;
@@ -3629,7 +3639,12 @@ public class AiActivity extends Activity {
                     .append(text).append("\n");
         }
         if (sample.length() == 0) return;
-        if (force) Ui.toast(this, "AI 正在生成标题…");
+        target.titleAuto = true;
+        if (convPersisted || store.conversation(target.id) != null) {
+            store.renameConversation(target.id,
+                    target.title == null ? "新对话" : target.title,
+                    false, true);
+        }
         final String targetId = target.id;
         final AiStore.Provider titleProvider = provider;
         final String titleModel = model;
@@ -3663,7 +3678,7 @@ public class AiActivity extends Activity {
                                 if (stored == null
                                         || isMainConversation(stored)) return;
                                 // A manual rename meanwhile wins.
-                                if (!force && stored.titleManual) return;
+                                if (stored.titleManual) return;
                                 store.renameConversation(targetId, title,
                                         false, true);
                                 runOnUiThread(() -> {
@@ -4007,9 +4022,9 @@ public class AiActivity extends Activity {
         titleRow.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (isMain) {
             TextView badge = Ui.text(this, "置顶", 11, Ui.BLUE_DARK, true);
-            badge.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
-            badge.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
-                    Ui.dp(this, 8), Ui.dp(this, 2));
+            badge.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
+            badge.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
+                    Ui.dp(this, 12), Ui.dp(this, 5));
             LinearLayout.LayoutParams bp = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -4055,8 +4070,6 @@ public class AiActivity extends Activity {
             return;
         }
         items.add(new Ui.MenuItem(R.drawable.ic_edit, "重命名", () -> renameConversation(c)));
-        items.add(new Ui.MenuItem(R.drawable.ic_sparkle, "AI 生成标题",
-                () -> maybeAutoTitle(c, true)));
         items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
                 () -> deleteConversation(c)));
         Ui.showMenu(this, anchor, safe(c.title), items, false);
@@ -4080,7 +4093,7 @@ public class AiActivity extends Activity {
      *  to the model is unaffected by the render window. */
     private int initialRenderWindow() {
         int keep = store == null ? 0 : store.contextKeepRecent();
-        return keep > 0 ? Math.max(10, keep) : 30;
+        return keep > 0 ? Math.min(30, Math.max(10, keep)) : 20; // MewHub-style windowed render: only latest slice mounted
     }
 
     private void loadEarlierMessages() {
@@ -4090,7 +4103,7 @@ public class AiActivity extends Activity {
         loadingEarlier = true;
         int beforeHeight = messagesView.getHeight();
         int beforeScroll = scroll.getScrollY();
-        renderWindow += 20;
+        renderWindow += 10; // small batches, scroll anchored
         // renderMessages() normally ends with scrollToBottom();
         // during lazy-load that posted fullScroll raced the
         // position restore below and bounced the user back to
@@ -4157,7 +4170,7 @@ public class AiActivity extends Activity {
             earlier.setGravity(Gravity.CENTER);
             earlier.setMinHeight(Ui.dp(this, 44));
             earlier.setClickable(true);
-            Ui.addRipple(earlier, 8);
+            Ui.addRipple(earlier, Ui.R_SELECT);
             earlier.setOnClickListener(v -> loadEarlierMessages());
             messagesView.addView(earlier);
         }
@@ -4405,8 +4418,8 @@ public class AiActivity extends Activity {
             TextView retry = Ui.text(this, "重试", 12, Ui.RED, true);
             retry.setGravity(Gravity.CENTER);
             retry.setPadding(Ui.dp(this, 14), Ui.dp(this, 5), Ui.dp(this, 14), Ui.dp(this, 5));
-            retry.setBackground(Ui.bg(Ui.RED_SOFT, 999, this));
-            Ui.addRipple(retry, 999);
+            retry.setBackground(Ui.bg(Ui.RED_SOFT, Ui.R_SELECT, this));
+            Ui.addRipple(retry, Ui.R_SELECT);
             retry.setMinHeight(Ui.dp(this, 44));
             retry.setMinWidth(Ui.dp(this, 64));
             retry.setClickable(true);
@@ -4490,7 +4503,7 @@ public class AiActivity extends Activity {
         Ui.pressable(card);
         ImageView icon = new ImageView(this);
         icon.setImageResource(iconRes);
-        icon.setColorFilter(Ui.BLUE_DARK);
+        icon.setColorFilter(Ui.TEXT);
         icon.setBackground(Ui.bg(Ui.BLUE_SOFT, 9, this));
         int ip = Ui.dp(this, 6);
         icon.setPadding(ip, ip, ip, ip);
@@ -4524,7 +4537,7 @@ public class AiActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageResource(name.endsWith(".py")
                 ? R.drawable.ic_code : R.drawable.ic_file);
-        icon.setColorFilter(Ui.BLUE_DARK);
+        icon.setColorFilter(Ui.TEXT);
         icon.setBackground(Ui.bg(Ui.BLUE_SOFT, 9, this));
         int ip = Ui.dp(this, 7);
         icon.setPadding(ip, ip, ip, ip);
@@ -4676,7 +4689,7 @@ public class AiActivity extends Activity {
         }
         boolean longText = displayText.length() > 600;
         TextView bubble = Ui.text(this,
-                longText ? displayText.substring(0, 600) + "…" : displayText, 15, Color.WHITE, false);
+                longText ? displayText.substring(0, 600) + "…" : displayText, 15, Ui.dark ? 0xFF17181C : Color.WHITE, false);
         // Not selectable: native selection swallowed the long-press
         // sheet. Long-press opens the message sheet instead.
         bubble.setLineSpacing(0, 1.3f);
@@ -4721,10 +4734,10 @@ public class AiActivity extends Activity {
         }
         if (longText) {
             TextView toggle = Ui.text(this, "展开全文", 12, Ui.BLUE_DARK, true);
-            toggle.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+            toggle.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
             toggle.setMinHeight(Ui.dp(this, 44));
             toggle.setGravity(Gravity.CENTER_VERTICAL);
-            toggle.setBackground(Ui.ripple(this, 8));
+            toggle.setBackground(Ui.ripple(this, Ui.R_SELECT));
             toggle.setClickable(true);
             final boolean[] expanded = {false};
             toggle.setOnClickListener(v -> toggleInPlace(toggle, () -> {
@@ -4763,7 +4776,7 @@ public class AiActivity extends Activity {
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
         iv.setContentDescription(desc);
-        iv.setColorFilter(active ? Ui.BLUE : Ui.MUTED);
+        iv.setColorFilter(active ? Ui.YELLOW : Ui.MUTED);
         // 44dp touch target, icon glyph stays ~18dp via padding.
         int pad = Ui.dp(this, 13);
         iv.setPadding(pad, pad, pad, pad);
@@ -4868,7 +4881,7 @@ public class AiActivity extends Activity {
                 () -> copyText(content, "已复制"), false));
         actions.addView(iconAction(R.drawable.ic_refresh, "重新生成",
                 () -> regenerateFrom(index), false));
-        actions.addView(iconAction(R.drawable.ic_star, starred ? "取消收藏" : "收藏",
+        actions.addView(iconAction(starred ? R.drawable.ic_star_filled : R.drawable.ic_star, starred ? "取消收藏" : "收藏",
                 () -> toggleStar(index), starred));
         actions.addView(iconAction(R.drawable.ic_dots, "更多",
                 () -> showMessageSheet(index, false), false));
@@ -4935,6 +4948,8 @@ public class AiActivity extends Activity {
                     : inTokens;
             final long uOut = outTokens, uSteps = steps, uElapsed = elapsed;
             final boolean uEstimated = estimated;
+            usage.setMinHeight(Ui.dp(this, 44));
+            usage.setGravity(android.view.Gravity.CENTER_VERTICAL);
             usage.setClickable(true);
             usage.setOnClickListener(v -> showUsagePopup(uContext,
                     uCached, uIn, uOut, uSteps, uElapsed, uEstimated));
@@ -5103,24 +5118,13 @@ public class AiActivity extends Activity {
                                      TextView chevron, int accent) {
         LinearLayout head = Ui.row(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setMinimumHeight(Ui.dp(this, 34));
+        head.setMinimumHeight(Ui.dp(this, 38));
+        head.setLayoutParams(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 38)));
         head.setFocusable(false);
-        head.setPadding(Ui.dp(this, 8), 0,
-                Ui.dp(this, 4), Ui.dp(this, 1));
-        // Thin left rule in the accent colour: thinking (amber),
-        // tools (blue) and body text read apart at a glance while
-        // staying flat text rows, no cards.
-        android.graphics.drawable.GradientDrawable rule =
-                new android.graphics.drawable.GradientDrawable();
-        rule.setColor(accent);
-        android.graphics.drawable.LayerDrawable layers =
-                new android.graphics.drawable.LayerDrawable(
-                        new android.graphics.drawable.Drawable[]{rule});
-        layers.setLayerInset(0, 0, 0, 0, 0);
-        layers.setLayerWidth(0, Math.max(2, Ui.dp(this, 2)));
-        layers.setLayerGravity(0,
-                Gravity.START | Gravity.CENTER_VERTICAL);
-        head.setBackground(layers);
+        head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3),
+                Ui.dp(this, 2), Ui.dp(this, 3));
+        // MewHub-style timeline row: soft round icon badge, plain
+        // title, soft status chip; no card, no harsh colour block.
         head.setClickable(true);
         Ui.addRipple(head, 0);
         if (title != null) {
@@ -5143,12 +5147,18 @@ public class AiActivity extends Activity {
             icon.setImageResource(iconRes);
             icon.setColorFilter(accent);
             icon.setClickable(false);
-            head.addView(icon, Ui.lp(Ui.dp(this, 14), Ui.dp(this, 14)));
-            head.addView(Ui.spacer(this, 8, 1));
+            int ip = Ui.dp(this, 6);
+            icon.setPadding(ip, ip, ip, ip);
+            icon.setBackground(Ui.bg(Ui.BLUE_SOFT, 999, this));
+            head.addView(icon, Ui.lp(Ui.dp(this, 26), Ui.dp(this, 26)));
+            head.addView(Ui.spacer(this, 10, 1));
         }
         head.addView(title, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (status != null) {
+            status.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
+                    Ui.dp(this, 12), Ui.dp(this, 5));
+            status.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
             head.addView(Ui.spacer(this, 8, 1));
             head.addView(status);
         }
@@ -5210,7 +5220,9 @@ public class AiActivity extends Activity {
         View.OnClickListener toggleThink = v -> toggleInPlace(card, () -> {
             thinkOpen[0] = !thinkOpen[0];
             bodyView.setVisibility(thinkOpen[0] ? View.VISIBLE : View.GONE);
-            chevron.setRotation(thinkOpen[0] ? 90f : 0f);
+            chevron.animate().rotation(thinkOpen[0] ? 90f : 0f)
+                    .setDuration(180)
+                    .setInterpolator(new DecelerateInterpolator()).start();
         });
         card.setOnClickListener(toggleThink);
         thinkHead.setOnClickListener(toggleThink);
@@ -5431,7 +5443,12 @@ public class AiActivity extends Activity {
             if (starred) msg.put("starred", true);
             else msg.remove("starred");
             saveConv();
+            int keepY = scroll == null ? 0 : scroll.getScrollY();
             renderMessages();
+            if (scroll != null) {
+                scroll.post(() -> scroll.scrollTo(0, keepY));
+                scroll.postDelayed(() -> scroll.scrollTo(0, keepY), 80);
+            }
             Ui.toast(this, starred ? "已收藏" : "已取消收藏");
         } catch (Exception ignored) {
         }
@@ -5596,7 +5613,7 @@ public class AiActivity extends Activity {
         // detail window, exactly as before.
         LinearLayout card = flatRow("toolCard");
         TextView title = Ui.text(this,
-                "调用工具 " + holder.name, 13, Ui.TEXT, false);
+                friendlyToolName(holder.name), 13, Ui.TEXT, false);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setContentDescription(friendlyToolName(holder.name)
@@ -5606,7 +5623,7 @@ public class AiActivity extends Activity {
         tickToolCard(holder);
         holder.chevron = flatChevron(false);
         LinearLayout toolHead = flatRowHead(toolIcon(holder.name),
-                title, holder.status, holder.chevron, Ui.BLUE);
+                title, holder.status, holder.chevron, Ui.BLUE_DARK);
         card.addView(toolHead);
         holder.detail = Ui.text(this, "", 12, Ui.MUTED, false);
         holder.detail.setVisibility(View.GONE);
@@ -5661,6 +5678,20 @@ public class AiActivity extends Activity {
         int index = before != null ? parent.indexOfChild(before) : -1;
         if (index >= 0) parent.addView(card, index);
         else parent.addView(card);
+        // Smooth entrance (MewHub-like): fade + slight rise.
+        card.setAlpha(0f);
+        card.setTranslationY(Ui.dp(this, 6));
+        card.animate().alpha(1f).translationY(0f).setDuration(220)
+                .setInterpolator(new DecelerateInterpolator()).start();
+        // Gentle pulse on the running status chip.
+        holder.status.animate().alpha(0.55f).setDuration(650)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(() -> {
+                    if (!holder.done && holder.status != null) {
+                        holder.status.animate().alpha(1f)
+                                .setDuration(650).start();
+                    }
+                }).start();
         return holder;
     }
 
@@ -5694,6 +5725,9 @@ public class AiActivity extends Activity {
             long sec = Math.max(0,
                     (System.currentTimeMillis() - holder.startedAt) / 1000);
             holder.status.setText("执行中 " + sec + "s");
+            holder.status.animate()
+                    .alpha(holder.status.getAlpha() < 0.8f ? 1f : 0.55f)
+                    .setDuration(480).start();
             holder.status.postDelayed(holder.ticker, 500);
         };
         if (holder.status != null) {
@@ -5723,11 +5757,17 @@ public class AiActivity extends Activity {
         long elapsedMs = holder.elapsedMs > 0 ? holder.elapsedMs
                 : holder.startedAt > 0
                         ? System.currentTimeMillis() - holder.startedAt : 0;
-        holder.status.setText(elapsedMs <= 0 ? (ok ? "" : "失败")
-                : ok ? String.format(Locale.ROOT, "%.1fs", elapsedMs / 1000.0)
-                : "失败 " + String.format(Locale.ROOT, "%.1fs",
+        holder.status.animate().cancel();
+        holder.status.setAlpha(1f);
+        holder.status.setText(elapsedMs <= 0 ? (ok ? "✓" : "✕ 失败")
+                : ok ? "✓ " + String.format(Locale.ROOT, "%.1fs", elapsedMs / 1000.0)
+                : "✕ 失败 " + String.format(Locale.ROOT, "%.1fs",
                         elapsedMs / 1000.0));
-        holder.status.setTextColor(ok ? Ui.MUTED : Ui.RED);
+        holder.status.setTextColor(ok ? Ui.GREEN : Ui.RED);
+        holder.status.setScaleX(0.92f);
+        holder.status.setScaleY(0.92f);
+        holder.status.animate().scaleX(1f).scaleY(1f).setDuration(180)
+                .setInterpolator(new DecelerateInterpolator()).start();
         updateToolCardDetail(holder);
         holder.detail.setVisibility(holder.expanded
                 ? View.VISIBLE : View.GONE);
@@ -6172,8 +6212,9 @@ public class AiActivity extends Activity {
         head.addView(langView, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         LinearLayout actions = Ui.row(this);
         String lowerLang = lang.toLowerCase(Locale.ROOT);
-        if (lowerLang.equals("python") || lowerLang.equals("py")
-                || lowerLang.equals("code")) {
+        boolean isPython = lowerLang.equals("python")
+                || lowerLang.equals("py");
+        if (isPython) {
             actions.addView(smallAction("运行", () -> runCodeBlock(code)));
             actions.addView(Ui.spacer(this, 6, 1));
         }
@@ -6182,8 +6223,10 @@ public class AiActivity extends Activity {
         actions.addView(Ui.spacer(this, 6, 1));
         actions.addView(iconAction(R.drawable.ic_download, "保存代码",
                     () -> saveCodeBlock(lang, code), false));
-        actions.addView(Ui.spacer(this, 6, 1));
-        actions.addView(smallAction("插入", () -> insertIntoEditor(code)));
+        if (isPython) {
+            actions.addView(Ui.spacer(this, 6, 1));
+            actions.addView(smallAction("插入", () -> insertIntoEditor(code)));
+        }
         HorizontalScrollView actionScroll = new HorizontalScrollView(this);
         actionScroll.setHorizontalScrollBarEnabled(false);
         actionScroll.addView(actions);
@@ -6647,13 +6690,13 @@ public class AiActivity extends Activity {
             chip.setSingleLine(true);
             chip.setEllipsize(TextUtils.TruncateAt.END);
             chip.setMaxWidth(Ui.dp(this, 190));
-            chip.setPadding(Ui.dp(this, 8), Ui.dp(this, 3),
-                    Ui.dp(this, 8), Ui.dp(this, 3));
+            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
+                    Ui.dp(this, 12), Ui.dp(this, 5));
             chip.setMinHeight(Ui.dp(this, 44));
             chip.setGravity(Gravity.CENTER);
             chip.setContentDescription(link.label + " " + link.url);
-            chip.setBackground(Ui.bg(Ui.BLUE_SOFT, 8, this));
-            Ui.addRipple(chip, 8);
+            chip.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
+            Ui.addRipple(chip, Ui.R_SELECT);
             chip.setClickable(true);
             Ui.pressable(chip);
             final String url = link.url;
@@ -7369,6 +7412,7 @@ public class AiActivity extends Activity {
         // just to find the tail again after the turn.
         final JSONObject lastPayloadMsg = payload.length() > 0
                 ? payload.optJSONObject(payload.length() - 1) : null;
+        lastPayloadMsgStatic = lastPayloadMsg;
         builtinTools = new BuiltinTools(this,
                 (path, diff, newContent) -> confirmEdit(gen, path, diff, newContent),
                 (tool, title, detail) -> confirmAction(gen, tool, title, detail));
@@ -7650,8 +7694,40 @@ public class AiActivity extends Activity {
                         JSONArray errWork = pendingErrorWork;
                         pendingErrorWork = null;
                         if (errWork != null && errWork.length() > 0) {
-                            adoptUpdatedMessages(partial, errWork,
-                                    lastPayloadMsg);
+                            int[] lens = tailStreamLens(errWork);
+                            String suffix = partial.length()
+                                    > lens[0]
+                                    ? partial.substring(lens[0])
+                                            .trim()
+                                    : "";
+                            suppressReasoningAppend = true;
+                            try {
+                                adoptUpdatedMessages("", errWork,
+                                        lastPayloadMsg);
+                            } finally {
+                                suppressReasoningAppend = false;
+                            }
+                            String reasoningSuffix;
+                            synchronized (reasoningBuf) {
+                                reasoningSuffix = reasoningBuf
+                                        .substring(Math.min(lens[1],
+                                                reasoningBuf.length()));
+                            }
+                            if (!suffix.isEmpty()
+                                    || !reasoningSuffix.isEmpty()) {
+                                String saved;
+                                synchronized (reasoningBuf) {
+                                    saved = reasoningBuf.toString();
+                                    reasoningBuf.setLength(0);
+                                    reasoningBuf.append(
+                                            reasoningSuffix);
+                                }
+                                appendAssistant(suffix);
+                                synchronized (reasoningBuf) {
+                                    reasoningBuf.setLength(0);
+                                    reasoningBuf.append(saved);
+                                }
+                            }
                         } else if (!partial.isEmpty()) {
                             appendAssistant(partial);
                         }
@@ -7735,7 +7811,8 @@ public class AiActivity extends Activity {
         placeholder.placeholder = true;
         placeholder.key = "思考中…";
         placeholder.shownKey = placeholder.key;
-        placeholder.view = newStreamBlockText("思考中…", true);
+        placeholder.view = newStreamBlockText("", true);
+        placeholder.view.setVisibility(View.GONE);
         streamBlocks.add(placeholder);
         seg.addView(placeholder.view);
         return seg;
@@ -8030,7 +8107,8 @@ public class AiActivity extends Activity {
         speed.setFocusable(false);
         speed.setPadding(Ui.dp(this, 2), Ui.dp(this, 4),
                 Ui.dp(this, 2), Ui.dp(this, 2));
-        speed.setMinHeight(Ui.dp(this, 20));
+        speed.setMinHeight(Ui.dp(this, 44));
+        speed.setGravity(android.view.Gravity.CENTER_VERTICAL);
         speed.setContentDescription("本轮步数、速度与上下文 token，点开看用量");
         speed.setClickable(true);
         speed.setOnClickListener(v -> showUsagePopup(
@@ -8198,8 +8276,8 @@ public class AiActivity extends Activity {
             block.view = tableView(block.rows);
             block.shownKey = block.key;
         } else if (block.placeholder) {
-            block.view = newStreamBlockText(
-                    cursor ? "思考中… ▍" : "思考中…", true);
+            block.view = newStreamBlockText("", true);
+            block.view.setVisibility(View.GONE);
             block.shownKey = block.key + (cursor ? "▍" : "");
         } else {
             TextView tv = newStreamBlockText("", false);
@@ -8237,7 +8315,8 @@ public class AiActivity extends Activity {
         if (current.view instanceof TextView) {
             TextView tv = (TextView) current.view;
             if (current.placeholder) {
-                tv.setText(cursor ? "思考中… ▍" : "思考中…");
+                tv.setText("");
+                tv.setVisibility(View.GONE);
             } else {
                 SpannableStringBuilder rendered =
                         renderStreamMarkdown(next.key);
@@ -8987,10 +9066,11 @@ public class AiActivity extends Activity {
             }
         }
         if (lastAssistant == null && reasoningBuf.length() > 0
-                && !tailHasReasoning) {
+                && !tailHasReasoning && !suppressReasoningAppend) {
             lastAssistant = appendAssistant("");
         }
         if (lastAssistant != null && !tailHasReasoning
+                && !suppressReasoningAppend
                 && reasoningBuf.length() > 0
                 && lastAssistant.optString("reasoning_content", "").isEmpty()) {
             try {
@@ -9029,6 +9109,52 @@ public class AiActivity extends Activity {
         }
     }
 
+    /** Chars of assistant text / reasoning already present in
+     *  the turn tail of a work snapshot, so stop/error paths
+     *  append only the not-yet-persisted suffix of the stream
+     *  buffers instead of duplicating or losing segments. */
+    private int[] tailStreamLens(JSONArray work) {
+        int textLen = 0;
+        int reasoningLen = 0;
+        if (work == null || lastPayloadMsgStatic == null) {
+            return new int[]{0, 0};
+        }
+        int tailFrom = -1;
+        for (int i = work.length() - 1; i >= 0; i--) {
+            if (work.optJSONObject(i) == lastPayloadMsgStatic) {
+                tailFrom = i + 1;
+                break;
+            }
+        }
+        if (tailFrom < 0) return new int[]{0, 0};
+        for (int i = tailFrom; i < work.length(); i++) {
+            JSONObject m = work.optJSONObject(i);
+            if (m == null || !"assistant".equals(m.optString("role"))) {
+                continue;
+            }
+            textLen += contentText(m).length();
+            String r = m.optString("reasoning_content", "");
+            if (r.isEmpty()) r = m.optString("reasoning", "");
+            reasoningLen += r.length();
+        }
+        return new int[]{textLen, reasoningLen};
+    }
+
+    private boolean tailHasTool(JSONArray work) {
+        if (work == null || lastPayloadMsgStatic == null) return false;
+        boolean past = false;
+        for (int i = 0; i < work.length(); i++) {
+            JSONObject m = work.optJSONObject(i);
+            if (m == lastPayloadMsgStatic) { past = true; continue; }
+            if (past && m != null
+                    && ("tool".equals(m.optString("role"))
+                            || m.optJSONArray("tool_calls") != null)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void stopGeneration() {
         if (!busy && !generationBusy) return;
         stopStreamBlink();
@@ -9048,9 +9174,38 @@ public class AiActivity extends Activity {
             stoppedTools.append(
                     partialStreamMsg.optString("_partial_tools", ""));
         }
+        // Adopt completed rounds (thinking + tool calls/results
+        // in true order) from the client's live snapshot first.
+        // Previously stop discarded them (the terminal callback
+        // is gen-guarded away) and merged all text/thinking
+        // into one blob: tools vanished, order scrambled.
+        JSONArray snapshot = active == null ? null
+                : active.workSnapshot;
+        int[] adoptedLens = tailStreamLens(snapshot);
+        boolean adoptedHistory = adoptedLens[0] > 0
+                || adoptedLens[1] > 0
+                || (snapshot != null
+                        && lastPayloadMsgStatic != null
+                        && snapshot.length() > 0
+                        && tailHasTool(snapshot));
         clearPartialStream();
+        if (adoptedHistory) {
+            suppressReasoningAppend = true;
+            try {
+                adoptUpdatedMessages("", snapshot,
+                        lastPayloadMsgStatic);
+            } finally {
+                suppressReasoningAppend = false;
+            }
+        }
         String partial;
-        synchronized (streamBuf) { partial = streamBuf.toString().trim(); }
+        synchronized (streamBuf) {
+            String all = streamBuf.toString();
+            partial = (adoptedHistory
+                    ? all.substring(Math.min(adoptedLens[0],
+                            all.length()))
+                    : all).trim();
+        }
         // Preserve thinking/tools on stop: attach reasoning to the
         // turn's existing assistant message (keeps order: thinking
         // before tools), or append one even with no text yet.
@@ -9080,14 +9235,21 @@ public class AiActivity extends Activity {
         }
         String reasoningToAttach;
         synchronized (reasoningBuf) {
-            reasoningToAttach = turnHasReasoning
-                    ? reasoningBuf.substring(Math.min(
-                            reasoningSegStart, reasoningBuf.length()))
-                    : reasoningBuf.toString();
+            if (adoptedHistory) {
+                reasoningToAttach = reasoningBuf.substring(
+                        Math.min(adoptedLens[1],
+                                reasoningBuf.length()));
+            } else {
+                reasoningToAttach = turnHasReasoning
+                        ? reasoningBuf.substring(Math.min(
+                                reasoningSegStart,
+                                reasoningBuf.length()))
+                        : reasoningBuf.toString();
+            }
         }
         boolean attached = false;
         if (!reasoningToAttach.isEmpty()
-                && reasoningCandidate != null) {
+                && reasoningCandidate != null && !adoptedHistory) {
             try {
                 reasoningCandidate.put("reasoning_content",
                         reasoningToAttach);
