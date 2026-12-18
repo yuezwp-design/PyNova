@@ -15,7 +15,17 @@
 - **AI 更稳**：流断开自动续写、连接错误自动重试、生成期间防息屏断网；中断后思考与工具调用按顺序保留、不丢失、不乱序；长上下文只渲染最近消息、加载更早锚定滚动。
 - **新功能与修复**：导入分析页（不管有没有 import 都列出代码需要的库，复选复制 import 语句，默认不选）；编辑器保存/另存为/新建文件夹与同名判断、文件管理自动定位当前文件、私有项目目录可达；Pip 源全处统一、更新真执行校验、搜索旧版显示「更新」；未保存草稿落盘、设置新增自动保存开关；收藏保位与实心金星、代码框仅 Python 显示运行/插入。
 
-包名与签名不变，可覆盖安装 v2.0.0，数据不丢。完整更新内容见 [CHANGELOG.md](CHANGELOG.md)。下方界面截图为 v2.0.0（旧配色），v2.0.1 新界面以实际安装为准。
+包名与签名不变，可覆盖安装 v2.0.0，数据不丢。完整更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 界面预览（v2.0.1）
+
+| 编辑器 | 代码库 | 导入分析 |
+| --- | --- | --- |
+| ![编辑器（v2.0.1）](docs/screenshots/12-editor-minimal.svg) | ![代码库（v2.0.1）](docs/screenshots/13-snippets.svg) | ![导入分析（v2.0.1）](docs/screenshots/14-import-analysis.svg) |
+
+| 功能窗口 | AI 助手 | Pip 装包 |
+| --- | --- | --- |
+| ![功能窗口（v2.0.1）](docs/screenshots/15-function-window-minimal.svg) | ![AI 助手（v2.0.1）](docs/screenshots/16-ai-minimal.svg) | ![Pip 装包（v2.0.1）](docs/screenshots/17-pip-minimal.svg) |
 
 ## v2.0.0 更新介绍
 
@@ -125,7 +135,7 @@ PyNova is a Python interpreter and code editor for Android (arm64), with Python 
 
 ### What's new in v2.0.1
 
-**The UI style and color scheme have been completely redesigned** — from the previous blue theme with many floating cards to a **Minimal Studio** look: warm-white background (`#F7F7F5`), ink text (`#191A18`), mist-gray dividers (`#E9E9E5`), and olive-gold (`#A18B4E`) used only as a small accent; dark mode is separately designed in charcoal (`#171815`) with soft gold accents. Layouts use flat lists, group titles, and hairlines instead of cards, with unified margins, row heights, and thin-line icons. Selected items stay square with slight rounding (6dp) in a soft fill instead of turning round or black on tap. Dialogs follow a unified MD style, transitions are smoother, and the status bar adapts to light/dark themes automatically. Also included: AI stream auto-resume/retry with thinking and tool calls preserved in order after interruption, an import-analysis page, editor save/save-as improvements, Pip source/update fixes, draft persistence with an auto-save toggle, and more. Same package and signature — installs over v2.0.0 without losing data. Screenshots below show v2.0.0 (previous color scheme). See [CHANGELOG.md](CHANGELOG.md).
+**The UI style and color scheme have been completely redesigned** — from the previous blue theme with many floating cards to a **Minimal Studio** look: warm-white background (`#F7F7F5`), ink text (`#191A18`), mist-gray dividers (`#E9E9E5`), and olive-gold (`#A18B4E`) used only as a small accent; dark mode is separately designed in charcoal (`#171815`) with soft gold accents. Layouts use flat lists, group titles, and hairlines instead of cards, with unified margins, row heights, and thin-line icons. Selected items stay square with slight rounding (6dp) in a soft fill instead of turning round or black on tap. Dialogs follow a unified MD style, transitions are smoother, and the status bar adapts to light/dark themes automatically. Also included: AI stream auto-resume/retry with thinking and tool calls preserved in order after interruption, an import-analysis page, editor save/save-as improvements, Pip source/update fixes, draft persistence with an auto-save toggle, and more. Same package and signature — installs over v2.0.0 without losing data. Screenshots are in the v2.0.1 preview above. See [CHANGELOG.md](CHANGELOG.md).
 
 ### What's new in v2.0.0
 
