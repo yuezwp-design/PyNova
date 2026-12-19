@@ -1931,8 +1931,11 @@ public final class ExtraRunTools {
         if (Build.SUPPORTED_ABIS != null) {
             for (String abi : Build.SUPPORTED_ABIS) abis.put(abi);
         }
-        o.put("arch", Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0
-                ? Build.SUPPORTED_ABIS[0] : "");
+        // App/Python native ABI is arm64-v8a even on translated
+        // x86 emulators where SUPPORTED_ABIS[0] is x86_64.
+        o.put("arch", "arm64-v8a");
+        o.put("appAbi", "arm64-v8a");
+        o.put("deviceAbis", abis);
         o.put("abis", abis);
         o.put("device", (Build.MANUFACTURER == null ? "" : Build.MANUFACTURER)
                 + " " + (Build.MODEL == null ? "" : Build.MODEL));
@@ -1990,8 +1993,8 @@ public final class ExtraRunTools {
              "只能装纯 Python wheel，原生包需预置",
              "numpy+csv/openpyxl 等替代，pip_probe 先查"},
             {"终端命令", "完整 shell 工具链",
-             "精简 sh，无 wget/sqlite3 CLI/git",
-             "curl、import sqlite3、dulwich Git 工具"},
+             "精简 sh，无 wget/git/curl（sqlite3 视设备而定）",
+             "requests/urllib、fetch_url 工具、import sqlite3、dulwich Git 工具"},
             {"文件路径", "桌面文件系统",
              "应用私有目录 + 外部存储，临时运行在 cache",
              "项目目录内读写，导出到下载/PyNova"},

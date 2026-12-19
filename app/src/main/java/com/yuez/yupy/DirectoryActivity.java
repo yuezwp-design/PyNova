@@ -346,6 +346,26 @@ public class DirectoryActivity extends Activity {
                 .apply();
     }
 
+    /** Multi-select state shared drawer <-> full-screen: mode +
+     *  selected keys (internal absolute paths / external docIds),
+     *  newline-joined like the trail. Written on every sync so
+     *  expanding or shrinking never drops the selection. */
+    public static void writeFmSelection(Context c, boolean mode,
+                                        java.util.Collection<String> keys) {
+        StringBuilder sb = new StringBuilder();
+        if (mode && keys != null) {
+            for (String k : keys) {
+                if (k == null || k.isEmpty()) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(k.replace("\n", " "));
+            }
+        }
+        fmPrefs(c).edit()
+                .putBoolean("fm_state_select_mode", mode && sb.length() > 0)
+                .putString("fm_state_selected", sb.toString())
+                .apply();
+    }
+
     public static String joinTrail(List<String> parts) {
         StringBuilder sb = new StringBuilder();
         for (String p : parts) {
@@ -835,9 +855,9 @@ public class DirectoryActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(Ui.dp(c, 10), Ui.dp(c, 5), Ui.dp(c, 8), Ui.dp(c, 5));
         row.setMinimumHeight(Ui.dp(c, 50));
-        if (highlighted || Boolean.TRUE.equals(selected)) {
-            row.setBackgroundColor(Ui.BLUE_SOFT);
-        }
+        row.setTag(R.id.fm_highlighted, highlighted);
+        row.setBackgroundColor(fmRowBg(highlighted,
+                Boolean.TRUE.equals(selected)));
         Ui.addRipple(row, 8);
         row.setClickable(true);
         if (selected != null) {
@@ -865,8 +885,8 @@ public class DirectoryActivity extends Activity {
         LinearLayout texts = Ui.col(c);
         texts.setPadding(Ui.dp(c, 6), 0, 0, 0);
         TextView label = Ui.text(c, name, 14,
-                highlighted ? Ui.BLUE : Ui.TEXT, dir || highlighted);
-        label.setSingleLine(true);
+                highlighted ? Ui.BLUE_DARK : Ui.TEXT, dir || highlighted);
+        label.setMaxLines(2);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setContentDescription(name);
         texts.addView(label);
@@ -898,10 +918,21 @@ public class DirectoryActivity extends Activity {
         return row;
     }
 
+    /** Current file (warm gold tint) vs multi-selected (neutral
+     *  grey) vs both (deeper gold): never the same colour, so the
+     *  open file stays identifiable during multi-select. */
+    public static int fmRowBg(boolean current, boolean selected) {
+        if (current && selected) return Ui.dark ? 0xFF3A3524 : 0xFFEDE3C8;
+        if (current) return Ui.dark ? 0xFF2E2B20 : 0xFFF3EFE0;
+        if (selected) return Ui.TRACK;
+        return 0;
+    }
+
     /** In-place checkbox/background update: no list rebuild. */
     public static void updateFmRowSelection(View row, boolean selected) {
         if (!(row instanceof ViewGroup)) return;
-        row.setBackgroundColor(selected ? Ui.BLUE_SOFT : 0);
+        row.setBackgroundColor(fmRowBg(
+                Boolean.TRUE.equals(row.getTag(R.id.fm_highlighted)), selected));
         ViewGroup g = (ViewGroup) row;
         for (int i = 0; i < g.getChildCount(); i++) {
             View ch = g.getChildAt(i);
@@ -994,6 +1025,24 @@ public class DirectoryActivity extends Activity {
         }
         if (highlight == null) highlight = "";
         scrollToHighlight = !highlight.isEmpty();
+        // Restore multi-select handed over from the drawer (extras
+        // win; shared prefs are the fallback for process death).
+        java.util.ArrayList<String> selExtra =
+                in.getStringArrayListExtra("fm_selected");
+        if (selExtra != null) {
+            selected.addAll(selExtra);
+            selectMode = in.getBooleanExtra("fm_select_mode", false)
+                    && !selected.isEmpty();
+        } else if (sp.getBoolean("fm_state_select_mode", false)) {
+            String saved = sp.getString("fm_state_selected", "");
+            if (saved != null) {
+                for (String k : saved.split("\n")) {
+                    if (!k.isEmpty()) selected.add(k);
+                }
+            }
+            selectMode = !selected.isEmpty();
+        }
+        if (!selectMode) selected.clear();
         String ids = in.getStringExtra("fm_trail_ids");
         if (ids == null) ids = sp.getString("fm_state_trail_ids", "");
         String names = in.getStringExtra("fm_trail_names");
@@ -1065,7 +1114,7 @@ public class DirectoryActivity extends Activity {
     }
 
     private String displayPath() {
-        if (!external) return dir.getAbsolutePath();
+        if (!external) return Io.displayPath(dir.getAbsolutePath());
         StringBuilder sb = new StringBuilder(
                 projectName != null ? projectName : "外部文件夹");
         for (int i = 1; i < trailNames.size(); i++) {
@@ -1086,6 +1135,7 @@ public class DirectoryActivity extends Activity {
         // stamp the old folder's scroll onto the new folder's key.
         int y = scrollByDir.containsKey(dirKey())
                 ? scrollByDir.get(dirKey()) : 0;
+        writeFmSelection(this, selectMode, selected);
         writeFmState(this, external,
                 external ? "" : dir.getAbsolutePath(),
                 external ? treeUriStr : "",
@@ -1114,33 +1164,26 @@ public class DirectoryActivity extends Activity {
                 external ? joinTrail(trailNames) : "");
         out.putExtra("fm_scroll_key", dirKey());
         out.putExtra("fm_scroll_y", y);
+        out.putExtra("fm_select_mode", selectMode && !selected.isEmpty());
+        out.putStringArrayListExtra("fm_selected",
+                new java.util.ArrayList<>(selected));
         if (reopenDrawer) out.putExtra("fm_reopen_drawer", true);
     }
 
     private void buildUi() {
         LinearLayout root = Ui.col(this);
-        root.setBackgroundColor(Ui.CARD);
+        root.setBackgroundColor(Ui.BG); // same as status bar
         LinearLayout bar = Ui.row(this);
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 2));
-        upBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回上一级");
+        upBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         upBtn.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
-        upBtn.setOnClickListener(v -> goUpOrExit());
+        upBtn.setOnClickListener(v -> exitPage()); // top back exits page; .. goes up
         bar.addView(upBtn);
         titleView = Ui.text(this, "文件管理", 16, Ui.TEXT, true);
         titleView.setSingleLine(true);
         bar.addView(titleView, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (reopenDrawer) {
-            ImageView shrink = Ui.iconBtn(this,
-                    R.drawable.ic_chevrons_left, "收起回抽屉");
-            shrink.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
-            shrink.setOnClickListener(v -> {
-                syncState();
-                finish();
-            });
-            bar.addView(shrink);
-        }
         ImageView menuBtn = Ui.iconBtn(this, R.drawable.ic_dots, "菜单");
         menuBtn.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         menuBtn.setOnClickListener(this::fileMenu);
@@ -1162,6 +1205,14 @@ public class DirectoryActivity extends Activity {
         Ui.addRipple(pathView, 8);
         pathView.setContentDescription("当前路径，点击输入路径跳转");
         pathView.setOnClickListener(v -> promptPathJump());
+        pathView.setOnLongClickListener(v -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText("path", displayPath()));
+            Ui.notice(this, "已复制路径");
+            return true;
+        });
         LinearLayout.LayoutParams pp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1187,16 +1238,13 @@ public class DirectoryActivity extends Activity {
     }
 
     private void refresh() {
-        titleView.setText(showBookmarks ? "书签" : "文件管理");
+        titleView.setText(selectMode ? "已选 " + selected.size()
+                : showBookmarks ? "书签" : "文件管理");
         pathView.setText(showBookmarks ? "书签 · 点按打开，长按菜单"
                 : displayPath());
         pathView.setContentDescription("当前路径 " + displayPath()
                 + "，点击输入路径跳转");
-        boolean canUp = showBookmarks || selectMode
-                || (external ? trailIds.size() > 1
-                        : !"/storage/emulated/0".equals(
-                                dir.getAbsolutePath()));
-        upBtn.setColorFilter(canUp ? Ui.TEXT : Ui.FAINT);
+        upBtn.setColorFilter(Ui.TEXT);
         // First entry always starts at the top; a scroll position
         // saved by an earlier session must not reopen the list
         // parked at the bottom. Within the session, returning to
@@ -1282,12 +1330,17 @@ public class DirectoryActivity extends Activity {
             }
             return a.getName().compareToIgnoreCase(b.getName());
         });
-        // ".." at the top goes up (projects root -> internal storage).
-        if (!selectMode && query.isEmpty()
-                && !"/storage/emulated/0".equals(dir.getAbsolutePath())) {
+        // ".." at the top goes up (projects root -> internal
+        // storage); at the storage root it stays, as 返回.
+        // Same row as the drawer file manager.
+        if (!selectMode && query.isEmpty()) {
+            boolean atRoot = "/storage/emulated/0".equals(
+                    dir.getAbsolutePath());
             addRow(fmRow(this, "..",
-                    isProjectsRoot(dir) || isProjectsAncestor(dir)
-                            ? "返回内部存储" : "返回上一级",
+                    atRoot ? "返回"
+                            : isProjectsRoot(dir)
+                                    || isProjectsAncestor(dir)
+                                    ? "返回内部存储" : "返回上一级",
                     true, false, null, this::goUpOrExit, null), false);
         }
         if (sorted.isEmpty()) {
@@ -1314,8 +1367,9 @@ public class DirectoryActivity extends Activity {
     }
 
     private void renderExternal() {
-        if (!selectMode && query.isEmpty() && trailIds.size() > 1) {
-            addRow(fmRow(this, "..", "返回上一级",
+        if (!selectMode && query.isEmpty()) {
+            addRow(fmRow(this, "..",
+                    trailIds.size() > 1 ? "返回上一级" : "返回",
                     true, false, null, this::goUpOrExit, null), false);
         }
         List<Doc> docs = listChildrenOf(this, Uri.parse(treeUriStr),
@@ -1482,6 +1536,13 @@ public class DirectoryActivity extends Activity {
         clearSelection();
         prefs.addExternalProject(projectName, tree);
         refresh();
+    }
+
+    /** Top-bar back exits the page outright (.. row goes up). */
+    private void exitPage() {
+        saveScroll();
+        syncState();
+        finish();
     }
 
     private void goUpOrExit() {
@@ -1708,12 +1769,12 @@ public class DirectoryActivity extends Activity {
         File download = new File("/storage/emulated/0/Download");
         if (download.isDirectory()) {
             items.add(new Ui.MenuItem(R.drawable.ic_download, "Download",
-                    download.getAbsolutePath(),
+                    "内部存储 / Download",
                     () -> enterInternal(download)));
         }
         File projects = new File(getFilesDir(), "projects");
         items.add(new Ui.MenuItem(R.drawable.ic_layers, "项目目录",
-                projects.getAbsolutePath(), () -> {
+                "App 私有目录", () -> {
                     if (!projects.exists()) projects.mkdirs();
                     enterInternal(projects);
                 }));
@@ -1972,6 +2033,7 @@ public class DirectoryActivity extends Activity {
         renderList();
         rebuildFooter();
         titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        syncState();
     }
 
     private TextView selBtn(String label, Runnable action) {
@@ -2006,6 +2068,7 @@ public class DirectoryActivity extends Activity {
         renderList();
         rebuildFooter();
         titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        syncState();
     }
 
     private void toggleSelected(String key) {
@@ -2024,6 +2087,7 @@ public class DirectoryActivity extends Activity {
         }
         rebuildFooter();
         titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        syncState();
     }
 
     private void selectAllVisible() {
@@ -2395,7 +2459,7 @@ public class DirectoryActivity extends Activity {
     private void promptCreateInternal(File parent, boolean folder) {
         Ui.showInputDialog(this, folder ? "新建文件夹" : "新建文件",
                 folder ? "文件夹名" : "文件名，如 helper.py（可带子目录/）",
-                folder ? "" : "helper.py", "创建", value -> {
+                "", "创建", value -> {
                     String raw = value != null ? value.trim() : "";
                     if (raw.isEmpty()) return;
                     File target = parent;
@@ -2453,7 +2517,7 @@ public class DirectoryActivity extends Activity {
     private void promptCreateExternal(String parentDocId, boolean folder) {
         Ui.showInputDialog(this, folder ? "新建文件夹" : "新建文件",
                 folder ? "文件夹名" : "文件名，如 helper.py",
-                folder ? "" : "helper.py", "创建", value -> {
+                "", "创建", value -> {
                     String raw = value != null ? value.trim() : "";
                     if (raw.isEmpty() || raw.equals(".")
                             || raw.equals("..")) {

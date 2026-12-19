@@ -87,7 +87,7 @@ public class LearnActivity extends Activity {
 
     private int tagSoft(String tag) {
         switch (tag) {
-            case "重点": return Ui.RED_SOFT;
+            case "重点": return Ui.TRACK;
             case "难点": return Ui.TRACK;
             case "实战": return Ui.TRACK;
             case "项目": return Ui.TRACK;
@@ -120,7 +120,7 @@ public class LearnActivity extends Activity {
     private View tabBar(List<String> labels, List<String> values, String active,
                         java.util.function.Consumer<String> onPick) {
         HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(hs);
         hs.setBackgroundColor(Ui.CARD);
         LinearLayout bar = Ui.row(this);
         bar.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
@@ -362,7 +362,9 @@ public class LearnActivity extends Activity {
         row.setOnClickListener(v -> showChapter(idx));
 
         TextView num = Ui.text(this, done ? "✓" : String.valueOf(idx + 1), 14,
-                done ? android.graphics.Color.WHITE : Ui.BLUE_DARK, true);
+                done ? (Ui.dark ? 0xFF14231B
+                        : android.graphics.Color.WHITE)
+                        : Ui.BLUE_DARK, true);
         num.setGravity(Gravity.CENTER);
         num.setBackground(Ui.bg(done ? Ui.GREEN : Ui.BLUE_SOFT, Ui.R_SELECT, this));
         row.addView(num, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
@@ -418,7 +420,7 @@ public class LearnActivity extends Activity {
         hs.addView(tv);
         box.addView(hs, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView run = Ui.button(this, "打开到编辑器运行", true);
+        TextView run = Ui.button(this, "打开到编辑器运行", false);
         run.setTextSize(13);
         run.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
         LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -501,7 +503,7 @@ public class LearnActivity extends Activity {
                 + "请用通俗的话分析本章重点和易错点，并出 2 道小练习考我，"
                 + "我答完你再点评（参考答案不要直接告诉我）。"
                 + "需要看我当前代码时用工具读取。"
-                + "\n\n附件：\n```file:" + fileName + "\n"
+                + "\n\n【附件："+fileName+"｜仅供阅读，不是项目文件】\n```attachment:" + fileName + "\n"
                 + file.toString().trim() + "\n```";
         Intent intent = new Intent(this, AiActivity.class);
         intent.putExtra("prompt", prompt);
@@ -541,7 +543,7 @@ public class LearnActivity extends Activity {
         // 标签栏：讲解/常见坑/示例/练习/更多，点击定位，滚动跟随高亮
         String[] tabNames = {"讲解", "常见坑", "示例", "练习", "更多"};
         HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(hs);
         hs.setBackgroundColor(Ui.CARD);
         LinearLayout tabRow = Ui.row(this);
         tabRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));

@@ -320,7 +320,33 @@ public class AiSettingsActivity extends Activity {
         String defModel = safe(store.defaultModel());
         int enabledProviders = 0;
         for (Provider pr : providers) if (pr.enabled) enabledProviders++;
-        list.addView(entryRow(R.drawable.ic_layers, "供应商",
+        Assistant profileAssistant = store.assistant(store.currentAssistantId());
+        LinearLayout profile = Ui.row(this);
+        profile.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
+        String profileName = profileAssistant != null
+                ? safe(profileAssistant.name) : "AI 助手";
+        profile.addView(avatarTile(profileName),
+                Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        LinearLayout profileTexts = Ui.col(this);
+        profileTexts.addView(Ui.text(this, profileName, 16, Ui.TEXT, true));
+        TextView profileSub = Ui.text(this,
+                defModel.isEmpty() ? "未设置默认模型"
+                        : (defProvider != null ? safe(defProvider.name) + " / " : "")
+                        + defModel,
+                12, Ui.MUTED, false);
+        profileSub.setSingleLine(true);
+        profileSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        profileTexts.addView(profileSub);
+        LinearLayout.LayoutParams profileTextP = Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        profileTextP.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
+        profile.addView(profileTexts, profileTextP);
+        profile.setClickable(true);
+        Ui.addRipple(profile, 8);
+        profile.setOnClickListener(v -> show("assistants", ""));
+        list.addView(profile);
+        list.addView(sectionHeader("模型与助手", null, null));
+        list.addView(entryRow(R.drawable.ic_model, "供应商",
                 providers.isEmpty() ? "还没有供应商，点这里添加"
                         : providers.size() + " 个 · " + enabledProviders + " 个已启用"
                         + (defModel.isEmpty() ? " · 未设默认模型"
@@ -334,6 +360,7 @@ public class AiSettingsActivity extends Activity {
                         : "未选择助手",
                 () -> show("assistants", "")));
 
+        list.addView(sectionHeader("工具", null, null));
         list.addView(entryRow(R.drawable.ic_lock, "工具权限",
                 "当前：" + store.toolPermissionSummary(),
                 () -> show("permissions", "")));
@@ -351,6 +378,7 @@ public class AiSettingsActivity extends Activity {
                 logCount == 0 ? "暂无记录" : logCount + " 条记录",
                 () -> show("toollog", "")));
 
+        list.addView(sectionHeader("通用", null, null));
         list.addView(entryRow(R.drawable.ic_gear, "偏好设置",
                 "颜色模式、联网搜索、上下文压缩、通知",
                 () -> show("prefs", "")));
@@ -824,12 +852,34 @@ public class AiSettingsActivity extends Activity {
         return tile;
     }
 
+    private TextView avatarTile(String name) {
+        return Ui.initialAvatar(this, safe(name), 15);
+    }
+
+    /** Tag strip is a HorizontalScrollView that swallows taps;
+     *  forward a near-stationary tap to the row action. */
+    private void forwardTap(HorizontalScrollView scroll,
+                            View.OnClickListener action) {
+        float[] down = new float[2];
+        scroll.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                down[0] = e.getX(); down[1] = e.getY();
+            } else if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP
+                    && Math.abs(e.getX() - down[0]) < Ui.dp(this, 10)
+                    && Math.abs(e.getY() - down[1]) < Ui.dp(this, 10)) {
+                action.onClick(v);
+                return true;
+            }
+            return false;
+        });
+    }
+
     private TextView tagView(String label, int bg, int fg) {
         TextView tag = Ui.text(this, label, 11, fg, true);
         tag.setGravity(Gravity.CENTER);
         tag.setSingleLine(true);
         tag.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        tag.setMaxWidth(Ui.dp(this, 150));
+        tag.setMaxWidth(Ui.dp(this, 190));
         tag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         tag.setContentDescription(label);
         tag.setBackground(Ui.bg(bg, Ui.R_SELECT, this));
@@ -971,7 +1021,7 @@ public class AiSettingsActivity extends Activity {
 
     private TextView dangerButton(String label) {
         TextView b = flatButton( label, false);
-        b.setBackground(Ui.bg(Ui.RED_SOFT, Ui.R_SELECT, this));
+        b.setBackground(Ui.bg(Ui.TRACK, Ui.R_SELECT, this));
         b.setTextColor(Ui.RED);
         return b;
     }
@@ -1027,11 +1077,12 @@ public class AiSettingsActivity extends Activity {
 
     private View providerRow(Provider p) {
         LinearLayout box = Ui.row(this);
+        box.setGravity(Gravity.TOP);
         box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
-        box.addView(tile(R.drawable.ic_sparkle), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(avatarTile(p.name), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         box.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this, safe(p.name), 15, Ui.TEXT, true);
@@ -1041,10 +1092,10 @@ public class AiSettingsActivity extends Activity {
         LinearLayout tagRow = Ui.row(this);
         LinearLayout.LayoutParams tagP = matchWrap();
         tagP.topMargin = Ui.dp(this, 6);
-        tagRow.addView(tagView(protocolLabel(p.protocol), Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        tagRow.addView(tagView(protocolLabel(p.protocol), Ui.TRACK, Ui.MUTED));
         if (apiKeyOf(p).isEmpty()) {
             tagRow.addView(Ui.spacer(this, 6, 1));
-            tagRow.addView(tagView("未填 Key", Ui.RED_SOFT, Ui.RED));
+            tagRow.addView(tagView("未填 Key", Ui.TRACK, Ui.RED));
         }
         if (safe(p.id).equals(safe(store.defaultProviderId()))
                 && !safe(store.defaultModel()).isEmpty()) {
@@ -1052,7 +1103,7 @@ public class AiSettingsActivity extends Activity {
             tagRow.addView(tagView("默认", Ui.TRACK, Ui.MUTED));
         }
         HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        tagScroll.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(tagScroll);
         tagScroll.addView(tagRow);
         texts.addView(tagScroll, tagP);
         int modelCount = p.models == null ? 0 : p.models.size();
@@ -1071,7 +1122,12 @@ public class AiSettingsActivity extends Activity {
             Ui.notice(this, safe(p.name) + (checked ? " 已启用" : " 已停用"));
         });
         box.addView(sw);
-        box.setOnClickListener(v -> show("provider", safe(p.id)));
+        View.OnClickListener openProvider = v -> show("provider", safe(p.id));
+        box.setOnClickListener(openProvider);
+        // The tag HorizontalScrollView consumes taps; forward them
+        // so the whole row opens the provider like RikkaHub.
+        texts.setOnClickListener(openProvider);
+        forwardTap(tagScroll, openProvider);
         box.setOnLongClickListener(v -> {
             List<Ui.MenuItem> items = new ArrayList<>();
             items.add(new Ui.MenuItem(R.drawable.ic_edit, "打开详情",
@@ -1156,6 +1212,17 @@ public class AiSettingsActivity extends Activity {
             if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
         });
 
+        LinearLayout avatarRow = Ui.row(this);
+        avatarRow.setGravity(Gravity.CENTER);
+        TextView avatarPreview = avatarTile(providerIsNew
+                ? "新供应商" : safe(editingProvider.name));
+        avatarPreview.setTextSize(20);
+        avatarRow.addView(avatarPreview,
+                Ui.lp(Ui.dp(this, 56), Ui.dp(this, 56)));
+        LinearLayout.LayoutParams avatarP = matchWrap();
+        avatarP.bottomMargin = Ui.dp(this, 12);
+        list.addView(avatarRow, avatarP);
+
         // Tab pills: 配置 / 模型 / 高级设置
         LinearLayout tabBar = Ui.row(this);
         tabBar.setBackground(null);
@@ -1199,7 +1266,7 @@ public class AiSettingsActivity extends Activity {
         providerTab = index;
         for (int i = 0; i < 3; i++) {
             boolean active = i == index;
-            providerTabViews[i].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+            providerTabViews[i].setTextColor(active ? Ui.TEXT : Ui.MUTED);
             providerTabViews[i].setBackground(active
                     ? Ui.tabUnderline(this) : null);
             if (i != index) providerPages[i].setVisibility(View.GONE);
@@ -2011,7 +2078,7 @@ public class AiSettingsActivity extends Activity {
                 activeFilter[0] = index;
                 for (int j = 0; j < filterViews.length; j++) {
                     boolean active = j == index;
-                    filterViews[j].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+                    filterViews[j].setTextColor(active ? Ui.TEXT : Ui.MUTED);
                     filterViews[j].setTypeface(active
                             ? android.graphics.Typeface.DEFAULT_BOLD
                             : android.graphics.Typeface.DEFAULT);
@@ -2095,6 +2162,8 @@ public class AiSettingsActivity extends Activity {
                     }
                 }
                 renderModelRows();
+                setModelFetchStatus("已添加 " + workingModels.size()
+                        + " 个模型，不会被刷新覆盖", false);
                 if (saveProviderForm()) {
                     Ui.notice(this, "已添加 " + added + " 个模型");
                 } else {
@@ -2202,7 +2271,7 @@ public class AiSettingsActivity extends Activity {
             tab.setOnClickListener(v -> {
                 for (int j = 0; j < 3; j++) {
                     boolean active = j == index;
-                    tabViews[j].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+                    tabViews[j].setTextColor(active ? Ui.TEXT : Ui.MUTED);
                     tabViews[j].setBackground(active ? Ui.tabUnderline(this) : null);
                     if (active) Ui.smoothShow(pages[j]); else pages[j].setVisibility(View.GONE);
                 }
@@ -2339,7 +2408,7 @@ public class AiSettingsActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        tabViews[0].setTextColor(Ui.BLUE_DARK);
+        tabViews[0].setTextColor(Ui.TEXT);
         tabViews[0].setBackground(Ui.tabUnderline(this));
         pagesScroll.addView(pagesFrame);
         LinearLayout.LayoutParams psp = Ui.lp(
@@ -2418,7 +2487,7 @@ public class AiSettingsActivity extends Activity {
     private void restyleChips(TextView[] views, int activeIndex) {
         for (int i = 0; i < views.length; i++) {
             boolean active = i == activeIndex;
-            views[i].setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+            views[i].setTextColor(active ? Ui.TEXT : Ui.MUTED);
             views[i].setTypeface(active
                     ? android.graphics.Typeface.DEFAULT_BOLD
                     : android.graphics.Typeface.DEFAULT);
@@ -2436,7 +2505,7 @@ public class AiSettingsActivity extends Activity {
                 boolean now = !selected.contains(key);
                 if (now) selected.add(key);
                 else selected.remove(key);
-                chip.setTextColor(now ? Ui.BLUE_DARK : Ui.MUTED);
+                chip.setTextColor(now ? Ui.TEXT : Ui.MUTED);
                 chip.setTypeface(now
                         ? android.graphics.Typeface.DEFAULT_BOLD
                         : android.graphics.Typeface.DEFAULT);
@@ -2636,7 +2705,7 @@ public class AiSettingsActivity extends Activity {
                 list.addView(assistantRow(a, safe(a.id).equals(currentId)));
             }
         }
-        TextView note = Ui.text(this, "点卡片设为当前助手，点右侧图标编辑名称与系统提示词。",
+        TextView note = Ui.text(this, "点行设为当前助手，点右侧图标编辑名称与系统提示词。",
                 12, Ui.MUTED, false);
         LinearLayout.LayoutParams np = matchWrap();
         np.topMargin = Ui.dp(this, 12);
@@ -2646,11 +2715,12 @@ public class AiSettingsActivity extends Activity {
 
     private View assistantRow(Assistant a, boolean isCurrent) {
         LinearLayout box = Ui.row(this);
+        box.setGravity(Gravity.TOP);
         box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         box.setClickable(true);
-        box.addView(tile(R.drawable.ic_book), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(avatarTile(a.name), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         box.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
         LinearLayout nameRow = Ui.row(this);
@@ -2658,10 +2728,6 @@ public class AiSettingsActivity extends Activity {
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         nameRow.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (isCurrent) {
-            nameRow.addView(tagView("当前", Ui.BLUE_SOFT, Ui.BLUE_DARK));
-            nameRow.addView(Ui.spacer(this, 6, 1));
-        }
         if (a.builtin) nameRow.addView(tagView("内置", Ui.TRACK, Ui.MUTED));
         texts.addView(nameRow);
         TextView sub = Ui.text(this, summary(a.systemPrompt, 56), 13, Ui.MUTED, false);
@@ -2734,9 +2800,29 @@ public class AiSettingsActivity extends Activity {
         subtitleView.setText(editingAssistant.builtin
                 ? "内置助手 · 提示词可改，名称不可改" : "名称与系统提示词");
 
+        LinearLayout avatarRow = Ui.row(this);
+        avatarRow.setGravity(Gravity.CENTER);
+        TextView avatarPreview = avatarTile(
+                assistantIsNew ? "新助手" : safe(editingAssistant.name));
+        avatarPreview.setTextSize(20);
+        avatarRow.addView(avatarPreview,
+                Ui.lp(Ui.dp(this, 56), Ui.dp(this, 56)));
+        LinearLayout.LayoutParams avatarP = matchWrap();
+        avatarP.bottomMargin = Ui.dp(this, 16);
+        list.addView(avatarRow, avatarP);
+
         LinearLayout box = group();
         aName = addField(box, "名称", "如 Python 老师 / 代码审查",
                 safe(editingAssistant.name), 0);
+        aName.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                String n = s.toString().trim();
+                avatarPreview.setText(n.isEmpty() ? "新"
+                        : n.substring(0, 1).toUpperCase(java.util.Locale.US));
+            }
+        });
         if (editingAssistant.builtin) {
             aName.setEnabled(false);
             aName.setTextColor(Ui.MUTED);
@@ -2839,7 +2925,7 @@ public class AiSettingsActivity extends Activity {
             tab.setGravity(Gravity.CENTER);
             tab.setClickable(true);
             boolean active = i == mcpTab;
-            tab.setTextColor(active ? Ui.BLUE_DARK : Ui.MUTED);
+            tab.setTextColor(active ? Ui.TEXT : Ui.MUTED);
             tab.setBackground(active ? Ui.tabUnderline(this) : null);
             tab.setOnClickListener(v -> {
                 mcpTab = index;
@@ -2891,13 +2977,13 @@ public class AiSettingsActivity extends Activity {
         LinearLayout tagRow = Ui.row(this);
         LinearLayout.LayoutParams tagP = matchWrap();
         tagP.topMargin = Ui.dp(this, 6);
-        tagRow.addView(tagView(total + " 个工具", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        tagRow.addView(tagView(total + " 个工具", Ui.TRACK, Ui.MUTED));
         tagRow.addView(Ui.spacer(this, 5, 1));
         tagRow.addView(tagView("已开启 " + enabled, Ui.TRACK, Ui.MUTED));
         tagRow.addView(Ui.spacer(this, 5, 1));
         tagRow.addView(tagView("文件·终端·Pip", Ui.TRACK, Ui.MUTED));
         HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        tagScroll.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(tagScroll);
         tagScroll.addView(tagRow);
         texts.addView(tagScroll, tagP);
         box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -2914,7 +3000,10 @@ public class AiSettingsActivity extends Activity {
             Ui.showMenu(this, v, "内置工具", items, false);
         });
         box.addView(dots);
-        box.setOnClickListener(v -> show("builtinTools", ""));
+        View.OnClickListener openBuiltin = v -> show("builtinTools", "");
+        box.setOnClickListener(openBuiltin);
+        texts.setOnClickListener(openBuiltin);
+        forwardTap(tagScroll, openBuiltin);
         Ui.pressable(box);
         LinearLayout.LayoutParams lp = matchWrap();
         box.setLayoutParams(lp);
@@ -2958,7 +3047,7 @@ public class AiSettingsActivity extends Activity {
             rp.topMargin = Ui.dp(this, 10);
             LinearLayout block = Ui.col(this);
             TextView name = Ui.text(this, tool[1] + " · " + tool[0],
-                    13, Ui.BLUE_DARK, true);
+                    13, Ui.TEXT, true);
             name.setSingleLine(true);
             name.setEllipsize(android.text.TextUtils.TruncateAt.END);
             block.addView(name);
@@ -2993,7 +3082,7 @@ public class AiSettingsActivity extends Activity {
         LinearLayout tagRow = Ui.row(this);
         LinearLayout.LayoutParams tagP = matchWrap();
         tagP.topMargin = Ui.dp(this, 6);
-        tagRow.addView(tagView("HTTP MCP", Ui.BLUE_SOFT, Ui.BLUE_DARK));
+        tagRow.addView(tagView("HTTP MCP", Ui.TRACK, Ui.MUTED));
         if (s.toolCount >= 0) {
             tagRow.addView(Ui.spacer(this, 5, 1));
             tagRow.addView(tagView(s.toolCount + " 个工具", Ui.TRACK, Ui.MUTED));
@@ -3002,11 +3091,11 @@ public class AiSettingsActivity extends Activity {
             tagRow.addView(Ui.spacer(this, 5, 1));
             boolean okStatus = s.lastStatus.contains("成功");
             tagRow.addView(tagView(s.lastStatus,
-                    okStatus ? Ui.BLUE_SOFT : Ui.RED_SOFT,
-                    okStatus ? Ui.BLUE_DARK : Ui.RED));
+                    okStatus ? Ui.TRACK : Ui.RED_SOFT,
+                    okStatus ? Ui.MUTED : Ui.RED));
         }
         HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        tagScroll.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(tagScroll);
         tagScroll.addView(tagRow);
         texts.addView(tagScroll, tagP);
         TextView sub = Ui.text(this, safe(s.url), 12, Ui.MUTED, false);
@@ -3026,7 +3115,10 @@ public class AiSettingsActivity extends Activity {
         dots.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         dots.setOnClickListener(v -> showMcpMenu(v, s));
         box.addView(dots);
-        box.setOnClickListener(v -> show("mcpEdit", safe(s.id)));
+        View.OnClickListener openMcp = v -> show("mcpEdit", safe(s.id));
+        box.setOnClickListener(openMcp);
+        texts.setOnClickListener(openMcp);
+        forwardTap(tagScroll, openMcp);
         box.setOnLongClickListener(v -> {
             showMcpMenu(v, s);
             return true;

@@ -64,6 +64,33 @@ public class PipActivity extends Activity {
             {"markupsafe", "模板转义 · 原生包已预置"},
     };
 
+    // The other 19 of the 27 prebuilt packages (PipCore.BUILTIN,
+    // same count as the About page): dependencies of the common
+    // eight. Listed in full behind 查看全部 so the inventory is
+    // complete; read-only rows (disabling a dependency would
+    // break its parent, restore still offered if disabled).
+    private static final String[][] BUILTIN_DEP_ROWS = {
+            {"urllib3", "requests 的依赖 · HTTP 连接池"},
+            {"certifi", "requests 的依赖 · CA 证书"},
+            {"charset-normalizer", "requests 的依赖 · 编码检测"},
+            {"idna", "requests 的依赖 · 国际化域名"},
+            {"jinja2", "flask 的依赖 · 模板引擎"},
+            {"werkzeug", "flask 的依赖 · WSGI 工具"},
+            {"itsdangerous", "flask 的依赖 · 签名序列化"},
+            {"blinker", "flask 的依赖 · 信号"},
+            {"click", "flask 的依赖 · 命令行"},
+            {"contourpy", "matplotlib 的依赖 · 等高线"},
+            {"cycler", "matplotlib 的依赖 · 样式循环"},
+            {"fonttools", "matplotlib 的依赖 · 字体"},
+            {"kiwisolver", "matplotlib 的依赖 · 布局求解"},
+            {"packaging", "matplotlib 的依赖 · 版本解析"},
+            {"pyparsing", "matplotlib 的依赖 · 解析"},
+            {"python-dateutil", "matplotlib 的依赖 · 日期"},
+            {"tzdata", "时区数据"},
+            {"six", "兼容工具库"},
+            {"pytz", "时区库"},
+    };
+
     private static final String[][] QUICK_PURE = {
             {"beautifulsoup4", "HTML 解析 · import bs4"},
             {"django", "Web 框架（全功能）"},
@@ -96,6 +123,10 @@ public class PipActivity extends Activity {
     private int currentTab = TAB_LIBRARY;
     private final Map<String, String> latestMap = new HashMap<>();
     private boolean checkingUpdates;
+    private boolean builtinExpanded;
+    private boolean builtinAllExpanded;
+    private boolean githubExpanded;
+    private List<String[]> installedCache;
 
     private EditText searchInput;
     private EditText installNameInput;
@@ -119,7 +150,20 @@ public class PipActivity extends Activity {
         Ui.applyTheme(this);
         core = new PipCore(this);
         buildUi();
-        render(true);
+        // First paint must not wait on disk scans (installed
+        // list, pack meta, disabled builtins): show the shell,
+        // warm the caches off-thread, then render once.
+        list.addView(note("正在读取已安装的库…"));
+        exec.execute(() -> {
+            List<String[]> rows = core.listInstalled();
+            core.disabledBuiltins();
+            core.loadPackMeta();
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                installedCache = rows;
+                render(false);
+            });
+        });
     }
 
     private void buildUi() {
@@ -144,7 +188,7 @@ public class PipActivity extends Activity {
             seg.setGravity(Gravity.CENTER);
             seg.setSingleLine(true);
             seg.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-            seg.setMinHeight(Ui.dp(this, 44));
+            seg.setMinHeight(Ui.dp(this, 40));
             Ui.addRipple(seg, Ui.R_SELECT);
             seg.setClickable(true);
             seg.setOnClickListener(v -> switchTab(tab));
@@ -165,7 +209,7 @@ public class PipActivity extends Activity {
         statusRow.addView(progress, Ui.lp(Ui.dp(this, 18), Ui.dp(this, 18)));
         statusRow.addView(Ui.spacer(this, 8, 1));
         status = Ui.text(this, "", 12, Ui.MUTED, false);
-        status.setSingleLine(true);
+        status.setMaxLines(2);
         status.setEllipsize(TextUtils.TruncateAt.END);
         statusRow.addView(status, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         statusRow.setMinimumHeight(Ui.dp(this, 28));
@@ -183,7 +227,7 @@ public class PipActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         list = Ui.col(this);
-        list.setPadding(Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 2), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 20));
+        list.setPadding(Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 2), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 24));
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
@@ -205,6 +249,7 @@ public class PipActivity extends Activity {
     private void switchTab(int tab) {
         if (tab == currentTab) return;
         currentTab = tab;
+        if (!busy) setStatus("", Ui.MUTED);
         updateTabs();
         render(true);
         Ui.smoothShow(list);
@@ -233,7 +278,7 @@ public class PipActivity extends Activity {
                 break;
         }
         applyBusy();
-        if (animate) Ui.enterChildren(list, 12);
+        if (animate) Ui.enterChildren(list, 6);
     }
 
     private void saveInputs() {
@@ -246,9 +291,14 @@ public class PipActivity extends Activity {
 
     // ---------- shared pieces ----------
 
+    private List<String[]> installedRows() {
+        if (installedCache == null) installedCache = core.listInstalled();
+        return installedCache;
+    }
+
     private Map<String, String> installedMap() {
         Map<String, String> map = new HashMap<>();
-        for (String[] row : core.listInstalled()) {
+        for (String[] row : installedRows()) {
             if ("内置".equals(row[1])) continue;
             map.put(PipCore.normalize(row[0]), row[1]);
         }
@@ -276,8 +326,8 @@ public class PipActivity extends Activity {
         }
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.topMargin = Ui.dp(this, first ? 8 : 20);
-        p.bottomMargin = Ui.dp(this, 6);
+        p.topMargin = Ui.dp(this, first ? 6 : 14);
+        p.bottomMargin = Ui.dp(this, 4);
         row.setLayoutParams(p);
         return row;
     }
@@ -287,8 +337,8 @@ public class PipActivity extends Activity {
         t.setLineSpacing(0, 1.35f);
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.topMargin = Ui.dp(this, 8);
-        p.bottomMargin = Ui.dp(this, 12);
+        p.topMargin = Ui.dp(this, 6);
+        p.bottomMargin = Ui.dp(this, 8);
         t.setLayoutParams(p);
         return t;
     }
@@ -326,8 +376,8 @@ public class PipActivity extends Activity {
     private View pkgRow(String name, String subtitle, String actionLabel, int actionKind,
                         Runnable onAction, Runnable onLongPress) {
         LinearLayout row = Ui.row(this);
-        row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
-        row.setMinimumHeight(Ui.dp(this, 48));
+        row.setPadding(0, Ui.dp(this, 5), 0, Ui.dp(this, 5));
+        row.setMinimumHeight(Ui.dp(this, 52));
         int tileBg;
         int tileFg;
         int btnBg;
@@ -368,16 +418,16 @@ public class PipActivity extends Activity {
         row.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
         TextView title = Ui.text(this, name, 14, Ui.TEXT, true);
-        title.setSingleLine(true);
+        title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(title);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView sub = Ui.text(this, subtitle, 12, Ui.MUTED, false);
-            sub.setSingleLine(true);
+            sub.setMaxLines(2);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            sp.topMargin = Ui.dp(this, 2);
+            sp.topMargin = Ui.dp(this, 1);
             texts.addView(sub, sp);
         }
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -444,53 +494,36 @@ public class PipActivity extends Activity {
     }
 
     private View sourceRow(int topMarginDp) {
-        LinearLayout col = Ui.col(this);
-        col.addView(Ui.text(this, "装包源（默认清华）", 12, Ui.MUTED, true));
-        // Equal-width 4-column grid (7 sources = 4 + 3 + filler),
-        // every chip the same width with text padding inside.
-        LinearLayout row = null;
-        for (int i = 0; i < PipCore.SOURCES.length; i++) {
-            String[] src = PipCore.SOURCES[i];
-            if (i % 4 == 0) {
-                row = Ui.row(this);
-                LinearLayout.LayoutParams rp = Ui.lp(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-                rp.topMargin = Ui.dp(this, i == 0 ? 6 : 4);
-                col.addView(row, rp);
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(Ui.dp(this, 44));
+        row.addView(Ui.text(this, "装包源", 13, Ui.MUTED, true));
+        row.addView(Ui.spacer(this, 10, 1));
+        TextView cur = Ui.text(this, core.sourceName() + "  ›", 14, Ui.TEXT, true);
+        cur.setSingleLine(true);
+        row.addView(cur, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Ui.addRipple(row, Ui.R_SELECT);
+        row.setClickable(true);
+        Ui.pressable(row);
+        row.setContentDescription("切换装包源，当前" + core.sourceName());
+        row.setOnClickListener(v -> {
+            List<Ui.MenuItem> items = new ArrayList<>();
+            for (String[] src : PipCore.SOURCES) {
+                boolean active = src[0].equals(core.sourceId());
+                items.add(new Ui.MenuItem(
+                        active ? R.drawable.ic_check : R.drawable.ic_package,
+                        src[1] + (active ? "（当前）" : ""),
+                        () -> switchSource(src[0])));
             }
-            boolean active = src[0].equals(core.sourceId());
-            TextView chip = Ui.text(this, src[1], 13,
-                    active ? Ui.BLUE_DARK : Ui.MUTED, active);
-            chip.setGravity(android.view.Gravity.CENTER);
-            chip.setSingleLine(true);
-            chip.setMinHeight(Ui.dp(this, 44));
-            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
-                    Ui.dp(this, 12), Ui.dp(this, 6));
-            chip.setBackground(active ? Ui.tabUnderline(this) : null);
-            chip.setClickable(true);
-            Ui.addRipple(chip, Ui.R_SELECT);
-            chip.setOnClickListener(v -> switchSource(src[0]));
-            actionViews.add(chip);
-            LinearLayout.LayoutParams cp = Ui.lp(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i % 4 > 0) cp.leftMargin = Ui.dp(this, 8);
-            row.addView(chip, cp);
-        }
-        int rem = PipCore.SOURCES.length % 4;
-        if (rem != 0 && row != null) {
-            for (int i = rem; i < 4; i++) {
-                LinearLayout.LayoutParams fp = Ui.lp(0, 1, 1);
-                fp.leftMargin = Ui.dp(this, 8);
-                row.addView(new View(this), fp);
-            }
-        }
+            Ui.showMenu(this, row, "装包源", items, Ui.dark);
+        });
+        actionViews.add(row);
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = Ui.dp(this, topMarginDp);
-        p.bottomMargin = Ui.dp(this, 8);
-        col.setLayoutParams(p);
-        return col;
+        p.bottomMargin = Ui.dp(this, 4);
+        row.setLayoutParams(p);
+        return row;
     }
 
     private void switchSource(String id) {
@@ -508,17 +541,17 @@ public class PipActivity extends Activity {
     }
 
     private void builtinNotice(String name) {
-        Ui.notice(this, name + " 是内置库，可在「库」页删除/恢复");
+        Ui.notice(this, name + " 是内置库，可在「库」页禁用/恢复");
     }
 
     private void confirmDisableBuiltin(String name) {
-        Ui.showDialog(this, "删除内置库 " + name,
-                "删除后 import " + name + " 会失败（禁用导入），"
+        Ui.showDialog(this, "禁用内置库 " + name,
+                "禁用后 import " + name + " 会失败，"
                         + "随时可在「库」页恢复。依赖它的库也会受影响。",
-                null, new String[]{"取消", "删除"}, null,
+                null, new String[]{"取消", "禁用"}, null,
                 new Ui.DialogButton[]{null, () -> {
                     core.setBuiltinDisabled(name, true);
-                    Ui.notice(this, name + " 已删除，可恢复");
+                    Ui.notice(this, name + " 已禁用，可恢复");
                     refreshAfterChange();
                 }});
     }
@@ -532,31 +565,63 @@ public class PipActivity extends Activity {
                 null, new String[]{"知道了"}, null, new Ui.DialogButton[]{null});
     }
 
+    private View collapseHeader(String title, int count, boolean expanded,
+                                Runnable toggle) {
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(Ui.dp(this, 44));
+        row.addView(Ui.text(this, title, 13, Ui.MUTED, true));
+        row.addView(Ui.spacer(this, 6, 1));
+        row.addView(Ui.text(this, String.valueOf(count), 13, Ui.FAINT, false));
+        View flex = new View(this);
+        row.addView(flex, Ui.lp(0, 1, 1));
+        TextView toggleLabel = Ui.text(this, expanded ? "收起 ‹" : "展开 ›", 13,
+                Ui.BLUE_DARK, true);
+        toggleLabel.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
+        row.addView(toggleLabel);
+        Ui.addRipple(row, Ui.R_SELECT);
+        row.setClickable(true);
+        Ui.pressable(row);
+        row.setContentDescription(title + (expanded ? "，收起" : "，展开"));
+        row.setOnClickListener(v -> toggle.run());
+        LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.topMargin = Ui.dp(this, 14);
+        p.bottomMargin = Ui.dp(this, 2);
+        row.setLayoutParams(p);
+        return row;
+    }
+
     // ---------- tab: 库 ----------
 
     private void buildLibrary() {
         LinearLayout headRow = Ui.row(this);
         headRow.setGravity(Gravity.CENTER_VERTICAL);
-        headRow.addView(Ui.text(this, "包管理", 16, Ui.TEXT, true),
+        headRow.addView(Ui.text(this, "已安装的库", 15, Ui.TEXT, true),
                 Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView check = Ui.button(this,
-                checkingUpdates ? "检测中…" : "检测更新", false);
+        TextView check = Ui.textBtn(this,
+                checkingUpdates ? "检测中…" : "检测更新", "检测已安装包更新");
         check.setOnClickListener(v -> checkUpdates());
+        actionViews.add(check);
+        TextView copyReq = Ui.textBtn(this, "复制清单",
+                "复制自己安装的包为 requirements 清单");
+        copyReq.setOnClickListener(v -> copyRequirements());
+        actionViews.add(copyReq);
+        headRow.addView(copyReq);
         headRow.addView(check);
         LinearLayout.LayoutParams ckp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ckp.topMargin = Ui.dp(this, 8);
-        ckp.bottomMargin = Ui.dp(this, 4);
+        ckp.topMargin = Ui.dp(this, 6);
         list.addView(headRow, ckp);
         Map<String, String> installed = installedMap();
         List<String[]> userRows = new ArrayList<>();
-        for (String[] row : core.listInstalled()) {
+        for (String[] row : installedRows()) {
             if ("内置".equals(row[1]) || "已禁用".equals(row[1])) continue;
             userRows.add(row);
         }
-        list.addView(section("已安装", userRows.size(), true));
+        list.addView(section("自己安装", userRows.size(), true));
         if (userRows.isEmpty()) {
             list.addView(emptyState(R.drawable.ic_package, "还没有自己安装的包",
-                    "到「快速安装」挑一个，或在「搜索库」里找。", null, null));
+                    "去「快速」挑一个，或在「搜索」里找。", null, null));
         } else {
             LinearLayout group = group();
             for (String[] row : userRows) {
@@ -590,12 +655,18 @@ public class PipActivity extends Activity {
             }
             list.addView(group);
         }
-        list.addView(section("内置库", BUILTIN_ROWS.length, false));
+        list.addView(collapseHeader("常用内置",
+                BUILTIN_ROWS.length,
+                builtinExpanded, () -> {
+                    builtinExpanded = !builtinExpanded;
+                    render(false);
+                }));
+        if (builtinExpanded) {
         LinearLayout builtin = group();
         for (String[] row : BUILTIN_ROWS) {
             String name = row[0];
             boolean disabled = core.isBuiltinDisabled(name);
-            String subtitle = disabled ? "已删除（禁用），点恢复可用"
+            String subtitle = disabled ? "已禁用，点恢复可用"
                     : row[1];
             if (disabled) {
                 addRow(builtin, pkgRow(name, subtitle, "恢复", ACT_INSTALL,
@@ -605,14 +676,71 @@ public class PipActivity extends Activity {
                             refreshAfterChange();
                         }, null));
             } else {
-                addRow(builtin, pkgRow(name, subtitle, "删除", ACT_UNINSTALL,
+                addRow(builtin, pkgRow(name, subtitle, "禁用", ACT_UNINSTALL,
                         () -> confirmDisableBuiltin(name), null));
             }
         }
         list.addView(builtin);
-        list.addView(note("内置包分类规则：随 App 预置、不走 PyPI 升级（升级随 App 版本）；"
-                + "可删除（禁用导入）并随时恢复，删除不回收空间；同名纯 Python 包手动安装后"
-                + "以 site-packages 版本优先。GitHub 库包在「方案」里更新。"));
+        }
+        list.addView(collapseHeader("全部内置（含依赖）",
+                BUILTIN_ROWS.length + BUILTIN_DEP_ROWS.length,
+                builtinAllExpanded, () -> {
+                    builtinAllExpanded = !builtinAllExpanded;
+                    render(false);
+                }));
+        if (builtinAllExpanded) {
+            LinearLayout deps = group();
+            for (String[] row : BUILTIN_DEP_ROWS) {
+                String name = row[0];
+                boolean disabled = core.isBuiltinDisabled(name);
+                if (disabled) {
+                    addRow(deps, pkgRow(name,
+                            "已禁用，点恢复可用", "恢复",
+                            ACT_INSTALL, () -> {
+                                core.setBuiltinDisabled(name, false);
+                                Ui.notice(this, name + " 已恢复");
+                                refreshAfterChange();
+                            }, null));
+                } else {
+                    addRow(deps, pkgRow(name, row[1], "内置",
+                            ACT_BUILTIN, () -> Ui.notice(this, name
+                                    + " 是预置依赖，随 App 一起提供，"
+                                    + "可直接 import"), null));
+                }
+            }
+            list.addView(deps);
+            list.addView(note("共 "
+                    + (BUILTIN_ROWS.length + BUILTIN_DEP_ROWS.length)
+                    + " 个预置包（常用 " + BUILTIN_ROWS.length
+                    + " 个可禁用/恢复，依赖包只读展示）。"));
+        }
+        list.addView(note("禁用后 import 会失败，可随时恢复，不回收空间。"));
+    }
+
+    private void copyRequirements() {
+        java.util.TreeMap<String, String> pkgs =
+                new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (String[] row : installedRows()) {
+            if ("内置".equals(row[1]) || "已禁用".equals(row[1])
+                    || "库包".equals(row[1]) || row[1].isEmpty()) continue;
+            pkgs.putIfAbsent(PipCore.normalize(row[0]),
+                    row[0] + "==" + row[1]);
+        }
+        if (pkgs.isEmpty()) {
+            Ui.notice(this, "还没有自己安装的包可复制");
+            return;
+        }
+        String text = String.join("\n", pkgs.values());
+        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null) {
+            Ui.notice(this, "复制失败，剪贴板不可用");
+            return;
+        }
+        cm.setPrimaryClip(android.content.ClipData
+                .newPlainText("requirements", text));
+        Ui.notice(this, "已复制 " + pkgs.size()
+                + " 个包的 requirements 清单");
     }
 
     /** Check PyPI latest versions for installed + builtin packages. */
@@ -713,6 +841,16 @@ public class PipActivity extends Activity {
             }
             return false;
         });
+        searchInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                if (searchResults != null
+                        && !s.toString().trim().equals(searchedQuery)) {
+                    setStatus("搜索词已改，点「搜索」刷新结果", Ui.MUTED);
+                }
+            }
+        });
         field.addView(searchInput, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         searchRow.addView(field, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         searchRow.addView(Ui.spacer(this, 8, 1));
@@ -725,9 +863,6 @@ public class PipActivity extends Activity {
         rp.bottomMargin = Ui.dp(this, 8);
         searchRow.setLayoutParams(rp);
         list.addView(searchRow);
-        list.addView(note("按包名搜索 PyPI，简介来自 PyPI；下载安装走当前源（"
-                + core.sourceName() + "）。"));
-
         if (searchError != null) {
             list.addView(emptyState(R.drawable.ic_info, "搜索失败", searchError,
                     "重试", this::doSearch));
@@ -735,7 +870,7 @@ public class PipActivity extends Activity {
         }
         if (searchResults == null) {
             list.addView(emptyState(R.drawable.ic_search, "搜索 PyPI 库",
-                    "输入包名，如 flask、beautifulsoup4。", null, null));
+                    "输入包名后点搜索。", null, null));
             return;
         }
         if (searchResults.isEmpty()) {
@@ -825,7 +960,11 @@ public class PipActivity extends Activity {
         LinearLayout form = Ui.col(this);
         form.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 4));
         form.addView(Ui.text(this, "库名称", 12, Ui.MUTED, true));
-        installNameInput = Ui.input(this, "如 flask", installNameText);
+        installNameInput = Ui.input(this,
+                "如 flask，或粘贴 requirements 清单", installNameText);
+        installNameInput.setSingleLine(false);
+        installNameInput.setMaxLines(4);
+        installNameInput.setGravity(Gravity.TOP | Gravity.START);
         installNameInput.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         LinearLayout.LayoutParams np = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -849,11 +988,7 @@ public class PipActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         vp.topMargin = Ui.dp(this, 8);
         form.addView(installVersionInput, vp);
-        form.addView(sourceRow(14));
-        TextView url = Ui.text(this, core.sourceUrl(), 12, Ui.FAINT, false);
-        url.setSingleLine(true);
-        url.setEllipsize(TextUtils.TruncateAt.END);
-        form.addView(url);
+        form.addView(sourceRow(10));
         TextView installBtn = Ui.button(this, "安装", true);
         installBtn.setOnClickListener(v -> submitInstall());
         actionViews.add(installBtn);
@@ -867,8 +1002,7 @@ public class PipActivity extends Activity {
         fp.bottomMargin = Ui.dp(this, 12);
         form.setLayoutParams(fp);
         list.addView(form);
-        list.addView(note("只支持纯 Python 包；原生包没有可用 wheel 时会明确提示暂不支持，"
-                + "不会假装装上。"));
+        list.addView(note("只装纯 Python 包，原生包会明确提示暂不支持。"));
 
         if (!logLines.isEmpty()) {
             LinearLayout logBox = Ui.col(this);
@@ -904,8 +1038,61 @@ public class PipActivity extends Activity {
 
     private void submitInstall() {
         saveInputs();
-        String name = installNameText.trim();
+        String raw = installNameText.trim();
         String version = installVersionText.trim();
+        // Paste-a-requirements: several name[==version] tokens
+        // separated by lines/spaces/commas install in one go,
+        // closing the loop with the library tab's copy list.
+        // Strip whole-line and trailing comments first, so a pasted
+        // requirements file with "# note" lines parses cleanly.
+        StringBuilder cleaned = new StringBuilder();
+        for (String line : raw.split("\n")) {
+            int hash = line.indexOf('#');
+            if (hash >= 0) line = line.substring(0, hash);
+            cleaned.append(line).append('\n');
+        }
+        String[] tokens = cleaned.toString().split("[\\s,;]+");
+        java.util.List<String[]> batch = new ArrayList<>();
+        java.util.List<String> invalid = new ArrayList<>();
+        java.util.Map<String, Integer> seenAt = new java.util.HashMap<>();
+        boolean batchMode = tokens.length > 1;
+        if (batchMode) {
+            if (!version.isEmpty()) {
+                Ui.notice(this, "多包清单请把版本写在包名后，如 flask==3.0.3");
+                return;
+            }
+            for (String tok : tokens) {
+                if (tok.isEmpty()) continue;
+                String n = tok, v = null;
+                int e = tok.indexOf("==");
+                if (e > 0) { n = tok.substring(0, e); v = tok.substring(e + 2); }
+                if (!n.matches("[A-Za-z0-9][A-Za-z0-9_.\\-]*(\\[[A-Za-z0-9_,.\\-]+\\])?")
+                        || (v != null && !v.matches("[A-Za-z0-9][A-Za-z0-9.!+*\\-]*"))) {
+                    // One bad line must not kill the whole batch.
+                    invalid.add(tok);
+                    continue;
+                }
+                String key = PipCore.normalize(n);
+                if (seenAt.containsKey(key)) {
+                    batch.set(seenAt.get(key), new String[]{n, v});
+                } else {
+                    seenAt.put(key, batch.size());
+                    batch.add(new String[]{n, v});
+                }
+            }
+            if (batch.size() > 1 || (batch.size() == 1 && !invalid.isEmpty())) {
+                hideKeyboard();
+                installBatch(batch, invalid);
+                return;
+            }
+            if (batch.isEmpty() && !invalid.isEmpty()) {
+                Ui.notice(this, "清单里这一项格式不对：" + invalid.get(0));
+                return;
+            }
+            if (batch.size() == 1) raw = batch.get(0)[0]
+                    + (batch.get(0)[1] == null ? "" : "==" + batch.get(0)[1]);
+        }
+        String name = raw;
         int eq = name.indexOf("==");
         if (eq > 0) {
             if (version.isEmpty()) version = name.substring(eq + 2).trim();
@@ -930,8 +1117,7 @@ public class PipActivity extends Activity {
     // ---------- tab: 快速安装 ----------
 
     private void buildQuick() {
-        list.addView(note("安装走当前源：" + core.sourceName()
-                + "。已装和内置的库会直接标出来。"));
+        list.addView(sourceRow(4));
         Map<String, String> installed = installedMap();
         list.addView(section("常用库 · 纯 Python", QUICK_PURE.length, true));
         LinearLayout pure = group();
@@ -948,22 +1134,8 @@ public class PipActivity extends Activity {
             }
         }
         list.addView(pure);
-        list.addView(section("已预置 · 内置", BUILTIN_ROWS.length, false));
-        LinearLayout builtin = group();
-        for (String[] row : BUILTIN_ROWS) {
-            String name = row[0];
-            addRow(builtin, pkgRow(name, row[1], "内置", ACT_BUILTIN,
-                    () -> builtinNotice(name), null));
-        }
-        list.addView(builtin);
-        list.addView(section("暂不支持 · 原生包", QUICK_UNSUPPORTED.length, false));
-        LinearLayout unsupported = group();
-        for (String[] row : QUICK_UNSUPPORTED) {
-            String name = row[0];
-            addRow(unsupported, pkgRow(name, row[1] + " · 需预置，下一版考虑",
-                    "暂不支持", ACT_UNSUPPORTED, () -> unsupportedDialog(name), null));
-        }
-        list.addView(unsupported);
+        list.addView(note("内置库在「库」页管理；scipy、opencv 等原生包暂不支持，"
+                + "有库包的在「方案」里下载。"));
     }
 
     // ---------- tab: 方案（预制库包） ----------
@@ -1066,14 +1238,20 @@ public class PipActivity extends Activity {
     }
 
     private void buildPacks() {
-        list.addView(note("方案是一组库的一键安装：flask、markupsafe、numpy 等原生包"
-                + "已预置在 App 里，方案里的其他库按需下载（大小为下载估算，"
-                + "不含依赖）。也可以自己预制方案。"));
+        list.addView(note("一组库一键装齐，内置的直接就绪，其余按需下载。"));
         Map<String, String> installed = installedMap();
-        list.addView(section("GitHub 库包 · 原生库按需下载",
-                PipCore.GITHUB_PACKS.length, true));
+        int githubInstalled = 0;
+        for (String[] pack : PipCore.GITHUB_PACKS) {
+            if (core.isPackInstalled(pack[0])) githubInstalled++;
+        }
+        list.addView(collapseHeader("GitHub 库包 · 已装 " + githubInstalled,
+                PipCore.GITHUB_PACKS.length, githubExpanded, () -> {
+                    githubExpanded = !githubExpanded;
+                    render(false);
+                }));
         LinearLayout github = group();
         for (String[] pack : PipCore.GITHUB_PACKS) {
+            if (!githubExpanded && !core.isPackInstalled(pack[0])) continue;
             long parsedSize = 0;
             try { parsedSize = Long.parseLong(pack[3]); } catch (Exception ignored) {}
             final long size = parsedSize;
@@ -1096,10 +1274,15 @@ public class PipActivity extends Activity {
                     "知道了", false, null));
             addRow(github, grow);
         }
-        list.addView(github);
-        list.addView(note("scipy / scikit-learn / opencv / ddddocr（依赖 onnxruntime+opencv）暂无 Python 3.12 的 Android 原生轮子，做不了库包；有可用轮子后会补。"));
-        list.addView(note("库包从 GitHub Releases（packs-v1）下载，带 sha256 校验；"
-                + "装好后重新运行代码即可 import。"));
+        if (github.getChildCount() == 0) {
+            list.addView(note("还没装库包，点上方「展开」查看全部 "
+                    + PipCore.GITHUB_PACKS.length + " 个。"));
+        } else {
+            list.addView(github);
+        }
+        if (githubExpanded) {
+            list.addView(note("scipy / opencv / ddddocr 暂无可用原生轮子，做不了库包。"));
+        }
         List<String[]> customs = customPacks();
         List<String[]> all = new ArrayList<>(Arrays.asList(PRESET_PACKS));
         all.addAll(customs);
@@ -1455,6 +1638,60 @@ public class PipActivity extends Activity {
         });
     }
 
+    private void installBatch(java.util.List<String[]> batch,
+                              java.util.List<String> invalid) {
+        if (busy) {
+            Ui.notice(this, "正在处理，稍等一下");
+            return;
+        }
+        setBusy(true, "正在安装 " + batch.size() + " 个包…");
+        appendLog("开始批量安装 " + batch.size() + " 个包 · " + core.sourceName());
+        exec.execute(() -> {
+            int ok = 0;
+            java.util.List<String> failed = new ArrayList<>();
+            for (String bad : invalid) {
+                failed.add(bad);
+                appendLog(bad + " 格式不对，跳过");
+            }
+            for (String[] item : batch) {
+                String name = item[0], version = item[1];
+                if (isBuiltin(name)) {
+                    appendLog(name + " 已随 App 预置，跳过");
+                    ok++;
+                    continue;
+                }
+                if (isUnsupported(name)) {
+                    appendLog(name + " 暂不支持，跳过");
+                    failed.add(name);
+                    continue;
+                }
+                try {
+                    appendLog("开始安装 " + name
+                            + (version == null ? "" : " " + version));
+                    java.util.List<String> notes = core.install(name, version, msg -> {
+                        setBusy(true, msg);
+                        appendLog(msg);
+                    });
+                    for (String note : notes) appendLog(note);
+                    if (version != null && !version.equals(core.installedVersion(name))) {
+                        failed.add(name);
+                        appendLog(name + " 未装到 " + version);
+                    } else {
+                        ok++;
+                    }
+                } catch (Exception e) {
+                    failed.add(name);
+                    appendLog(name + " 失败：" + PipCore.friendlyError(e));
+                }
+            }
+            setBusy(false, failed.isEmpty()
+                    ? "批量安装完成：" + ok + " 个包，重新运行代码即可 import"
+                    : "批量安装完成：" + ok + " 成功，" + failed.size()
+                            + " 失败（" + TextUtils.join("、", failed) + "）");
+            ui.post(this::refreshAfterChange);
+        });
+    }
+
     private void confirmUninstall(String name) {
         if (busy) {
             Ui.notice(this, "正在处理，稍等一下");
@@ -1478,6 +1715,7 @@ public class PipActivity extends Activity {
     }
 
     private void refreshAfterChange() {
+        installedCache = null;
         if (isFinishing() || isDestroyed()) return;
         if (currentTab == TAB_INSTALL) {
             if (logView != null) {

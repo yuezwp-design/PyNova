@@ -283,6 +283,19 @@ public class YuPyApp extends Application {
         registerActivityLifecycleCallbacks(
                 new ActivityLifecycleCallbacks() {
                     @Override
+                    public void onActivityPreCreated(Activity activity,
+                                                     Bundle savedInstanceState) {
+                        // Manual dark must reach the starting window
+                        // too, or every page switch flashes warm
+                        // white before applyTheme runs. Sheet pages
+                        // keep their translucent theme.
+                        if (!(activity instanceof SnippetsActivity)
+                                && new Prefs(activity).shellDark()) {
+                            activity.setTheme(R.style.Theme_YuPy_Dark);
+                        }
+                    }
+
+                    @Override
                     public void onActivityCreated(Activity activity,
                                                   Bundle savedInstanceState) {
                         trackCreated(activity);

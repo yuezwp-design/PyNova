@@ -1,12 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.YuPy" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#F4F6F9</item>
-        <item name="android:statusBarColor">#FFFFFF</item>
-        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowBackground">#F7F7F5</item>
+        <item name="android:statusBarColor">#F7F7F5</item>
+        <item name="android:navigationBarColor">#F7F7F5</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:colorAccent">#2F7CF6</item>
+        <item name="android:colorAccent">#A18B4E</item>
+        <item name="android:textColorHighlight">#4DA18B4E</item>
         <item name="android:fontFamily">sans</item>
+        <item name="android:windowAnimationStyle">@style/AnimYuPy</item>
+    </style>
+    <style name="Theme.YuPy.Dark" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#171815</item>
+        <item name="android:statusBarColor">#171815</item>
+        <item name="android:navigationBarColor">#171815</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#C9B37E</item>
+        <item name="android:textColorHighlight">#59C9B37E</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowAnimationStyle">@style/AnimYuPy</item>
     </style>
 </resources>

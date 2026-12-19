@@ -23,8 +23,7 @@ public class AboutActivity extends Activity {
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
         root.addView(Ui.topBar(this, privacy ? "隐私政策" : "关于 PyNova",
-                        "版本 " + BuildConfig.VERSION_NAME
-                                + "（" + BuildConfig.EDITION + "）", true),
+                        "版本 " + BuildConfig.VERSION_NAME + "（" + BuildConfig.VERSION_CODE + " · " + BuildConfig.EDITION + "）", true),
                 Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(Ui.divider(this));
 
@@ -43,9 +42,10 @@ public class AboutActivity extends Activity {
                 "PyNova 是一个能在手机上写和运行 Python 的 App：带语法高亮和代码补全的编辑器、"
                         + "可交互的解释器、控制台、终端、多文件项目，还能安装纯 Python 包。"
                         + "你的代码在独立进程里运行，死循环也能用停止按钮停掉，不会拖死 App。");
-        View support = section(R.drawable.ic_layers, "支持范围",
-                "仅支持 64 位 ARM 设备（arm64-v8a），Python 3.12。已预置 requests、tqdm、"
-                        + "colorama、numpy、pillow、matplotlib、flask（含 markupsafe）；其他原生包需要打包时预置，"
+        View support = section(R.drawable.ic_info, "支持范围",
+                "仅支持 64 位 ARM 设备（arm64-v8a），Python 3.12。已预置 27 个包（含依赖）："
+                        + "requests、tqdm、colorama、numpy、pillow、matplotlib、flask、markupsafe 等，"
+                        + "完整清单在 Pip 页「内置库」里看；其他原生包需要打包时预置，"
                         + "不能运行时 pip 安装，纯 Python 包可用 Pip 从清华源/官方源安装。");
         View privacySection = section(R.drawable.ic_lock, "隐私政策",
                 "你的代码、项目文件和设置都保存在本机 App 私有目录里，不会上传。\n\n"
@@ -134,8 +134,7 @@ public class AboutActivity extends Activity {
         hero.addView(sub, sp);
 
         TextView version = Ui.text(this,
-                "版本 " + BuildConfig.VERSION_NAME
-                        + " · " + BuildConfig.EDITION, 12, Ui.BLUE_DARK, true);
+                "版本 " + BuildConfig.VERSION_NAME + "（" + BuildConfig.VERSION_CODE + "） · " + BuildConfig.EDITION, 12, Ui.BLUE_DARK, true);
         version.setGravity(Gravity.CENTER);
         version.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
         LinearLayout.LayoutParams vp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -292,7 +291,7 @@ public class AboutActivity extends Activity {
     }
 
     /** GitHub update check: latest release tag vs this version.
-     *  Manual only (tap), never auto-checks on open. */
+     *  Startup also checks (popup if newer); this is the manual path. */
     private View updateSection() {
         LinearLayout box = Ui.col(this);
         box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
@@ -320,63 +319,27 @@ public class AboutActivity extends Activity {
         btn.setOnClickListener(v -> {
             btn.setText("检查中…");
             btn.setEnabled(false);
-            new Thread(() -> {
-                String result;
-                String url = null;
-                try {
-                    java.net.HttpURLConnection conn =
-                            (java.net.HttpURLConnection) new java.net.URL(
-                                    "https://api.github.com/repos/"
-                                            + "yuezwp-design/PyNova/releases/latest")
-                                    .openConnection();
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(10000);
-                    conn.setRequestProperty("Accept",
-                            "application/vnd.github+json");
-                    conn.setRequestProperty("User-Agent", "PyNova");
-                    String body = new String(Io.readAll(conn.getInputStream()),
-                            java.nio.charset.StandardCharsets.UTF_8);
-                    org.json.JSONObject o = new org.json.JSONObject(body);
-                    String tag = o.optString("tag_name", "");
-                    url = o.optString("html_url", "");
-                    String latest = tag.startsWith("v")
-                            ? tag.substring(1) : tag;
-                    if (latest.isEmpty()) {
-                        result = "没读到最新版本信息，稍后再试。";
-                    } else if (PipCore.isNewer(latest,
-                            BuildConfig.VERSION_NAME)) {
-                        result = "有新版本 " + latest + "（当前 "
-                                + BuildConfig.VERSION_NAME
-                                + "），点这里打开 GitHub 下载。";
-                    } else {
-                        result = "已是最新版本 " + BuildConfig.VERSION_NAME
-                                + "（GitHub 最新 " + latest + "）。";
-                    }
-                } catch (Exception e) {
-                    result = "检查失败：网络不通或 GitHub 暂时不可用，稍后再试。";
+            UpdateCheck.check((latest, url, failed) -> runOnUiThread(() -> {
+                btn.setText("检查");
+                btn.setEnabled(true);
+                String text;
+                if (failed) {
+                    text = "检查失败：网络不通或 GitHub 暂时不可用，稍后再试。";
+                } else if (PipCore.isNewer(latest, BuildConfig.VERSION_NAME)) {
+                    text = "有新版本 " + latest + "（当前 "
+                            + BuildConfig.VERSION_NAME
+                            + "），点这里打开 GitHub 下载。";
+                } else {
+                    text = "已是最新版本 " + BuildConfig.VERSION_NAME
+                            + "（GitHub 最新 " + latest + "）。";
                 }
-                final String text = result;
-                final String link = url;
-                runOnUiThread(() -> {
-                    btn.setText("检查");
-                    btn.setEnabled(true);
-                    status.setText(text);
-                    if (link != null && !link.isEmpty()
-                            && text.startsWith("有新版本")) {
-                        status.setClickable(true);
-                        Ui.addRipple(status, 0);
-                        status.setOnClickListener(x -> {
-                            try {
-                                startActivity(new android.content.Intent(
-                                        android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse(link)));
-                            } catch (Exception e) {
-                                copyText(link, "下载地址已复制");
-                            }
-                        });
-                    }
-                });
-            }).start();
+                status.setText(text);
+                if (text.startsWith("有新版本")) {
+                    status.setClickable(true);
+                    Ui.addRipple(status, 0);
+                    status.setOnClickListener(x -> UpdateCheck.open(this, url));
+                }
+            }));
         });
         return box;
     }

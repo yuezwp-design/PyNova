@@ -16,8 +16,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.PathInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
@@ -197,13 +199,46 @@ public final class Ui {
     /** Call from onResume: rebuild the page in the new theme if needed. */
     public static boolean recreateIfThemeStale(Activity a) {
         if (!themeStale(a)) return false;
-        a.recreate();
+        recreateForTheme(a);
         return true;
+    }
+
+    /** Recreate without a light/dark flash: paint the window in the
+     *  new palette first and suppress the window transition, whose
+     *  exit fade otherwise shows the old theme background. */
+    public static void recreateForTheme(Activity a) {
+        applyTheme(a);
+        Window w = a.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(BG));
+            if (w.getDecorView() != null) {
+                w.getDecorView().setBackgroundColor(BG);
+            }
+        }
+        a.recreate();
+        a.overridePendingTransition(0, 0);
+    }
+
+    /** Edge fade on horizontal strips (symbol/chip/key bars) so a
+     *  half-cut last item reads as "scroll for more", not clipped. */
+    public static void hFade(HorizontalScrollView hs) {
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setHorizontalFadingEdgeEnabled(true);
+        hs.setFadingEdgeLength(dp(hs.getContext(), 28));
+        hs.setClipToPadding(false);
     }
 
     public static int dp(Context c, float v) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                 c.getResources().getDisplayMetrics()));
+    }
+
+    /** Material emphasized-decelerate curve: fast start, soft landing,
+     *  shared by page/sheet/menu entrances so motion feels unified. */
+    private static final android.view.animation.Interpolator EASE_OUT =
+            new PathInterpolator(0.05f, 0.7f, 0.1f, 1f);
+    public static android.view.animation.Interpolator easeOut() {
+        return EASE_OUT;
     }
 
     public static GradientDrawable bg(int color, float radiusDp, Context c) {
@@ -269,7 +304,10 @@ public final class Ui {
 
     /** Compatibility alias for pages not yet migrated to flat rows. */
     public static Drawable cardBg(Context c) {
-        return flatBg(c);
+        // Grouped block card: soft surface + hairline + one radius
+        // token, no shadow. List rows keep flatBg hairlines; only
+        // genuinely grouped content (search/entries/code) is a card.
+        return bgStroke(CARD, BORDER, R_CARD, c);
     }
 
     public static TextView text(Context c, String s, float sp, int color, boolean bold) {
@@ -279,6 +317,18 @@ public final class Ui {
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    /** RikkaHub-style initial avatar: neutral circle, first letter. */
+    public static TextView initialAvatar(Context c, String name, float sp) {
+        String n = name == null ? "" : name.trim();
+        String initial = n.isEmpty() ? "?"
+                : n.substring(0, 1).toUpperCase(java.util.Locale.US);
+        TextView t = text(c, initial, sp, TEXT, true);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(bg(TRACK, 999, c));
+        t.setContentDescription(n);
         return t;
     }
 
@@ -463,13 +513,24 @@ public final class Ui {
                     && ev.getActionMasked() != MotionEvent.ACTION_CANCEL) return false;
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(90)
-                            .setInterpolator(new DecelerateInterpolator()).start();
+                    view.animate().cancel();
+                    view.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90)
+                            .setInterpolator(easeOut()).start();
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (ev.getX() < 0 || ev.getY() < 0
+                            || ev.getX() > view.getWidth()
+                            || ev.getY() > view.getHeight()) {
+                        view.animate().cancel();
+                        view.animate().scaleX(1f).scaleY(1f).setDuration(160)
+                                .setInterpolator(easeOut()).start();
+                    }
                     break;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(140)
-                            .setInterpolator(new DecelerateInterpolator()).start();
+                    view.animate().cancel();
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(160)
+                            .setInterpolator(easeOut()).start();
                     break;
                 default:
                     break;
@@ -484,7 +545,7 @@ public final class Ui {
         v.animate().cancel();
         v.setAlpha(0f); v.setTranslationY(dp(v.getContext(), 4));
         v.animate().alpha(1f).translationY(0f).setDuration(180)
-                .setInterpolator(new DecelerateInterpolator())
+                .setInterpolator(easeOut())
                 .withEndAction(() -> { v.setAlpha(1f); v.setTranslationY(0f); }).start();
     }
     /** Fade + rise entrance for a view (list rows, cards, bars). */
@@ -492,7 +553,7 @@ public final class Ui {
         v.setAlpha(0f);
         v.setTranslationY(dp(v.getContext(), 6));
         v.animate().alpha(1f).translationY(0f).setStartDelay(delayMs)
-                .setDuration(240).setInterpolator(new DecelerateInterpolator())
+                .setDuration(220).setInterpolator(easeOut())
                 // Never strand content invisible if the animation is
                 // cancelled/detached mid-flight.
                 .withEndAction(() -> { v.setAlpha(1f); v.setTranslationY(0f); })
@@ -506,7 +567,7 @@ public final class Ui {
 
     public static void enterChildren(ViewGroup parent, int maxAnimated) {
         int n = Math.min(parent.getChildCount(), maxAnimated);
-        for (int i = 0; i < n; i++) enter(parent.getChildAt(i), i * 28);
+        for (int i = 0; i < n; i++) enter(parent.getChildAt(i), i * 22);
     }
 
     /** Keep content clear of the gesture/navigation bar. */
@@ -546,7 +607,7 @@ public final class Ui {
         titles.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView s = text(a, subtitle, 12, MUTED, false);
-            s.setSingleLine(true);
+            s.setMaxLines(2);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
             s.setContentDescription(subtitle);
             fullTextOnTap(a, s, "完整信息");
@@ -639,9 +700,24 @@ public final class Ui {
                 new android.graphics.drawable.GradientDrawable();
         d.setShape(android.graphics.drawable.GradientDrawable.OVAL);
         d.setColor(Color.WHITE);
-        d.setStroke(dp(c, 2), BLUE);
+        d.setStroke(dp(c, 2), dark ? YELLOW : BLUE_DARK);
         d.setSize(dp(c, 20), dp(c, 20));
         return d;
+    }
+
+    /** One slider look app-wide: ink/gold progress, neutral track,
+     *  white thumb with accent ring — never the stock blue. */
+    public static void styleSlider(android.widget.SeekBar bar) {
+        Context c = bar.getContext();
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(
+                dark ? YELLOW : TEXT));
+        bar.setProgressBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(
+                        dark ? 0xFF34352F : 0xFFE3E3DE));
+        bar.setThumb(sliderThumb(c));
+        bar.setSplitTrack(false);
+        bar.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
+        bar.setMinimumHeight(dp(c, 44));
     }
 
     /** Small text action in a top bar, e.g. TAB. */
@@ -707,7 +783,7 @@ public final class Ui {
 
     public static TextView sectionTitle(Context c, String s) {
         TextView t = text(c, s, 13, MUTED, true);
-        t.setSingleLine(true);
+        t.setMaxLines(2);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         t.setContentDescription(s);
         LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -729,6 +805,19 @@ public final class Ui {
         e.setBackground(bgStroke(CARD, BORDER, R_CTRL, c));
         e.setMinimumHeight(dp(c, 48));
         e.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
+        e.setHighlightColor(dark ? 0x59C9B37E : 0x4DA18B4E);
+        // Focus ring in olive-gold, animated via background swap;
+        // unfocused returns to the hairline border.
+        e.setOnFocusChangeListener((v, hasFocus) -> {
+            e.setBackground(bgStroke(CARD,
+                    hasFocus ? (dark ? YELLOW : BLUE_DARK) : BORDER,
+                    R_CTRL, c));
+            if (hasFocus) {
+                e.setAlpha(0.92f);
+                e.animate().alpha(1f).setDuration(140)
+                        .setInterpolator(easeOut()).start();
+            }
+        });
         if (initial != null) e.setSelection(e.getText().length());
         return e;
     }
@@ -771,13 +860,13 @@ public final class Ui {
         }
         LinearLayout texts = col(c);
         TextView t = text(c, title, 15, TEXT, true);
-        t.setSingleLine(true);
+        t.setMaxLines(2);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         t.setContentDescription(title);
         texts.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView sub = text(c, subtitle, 13, MUTED, false);
-            sub.setSingleLine(true);
+            sub.setMaxLines(2);
             sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
             sub.setContentDescription(subtitle);
             LinearLayout.LayoutParams sp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -889,7 +978,7 @@ public final class Ui {
             pill.setAlpha(0f);
             pill.setTranslationY(dp(activity, 8));
             pill.animate().alpha(1f).translationY(0f).setDuration(180)
-                    .setInterpolator(new DecelerateInterpolator())
+                    .setInterpolator(easeOut())
                     .withEndAction(() -> { pill.setAlpha(1f); pill.setTranslationY(0f); })
                     .start();
             pill.postDelayed(() -> { pill.setAlpha(1f); pill.setTranslationY(0f); }, 700);
@@ -974,7 +1063,7 @@ public final class Ui {
         panel.setBackground(bgStroke(menuDark ? MENU_DARK_BG : CARD,
                 menuDark ? 0xFF34352F : BORDER, 16, a));
         panel.setElevation(dp(a, 8));
-        panel.setPadding(dp(a, 12), dp(a, 10), dp(a, 12), dp(a, 10));
+        panel.setPadding(dp(a, 8), dp(a, 8), dp(a, 8), dp(a, 8));
         if (title != null && !title.isEmpty()) {
             TextView t = text(a, title, 13, muted, true);
             t.setSingleLine(true);
@@ -996,7 +1085,7 @@ public final class Ui {
         // label/sub/title and size the panel to it.
         android.graphics.Paint paint = new android.graphics.Paint();
         float density = a.getResources().getDisplayMetrics().scaledDensity;
-        int contentW = dp(a, 150);
+        int contentW = dp(a, 132);
         if (title != null && !title.isEmpty()) {
             paint.setTextSize(13 * density);
             paint.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1004,19 +1093,19 @@ public final class Ui {
                     (int) paint.measureText(title) + dp(a, 32));
         }
         for (MenuItem item : items) {
-            paint.setTextSize(14 * density);
+            // menuRow renders the label at 15sp; measuring at
+            // 14sp + too little padding truncated 6-char labels
+            // (复制全部代码 -> 复制全部代...). Panel padding 16 +
+            // row padding 12 + slack.
+            paint.setTextSize(15 * density);
             paint.setTypeface(Typeface.DEFAULT);
             int w = (int) paint.measureText(item.label);
-            if (item.sub != null && !item.sub.isEmpty()) {
-                paint.setTextSize(12 * density);
-                w = Math.max(w, (int) paint.measureText(item.sub));
-            }
-            w += dp(a, 22);
+            w += dp(a, 36);
             if (item.iconRes != 0) w += dp(a, 40);
             if (item.submenu != null) w += dp(a, 26);
             contentW = Math.max(contentW, w);
         }
-        int width = Math.min(Math.min(dp(a, 220), screenW - dp(a, 24)), contentW);
+        int width = Math.min(Math.min(dp(a, 320), screenW - dp(a, 24)), contentW);
         PopupWindow popup = new PopupWindow(panel, width,
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -1085,7 +1174,7 @@ public final class Ui {
         registerOverlay(panel, "menu", popup::dismiss);
         popup.setOnDismissListener(() -> unregisterOverlay(panel));
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(170)
-                .setInterpolator(new DecelerateInterpolator())
+                .setInterpolator(easeOut())
                 .withEndAction(() -> { panel.setAlpha(1f); panel.setScaleX(1f); panel.setScaleY(1f); })
                 .start();
         panel.postDelayed(() -> { if (panel.getAlpha() < 1f) { panel.setAlpha(1f); panel.setScaleX(1f); panel.setScaleY(1f); } }, 700);
@@ -1189,7 +1278,7 @@ public final class Ui {
             if (!dialog.isShowing() || a.isFinishing() || a.isDestroyed()) return;
             panel.setTranslationY(panel.getHeight());
             panel.animate().translationY(0f).setDuration(260)
-                    .setInterpolator(new DecelerateInterpolator())
+                    .setInterpolator(easeOut())
                     .withEndAction(() -> panel.setTranslationY(0f)).start();
             panel.postDelayed(() -> panel.setTranslationY(0f), 900);
         });
@@ -1201,7 +1290,7 @@ public final class Ui {
         v.setBackgroundColor(dark ? 0xFF34352F : BORDER);
         LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 Math.max(1, dp(c, 1)));
-        p.leftMargin = dp(c, 52);
+        p.leftMargin = dp(c, 44);
         v.setLayoutParams(p);
         return v;
     }
@@ -1209,8 +1298,8 @@ public final class Ui {
     private static View menuRow(Context c, MenuItem item, int fg, int muted,
                                 boolean dark, Runnable onClick) {
         LinearLayout row = row(c);
-        row.setPadding(dp(c, 8), dp(c, 10), dp(c, 8), dp(c, 10));
-        row.setMinimumHeight(dp(c, 56));
+        row.setPadding(dp(c, 6), dp(c, 6), dp(c, 6), dp(c, 6));
+        row.setMinimumHeight(dp(c, 48));
         row.setBackground(ripple(c, R_CTRL));
         row.setClickable(item.enabled);
         int labelColor = item.danger ? (dark ? 0xFFE08A8A : RED) : fg;
@@ -1222,23 +1311,18 @@ public final class Ui {
             int pad = dp(c, 5);
             iv.setPadding(pad, pad, pad, pad);
             row.addView(iv, lp(dp(c, 32), dp(c, 32)));
-            row.addView(spacer(c, 12, 1));
+            row.addView(spacer(c, 8, 1));
         }
         LinearLayout texts = col(c);
         TextView label = text(c, item.label, 15, labelColor, false);
-        label.setSingleLine(true);
+        label.setMaxLines(2);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setContentDescription(item.label);
         texts.addView(label);
+        // No subtitle line in menus (Yue): one compact row per
+        // item; the sub stays in the content description only.
         if (item.sub != null && !item.sub.isEmpty()) {
-            TextView s = text(c, item.sub, 12, muted, false);
-            s.setSingleLine(true);
-            s.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            s.setContentDescription(item.sub);
-            LinearLayout.LayoutParams sp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            sp.topMargin = dp(c, 4);
-            texts.addView(s, sp);
+            label.setContentDescription(item.label + "，" + item.sub);
         }
         row.addView(texts, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (item.submenu != null) {
@@ -1294,7 +1378,7 @@ public final class Ui {
         panel.setPadding(dp(a, 24), dp(a, 24), dp(a, 24), dp(a, 20));
         if (title != null && !title.isEmpty()) {
             TextView t = text(a, title, 18, TEXT, true);
-            t.setSingleLine(true);
+            t.setMaxLines(2);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             t.setContentDescription(title);
             panel.addView(t);
@@ -1320,7 +1404,9 @@ public final class Ui {
         if (dialogBody.getChildCount() > 0) {
             android.widget.ScrollView bodyScroll =
                     new android.widget.ScrollView(a);
-            bodyScroll.setVerticalScrollBarEnabled(false);
+            bodyScroll.setVerticalScrollBarEnabled(true);
+            bodyScroll.setVerticalFadingEdgeEnabled(true);
+            bodyScroll.setFadingEdgeLength(dp(a, 28));
             bodyScroll.addView(dialogBody);
             int maxBodyH = (int) (a.getResources()
                     .getDisplayMetrics().heightPixels * 0.58f);
@@ -1343,7 +1429,10 @@ public final class Ui {
             LinearLayout.LayoutParams gp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             gp.topMargin = dp(a, 16);
-            int perRow = labels.length <= 3 ? labels.length : 3;
+            int longest = 0;
+            for (String lb : labels) longest = Math.max(longest, lb.length());
+            int perRow = longest > 10 ? 1 : longest > 6 ? Math.min(2, labels.length)
+                    : labels.length <= 3 ? labels.length : 3;
             for (int r = 0; r < labels.length; r += perRow) {
                 LinearLayout row = row(a);
                 if (r > 0) {
@@ -1423,7 +1512,7 @@ public final class Ui {
         panel.setScaleX(0.95f);
         panel.setScaleY(0.95f);
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190)
-                .setInterpolator(new DecelerateInterpolator())
+                .setInterpolator(easeOut())
                 .withEndAction(() -> { panel.setAlpha(1f); panel.setScaleX(1f); panel.setScaleY(1f); })
                 .start();
         panel.postDelayed(() -> { if (panel.getAlpha() < 1f) { panel.setAlpha(1f); panel.setScaleX(1f); panel.setScaleY(1f); } }, 700);

@@ -35,10 +35,22 @@ public final class PipCore {
 
     /** Builtins the user deleted/disabled (runner blocks their
      *  imports; restore removes them from this set). */
-    public java.util.Set<String> disabledBuiltins() {
+    private static java.util.Set<String> disabledCache;
+    private static long disabledStamp = Long.MIN_VALUE;
+    private static String disabledPath = "";
+
+    public synchronized java.util.Set<String> disabledBuiltins() {
+        // Cached by file stamp: listInstalled asks once per
+        // builtin and every Pip row asked again — dozens of file
+        // reads on the UI thread made entering Pip stutter.
+        File f = new File(ctx.getFilesDir(), "disabled-builtins.json");
+        long stamp = f.isFile() ? f.lastModified() * 31L + f.length() : -1L;
+        if (disabledCache != null && stamp == disabledStamp
+                && f.getAbsolutePath().equals(disabledPath)) {
+            return new HashSet<>(disabledCache);
+        }
         java.util.Set<String> out = new HashSet<>();
         try {
-            File f = new File(ctx.getFilesDir(), "disabled-builtins.json");
             if (f.isFile()) {
                 JSONArray arr = new JSONArray(Io.read(f));
                 for (int i = 0; i < arr.length(); i++) {
@@ -46,6 +58,9 @@ public final class PipCore {
                 }
             }
         } catch (Exception ignored) {}
+        disabledCache = new HashSet<>(out);
+        disabledStamp = stamp;
+        disabledPath = f.getAbsolutePath();
         return out;
     }
 
@@ -1156,17 +1171,38 @@ public final class PipCore {
         return new File(ctx.getFilesDir(), "packs-installed.json");
     }
 
+    private static JSONObject packMetaCache;
+    private static long packMetaStamp = Long.MIN_VALUE;
+    private static String packMetaPath = "";
+
     public synchronized JSONObject loadPackMeta() {
+        // Stamp-cached like loadMeta: packProvides/isPackInstalled
+        // run per row and re-read+reparsed the file every time.
         try {
             File f = packMetaFile();
-            if (f.isFile()) return new JSONObject(Io.read(f));
+            long stamp = f.isFile()
+                    ? f.lastModified() * 31L + f.length() : -1L;
+            if (packMetaCache != null && stamp == packMetaStamp
+                    && f.getAbsolutePath().equals(packMetaPath)) {
+                return packMetaCache;
+            }
+            JSONObject parsed = f.isFile()
+                    ? new JSONObject(Io.read(f)) : new JSONObject();
+            packMetaCache = parsed;
+            packMetaStamp = stamp;
+            packMetaPath = f.getAbsolutePath();
+            return parsed;
         } catch (Exception ignored) {}
         return new JSONObject();
     }
 
     private synchronized void savePackMeta(JSONObject meta) {
         try {
-            Io.write(packMetaFile(), meta.toString());
+            File f = packMetaFile();
+            Io.write(f, meta.toString());
+            packMetaCache = meta;
+            packMetaStamp = f.lastModified() * 31L + f.length();
+            packMetaPath = f.getAbsolutePath();
         } catch (Exception ignored) {}
     }
 

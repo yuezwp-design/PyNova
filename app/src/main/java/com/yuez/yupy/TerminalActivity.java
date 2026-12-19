@@ -747,7 +747,7 @@ public class TerminalActivity extends Activity {
                     // One welcome line with cwd + Python version;
                     // the prompt itself stays just "$" (Yue).
                     termAppend("PyNova 终端 · Python 3.12\n当前目录："
-                            + workDir.getAbsolutePath()
+                            + Io.displayPath(workDir.getAbsolutePath())
                             + "\n输入 help 查看可用命令\n");
                 }
                 termAppend(promptText());

@@ -137,16 +137,19 @@ public class SettingsActivity extends Activity {
         settingsTitle.setText("设置");
         settingsSubtitle.setText("外观、编辑器、终端与 AI");
         settingsList.removeAllViews();
+        settingsList.addView(Ui.sectionTitle(this, "界面与编辑"));
         settingsList.addView(Ui.listRow(this, R.drawable.ic_gear, "外观",
                 "整体主题、编辑器主题与字体", () -> showCategory("appearance"), null));
         settingsList.addView(Ui.listRow(this, R.drawable.ic_edit, "编辑器",
                 "字号、Tab 宽度、行号与补全", () -> showCategory("editor"), null));
+        settingsList.addView(Ui.sectionTitle(this, "开发工具"));
         settingsList.addView(Ui.listRow(this, R.drawable.ic_terminal, "终端",
                 "终端字号、Shell、Pip 源与权限", () -> showCategory("terminal"), null));
         settingsList.addView(Ui.listRow(this, R.drawable.ic_bulb, "代码分析",
                 "打字即检测：波浪线、问题列表与快速修复", () -> showCategory("analysis"), null));
         settingsList.addView(Ui.listRow(this, R.drawable.ic_sparkle, "AI 助手",
                 "供应商、模型、助手与 MCP，全部本地配置", () -> showCategory("ai"), null));
+        settingsList.addView(Ui.sectionTitle(this, "其他"));
         settingsList.addView(Ui.listRow(this, R.drawable.ic_info, "关于与法律信息",
                 "版本更新、关于与隐私政策", () -> showCategory("about"), null));
         scroll.scrollTo(0, 0);
@@ -201,8 +204,7 @@ public class SettingsActivity extends Activity {
                         : "light".equals(prefs.themeMode()) ? 1 : 2,
                 idx -> {
                     prefs.setThemeMode(idx == 0 ? "system" : idx == 1 ? "light" : "dark");
-                    Ui.applyTheme(this);
-                    recreate();
+                    Ui.recreateForTheme(this);
                 }));
         modeGroup.addView(insetDivider());
         modeGroup.addView(valueRow(R.drawable.ic_edit, "编辑器字体", "代码字体",
@@ -234,14 +236,17 @@ public class SettingsActivity extends Activity {
         editorGroup.addView(seekRow(R.drawable.ic_code, "Tab 宽度", "缩进空格数",
                 2, 8, prefs.tabWidth(), v -> prefs.setTabWidth(v)));
         editorGroup.addView(insetDivider());
-        editorGroup.addView(switchRow(R.drawable.ic_layers, "显示行号", "编辑器左侧行号",
+        editorGroup.addView(switchRow(R.drawable.ic_context, "显示行号", "编辑器左侧行号",
                 prefs.lineNumbers(), prefs::setLineNumbers));
+        editorGroup.addView(insetDivider());
+        editorGroup.addView(switchRow(R.drawable.ic_code, "缩进竖线", "按层级显示参考线",
+                prefs.indentGuides(), prefs::setIndentGuides));
         editorGroup.addView(insetDivider());
         editorGroup.addView(switchRow(R.drawable.ic_bulb, "启用自动补全", "输入时预测候选，点选插入",
                 prefs.completion(), prefs::setCompletion));
         editorGroup.addView(insetDivider());
         editorGroup.addView(switchRow(R.drawable.ic_save, "自动保存",
-                "有路径的文件编辑后自动写回原文件；未命名文件存草稿",
+                "有路径自动写回，未命名存草稿",
                 prefs.autoSave(), prefs::setAutoSave));
         editorGroup.addView(insetDivider());
         editorGroup.addView(valueRow(R.drawable.ic_keyboard, "底栏快捷键",
@@ -268,7 +273,7 @@ public class SettingsActivity extends Activity {
         analysisGroup.addView(switchRow(R.drawable.ic_code, "显示重构建议", "函数太长、参数太多",
                 prefs.analysis(Analyzer.REFACTOR), v -> prefs.setAnalysis(Analyzer.REFACTOR, v)));
         analysisGroup.addView(insetDivider());
-        analysisGroup.addView(seekRow(R.drawable.ic_layers, "最大行长", "代码分析参数，超过提示",
+        analysisGroup.addView(seekRow(R.drawable.ic_text, "最大行长", "代码分析参数，超过提示",
                 60, 160, prefs.maxLineLength(), v -> prefs.setMaxLineLength(v)));
         // Disabled issue messages (from the editor detail dialog):
         // each row restores that category.
@@ -433,7 +438,7 @@ public class SettingsActivity extends Activity {
         versionRow.addView(head);
         list.addView(versionRow);
 
-        list.addView(section("关于与法律信息", false));
+        list.addView(section("法律信息", false));
         LinearLayout aboutGroup = group();
         aboutGroup.addView(valueRow(R.drawable.ic_info, "关于 PyNova", "版本 " + BuildConfig.VERSION_NAME + " · Python 3.12",
                 "", v -> startActivity(new Intent(this, AboutActivity.class))));
@@ -496,8 +501,8 @@ public class SettingsActivity extends Activity {
         Ui.pressable(option);
 
         LinearLayout preview = Ui.col(this);
-        preview.setBackground(dark ? Ui.bg(0xFF14181F, 10, this)
-                : Ui.flatBg(this));
+        preview.setBackground(dark ? Ui.bg(0xFF171815, 10, this)
+                : Ui.bgStroke(0xFFFFFFFF, Ui.BORDER, 10, this));
         preview.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
         LinearLayout dots = Ui.row(this);
         int[] dotColors = {Ui.RED, Ui.YELLOW, Ui.GREEN};
@@ -651,9 +656,9 @@ public class SettingsActivity extends Activity {
         row.addView(rowTexts(label, sub), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (value != null && !value.isEmpty()) {
             TextView v = Ui.text(this, value, 13, Ui.MUTED, false);
-            v.setSingleLine(true);
+            v.setMaxLines(2);
             v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            v.setMaxWidth(Ui.dp(this, 130));
+            v.setMaxWidth(Ui.dp(this, 170));
             v.setContentDescription(value);
             row.addView(v);
         }
@@ -679,7 +684,7 @@ public class SettingsActivity extends Activity {
     private LinearLayout rowTexts(String label, String sub) {
         LinearLayout texts = Ui.col(this);
         TextView labelView = Ui.text(this, label, 14, Ui.TEXT, false);
-        labelView.setSingleLine(true);
+        labelView.setMaxLines(2);
         labelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         labelView.setContentDescription(label);
         texts.addView(labelView);
@@ -714,13 +719,7 @@ public class SettingsActivity extends Activity {
         SeekBar bar = new SeekBar(this);
         bar.setMax(max - min);
         bar.setProgress(Math.max(0, Math.min(max - min, initial - min)));
-        bar.setProgressTintList(ColorStateList.valueOf(Ui.BLUE));
-        bar.setProgressBackgroundTintList(ColorStateList.valueOf(
-                Ui.dark ? 0xFF3A4656 : 0xFFD5DCE6));
-        bar.setThumb(Ui.sliderThumb(this));
-        bar.setSplitTrack(false);
-        // Side padding = thumb radius so the disc is whole at both ends.
-        bar.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        Ui.styleSlider(bar);
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 int v = min + progress;

@@ -11,8 +11,8 @@ android {
         applicationId "com.yuez.yupy"
         minSdk 24
         targetSdk 34
-        versionCode 76
-        versionName "2.0.1"
+        versionCode 100
+        versionName "2.0.2"
         buildConfigField "boolean", "DEV_TOOLS", "false"
         buildConfigField "String", "EDITION", "\"客户端\""
         ndk {

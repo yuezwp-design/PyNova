@@ -145,7 +145,7 @@ public class SnippetsActivity extends Activity {
         sheet.addView(searchRow);
 
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
-        chipScroll.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(chipScroll);
         chipRow = Ui.row(this);
         chipRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 2));
         chipScroll.addView(chipRow);

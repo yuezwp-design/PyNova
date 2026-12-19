@@ -198,6 +198,8 @@ public final class Prefs {
     public void setTabWidth(int v) { sp.edit().putInt("tab_width", v).apply(); }
     public boolean lineNumbers() { return sp.getBoolean("line_numbers", true); }
     public void setLineNumbers(boolean v) { sp.edit().putBoolean("line_numbers", v).apply(); }
+    public boolean indentGuides() { return sp.getBoolean("indent_guides", true); }
+    public void setIndentGuides(boolean v) { sp.edit().putBoolean("indent_guides", v).apply(); }
     public boolean completion() { return sp.getBoolean("completion", true); }
     public boolean autoSave() { return sp.getBoolean("auto_save", true); }
     public void setAutoSave(boolean v) { sp.edit().putBoolean("auto_save", v).apply(); }
@@ -420,7 +422,9 @@ public final class Prefs {
         for (String sym : syms) {
             String close = sym.equals("(") ? "($S$$)$E"
                     : sym.equals("[") ? "[$S$$]$E"
-                    : sym.equals("{") ? "{$S$$}$E" : sym;
+                    : sym.equals("{") ? "{$S$$}$E"
+                    : sym.equals("'") ? "'$S$$'$E"
+                    : sym.equals("\"") ? "\"$S$$\"$E" : sym;
             a.put(shortcut(sym, "insert", close, "none", ""));
         }
         a.put(shortcut("复制行", "action", "copyLine", "action", "dupLine"));

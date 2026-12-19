@@ -1456,10 +1456,20 @@ public final class ExtraDevTools {
         o.put("installedCount", installed.size());
         o.put("checkedDistInfo", checked);
         o.put("problems", problems);
-        o.put("healthy", problems.length() == 0);
-        o.put("note", problems.length() == 0
-                ? "依赖完整（按 dist-info Requires-Dist 检查；版本范围未逐条校验）"
-                : "有缺失依赖，可用 pip_install 补装 missing 里的包");
+        // No user-installed dist-info means nothing was actually
+        // checked (builtins are prebuilt into the APK, not
+        // dist-info dirs): never report a fake "healthy".
+        boolean unchecked = checked == 0;
+        o.put("status", problems.length() > 0 ? "problems"
+                : unchecked ? "unchecked_no_user_packages" : "healthy");
+        o.put("healthy", !unchecked && problems.length() == 0);
+        o.put("note", problems.length() > 0
+                ? "有缺失依赖，可用 pip_install 补装 missing 里的包"
+                : unchecked
+                ? "没有自己安装的包，本次未实际核对任何 dist-info；"
+                        + "内置预置包随 App 打包，不在此检查范围，"
+                        + "可用 check_import 实测某个包能否导入"
+                : "依赖完整（按 dist-info Requires-Dist 检查；版本范围未逐条校验）");
         return o.toString();
     }
 

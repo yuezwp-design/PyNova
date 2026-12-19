@@ -69,7 +69,7 @@ public final class ConsoleMenu {
     public static View keysBar(Activity a, InlineConsoleView console,
                                boolean dark, Host host, String tabText) {
         HorizontalScrollView scroll = new HorizontalScrollView(a);
-        scroll.setHorizontalScrollBarEnabled(false);
+        Ui.hFade(scroll);
         scroll.setBackgroundColor(dark ? 0xFF101114 : 0xFFF3F0E9);
         LinearLayout row = Ui.row(a);
         row.setPadding(Ui.dp(a, 2), 0, Ui.dp(a, 2), 0);

@@ -117,6 +117,7 @@ public class MainActivity extends Activity {
     // lines being scrolled past), selection callbacks are
     // coalesced, and occurrence/highlight/wave work is deferred.
     private boolean editorScrolling;
+    private boolean editorFabsDimmed;
     private boolean selectionUiPending;
     private String lastAnalysisSig = "";
     private final Runnable editorSettleInvalidate = this::editorSettled;
@@ -130,6 +131,7 @@ public class MainActivity extends Activity {
             return;
         }
         editorScrolling = false;
+        dimEditorFabs(false);
         clampEditorScroll();
         updateCursorVisibility();
         if (selectionUiPending) {
@@ -144,6 +146,25 @@ public class MainActivity extends Activity {
         // Second full repaint a frame later: a tile dropped during
         // the fling (blank lines) must not survive settling.
         editor.postInvalidateOnAnimation();
+    }
+
+    /**
+     * Run/function FABs float over the code (no avoidance blank
+     * strip, per Yue) and can cover line tails at the bottom
+     * right. While the editor is scrolling they fade to 32% so
+     * the code under them stays readable; they restore when
+     * scrolling settles. Taps still work while dimmed.
+     */
+    private void dimEditorFabs(boolean dim) {
+        if (editorFabsDimmed == dim) return;
+        editorFabsDimmed = dim;
+        float alpha = dim ? 0.32f : 1f;
+        if (runFab != null) {
+            runFab.animate().alpha(alpha).setDuration(160).start();
+        }
+        if (fabToolsBtn != null) {
+            fabToolsBtn.animate().alpha(alpha).setDuration(160).start();
+        }
     }
 
     /**
@@ -185,6 +206,7 @@ public class MainActivity extends Activity {
     private TextView analysisErrors;
     private TextView analysisWarnings;
     private TextView analysisAiBtn;
+    private TextView cursorPos;
     private TextView analysisFormatBtn;
     private View analysisDiv0;
     private View analysisDiv1;
@@ -414,6 +436,8 @@ public class MainActivity extends Activity {
     private Runnable highlightTask;
     private Runnable visibleHighlightTask;
     private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private int[] guideIndents = new int[64];
     private final Path wavePath = new Path();
     private Runnable draftTask;
     private Runnable completionTask;
@@ -450,6 +474,9 @@ public class MainActivity extends Activity {
         abnormalExit = !ideSp.getBoolean("clean_exit", true);
         ideSp.edit().putBoolean("clean_exit", false).commit();
         buildUi();
+        // Startup update check: background, popup only if a newer
+        // GitHub release exists; failures stay silent.
+        ui.postDelayed(() -> UpdateCheck.checkOnStartup(this), 1800);
         ensureDefaultProject();
         boolean restored = restoreTabs();
         if (handleRevealIntent(getIntent())) return;
@@ -596,7 +623,7 @@ public class MainActivity extends Activity {
         // Top bar: hamburger + filename + folder + bulb + dots
         LinearLayout bar = Ui.row(this);
         topBarView = bar;
-        bar.setBackgroundColor(Ui.CARD);
+        bar.setBackgroundColor(Ui.BG); // same as status bar
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
         ImageView menu = Ui.iconBtn(this, R.drawable.ic_menu, "菜单");
         menu.setOnClickListener(v -> setDrawer(true));
@@ -641,7 +668,7 @@ public class MainActivity extends Activity {
         // changes column height, so nothing below can jump or strand
         // the selection bar mid-screen.
         topSlot = new FrameLayout(this);
-        topSlot.setBackgroundColor(Ui.CARD);
+        topSlot.setBackgroundColor(Ui.BG);
         content.addView(topSlot, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 Ui.dp(this, 56)));
         topSlot.addView(bar, new FrameLayout.LayoutParams(
@@ -651,14 +678,15 @@ public class MainActivity extends Activity {
         content.addView(divider());
 
         tabScroll = new HorizontalScrollView(this);
+        Ui.hFade(tabScroll);
         tabScroll.setHorizontalScrollBarEnabled(false);
-        tabScroll.setBackgroundColor(Ui.CARD);
+        tabScroll.setBackgroundColor(Ui.BG);
         tabBar = Ui.row(this);
         tabBar.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
         tabScroll.addView(tabBar);
         // Expand button beside the tabs: file-management drawer.
         LinearLayout tabRow = Ui.row(this);
-        tabRow.setBackgroundColor(Ui.CARD);
+        tabRow.setBackgroundColor(Ui.BG);
         ImageView expandFiles = Ui.iconBtn(this, R.drawable.ic_panel_left,
                 "展开文件管理");
         expandFiles.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
@@ -826,6 +854,7 @@ public class MainActivity extends Activity {
                     editorScrolling = true;
                     if (isCursorVisible()) setCursorVisible(false);
                 }
+                dimEditorFabs(true);
                 if (gutter != null && t != oldt) gutter.setScrollOffset(t);
                 // Highlight/analysis work waits until scrolling
                 // settles; during the fling only the text moves.
@@ -838,6 +867,8 @@ public class MainActivity extends Activity {
 
             @Override
             protected void onDraw(Canvas canvas) {
+                // Indent guides sit under the text/selection.
+                drawIndentGuides(canvas);
                 super.onDraw(canvas);
                 drawIssueWaves(canvas);
             }
@@ -1005,7 +1036,7 @@ public class MainActivity extends Activity {
         editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         editor.setHorizontallyScrolling(true);
-        editor.setHighlightColor(prefs.editorDark() ? 0x8C3B8BFF : 0x8C7FB2FF);
+        editor.setHighlightColor(prefs.editorDark() ? 0x59C9B37E : 0x4DA18B4E);
         editor.setOnTouchListener((v, ev) -> {
             if (ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
                 hideCompletion();
@@ -1090,7 +1121,24 @@ public class MainActivity extends Activity {
         analysisText.setSingleLine(true);
         analysisText.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
         analysisText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        analysisText.setMinHeight(Ui.dp(this, 44));
+        analysisText.setGravity(Gravity.CENTER_VERTICAL);
+        analysisText.setClickable(true);
+        Ui.addRipple(analysisText, 0);
+        analysisText.setOnClickListener(v -> {
+            if (!currentIssues.isEmpty()) showIssues();
+        });
         analysisBar.addView(analysisText, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        cursorPos = Ui.text(this, "", 11, Ui.FAINT, false);
+        cursorPos.setSingleLine(true);
+        cursorPos.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 8), 0);
+        cursorPos.setMinHeight(Ui.dp(this, 44));
+        cursorPos.setGravity(Gravity.CENTER);
+        cursorPos.setContentDescription("光标位置，点按跳转到行");
+        cursorPos.setClickable(true);
+        Ui.addRipple(cursorPos, 0);
+        cursorPos.setOnClickListener(v -> runFunctionAction("gotoLine"));
+        analysisBar.addView(cursorPos);
         analysisDiv3 = barDivider();
         analysisBar.addView(analysisDiv3);
         analysisAiBtn = Ui.text(this, "AI 分析", 12, Ui.BLUE_DARK, true);
@@ -1114,6 +1162,7 @@ public class MainActivity extends Activity {
 
         // Completion: flat text row, vertical dividers, no capsules.
         completionScroll = new HorizontalScrollView(this);
+        Ui.hFade(completionScroll);
         completionScroll.setHorizontalScrollBarEnabled(false);
         completionBar = Ui.row(this);
         completionBar.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
@@ -1124,6 +1173,7 @@ public class MainActivity extends Activity {
 
         // Symbol bar
         symbolScroll = new HorizontalScrollView(this);
+        Ui.hFade(symbolScroll);
         symbolScroll.setHorizontalScrollBarEnabled(false);
         symbolBar = Ui.row(this);
         // Low flat symbol bar: 1 + 30 + 1 = 32dp tall, text keys + dividers.
@@ -1136,7 +1186,8 @@ public class MainActivity extends Activity {
         ImageView fab = new ImageView(this);
         runFab = fab;
         fab.setImageResource(R.drawable.ic_play);
-        fab.setColorFilter(android.graphics.Color.WHITE);
+        fab.setColorFilter(Ui.dark ? 0xFF191A18
+                : android.graphics.Color.WHITE);
         fab.setScaleType(ImageView.ScaleType.CENTER);
         fab.setBackground(Ui.bg(Ui.BLUE, 999, this));
         fab.setElevation(Ui.dp(this, 6));
@@ -1160,7 +1211,7 @@ public class MainActivity extends Activity {
         // Companion button beside the run FAB: two-column function window.
         ImageView fabTools = new ImageView(this);
         fabToolsBtn = fabTools;
-        fabTools.setImageResource(R.drawable.ic_layers);
+        fabTools.setImageResource(R.drawable.ic_tools);
         fabTools.setColorFilter(Ui.TEXT);
         fabTools.setScaleType(ImageView.ScaleType.CENTER);
         int ftp = Ui.dp(this, 11);
@@ -1251,7 +1302,7 @@ public class MainActivity extends Activity {
         // Same surface, padding and icon size as the normal top bar:
         // selection mode swaps the bar in place, no coloured strip.
         selectionBar = Ui.row(this);
-        selectionBar.setBackgroundColor(Ui.CARD);
+        selectionBar.setBackgroundColor(Ui.BG);
         selectionBar.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
         selectionBar.setVisibility(View.GONE);
         ImageView back = Ui.iconBtn(this, R.drawable.ic_back, "取消选择");
@@ -1629,6 +1680,34 @@ public class MainActivity extends Activity {
         if (tpl == null || tpl.isEmpty()) return;
         int start = Math.max(0, editor.getSelectionStart());
         int end = Math.max(start, editor.getSelectionEnd());
+        // Symbol-bar bracket/quote chain (whole): stored shortcut
+        // templates may be a bare "(" / "'" / ")" from older
+        // defaults, bypassing the typing auto-pair watcher.
+        // Opening/quote wraps the selection (or pairs empty) with
+        // the cursor/selection kept inside; closing steps over an
+        // existing auto-paired closer instead of doubling it and
+        // burying the cursor between "))".
+        if (tpl.length() == 1) {
+            char c = tpl.charAt(0);
+            String pair = c == '(' ? "()" : c == '[' ? "[]"
+                    : c == '{' ? "{}" : c == '\'' ? "''"
+                    : c == '"' ? "\"\"" : null;
+            if (pair != null) {
+                tpl = pair.charAt(0) + "$S$$" + pair.charAt(1) + "$E";
+            } else if (c == ')' || c == ']' || c == '}') {
+                if (start == end && end < editor.getText().length()
+                        && editor.getText().charAt(end) == c) {
+                    editor.setSelection(end + 1);
+                    editor.requestFocus();
+                    editorScrolling = false;
+                    editor.post(() -> {
+                        editor.setCursorVisible(true);
+                        editor.invalidate();
+                    });
+                    return;
+                }
+            }
+        }
         String selected = editor.getText().subSequence(start, end).toString();
         StringBuilder tab = new StringBuilder();
         for (int i = 0; i < prefs.tabWidth(); i++) tab.append(' ');
@@ -1660,6 +1739,19 @@ public class MainActivity extends Activity {
             }
         } finally { applyingEdit = false; }
         editor.requestFocus();
+        // Symbol tap can leave editorScrolling/cursor-hidden from
+        // a just-finished scroll; selection must stay visible.
+        editorScrolling = false;
+        final int keepStart = editor.getSelectionStart();
+        final int keepEnd = editor.getSelectionEnd();
+        editor.post(() -> {
+            if (editor.getSelectionStart() != keepStart
+                    || editor.getSelectionEnd() != keepEnd) {
+                editor.setSelection(keepStart, keepEnd);
+            }
+            if (editor.hasFocus()) editor.setCursorVisible(true);
+            editor.invalidate();
+        });
         afterEdit(true);
     }
 
@@ -1812,6 +1904,12 @@ public class MainActivity extends Activity {
             if (ch == c) depth++;
             else if (ch == pair && --depth == 0) {
                 editor.setSelection(i);
+                editor.requestFocus();
+                editorScrolling = false;
+                editor.post(() -> {
+                    editor.setCursorVisible(true);
+                    editor.invalidate();
+                });
                 return;
             }
         }
@@ -1883,7 +1981,7 @@ public class MainActivity extends Activity {
                 () -> { setDrawer(false); startActivity(new Intent(this, TerminalActivity.class)); }));
 
         menu.addView(drawerSection("工具"));
-        menu.addView(drawerItem(R.drawable.ic_layers, "IDE 工具", () -> {
+        menu.addView(drawerItem(R.drawable.ic_tools, "IDE 工具", () -> {
             setDrawer(false);
             showIdeTools(null);
         }));
@@ -1899,14 +1997,14 @@ public class MainActivity extends Activity {
                     startActivityForResult(new Intent(this, ExamplesActivity.class), REQ_EXAMPLES);
                 }));
 
-        menu.addView(drawerSection("设置"));
-        menu.addView(drawerItem(R.drawable.ic_gear, "设置",
-                () -> { setDrawer(false); startActivity(new Intent(this, SettingsActivity.class)); }));
         menu.addView(drawerItem(R.drawable.ic_bulb, "学习",
                 () -> {
                     setDrawer(false);
                     startActivityForResult(new Intent(this, LearnActivity.class), REQ_LEARN);
                 }));
+        menu.addView(drawerSection("设置"));
+        menu.addView(drawerItem(R.drawable.ic_gear, "设置",
+                () -> { setDrawer(false); startActivity(new Intent(this, SettingsActivity.class)); }));
     }
 
     private TextView drawerSection(String s) {
@@ -1927,7 +2025,7 @@ public class MainActivity extends Activity {
         row.setBackground(Ui.ripple(this, 12));
         row.setClickable(true);
         FrameLayout tile = new FrameLayout(this);
-        tile.setBackground(Ui.bg(Ui.BLUE_SOFT, 11, this));
+        tile.setBackground(null);
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
         iv.setColorFilter(Ui.TEXT);
@@ -1997,22 +2095,22 @@ public class MainActivity extends Activity {
             drawerScrim.setAlpha(0f);
             drawerPanel.setTranslationX(-drawerWidth);
             drawerScrim.animate().alpha(1f).setDuration(220)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .setInterpolator(Ui.easeOut())
                     .start();
             if (drawerMenu != null) Ui.enterChildren(drawerMenu, 14);
             drawerPanel.animate().translationX(0f).setDuration(240)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .setInterpolator(Ui.easeOut())
                     .start();
         } else {
             if (runFab != null) runFab.setVisibility(View.VISIBLE);
             if (fabToolsBtn != null) fabToolsBtn.setVisibility(View.VISIBLE);
             drawerScrim.animate().alpha(0f).setDuration(200)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .setInterpolator(Ui.easeOut())
                     .withEndAction(() -> {
                         if (!drawerOpen) drawerScrim.setVisibility(View.GONE);
                     }).start();
             drawerPanel.animate().translationX(-drawerWidth).setDuration(220)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .setInterpolator(Ui.easeOut())
                     .withEndAction(() -> {
                         if (!drawerOpen) drawerPanel.setVisibility(View.GONE);
                     }).start();
@@ -2085,7 +2183,14 @@ public class MainActivity extends Activity {
         // no grey strip where the code area ends.
         if (contentView != null) contentView.setBackgroundColor(theme.bg);
         editor.setTextColor(theme.fg);
-        editor.setHighlightColor(theme.dark ? 0x8C3B8BFF : 0x8C7FB2FF);
+        editor.setHighlightColor(theme.dark ? 0x59C9B37E : 0x4DA18B4E);
+        // Explicit 2dp cursor: stock cursor went invisible between
+        // auto-paired brackets on some ROMs (thin, accent-tinted).
+        android.graphics.drawable.GradientDrawable cursorDrawable =
+                new android.graphics.drawable.GradientDrawable();
+        cursorDrawable.setColor(theme.dark ? 0xFFC9B37E : 0xFF191A18);
+        cursorDrawable.setSize(Ui.dp(this, 2), Ui.dp(this, 20));
+        if (android.os.Build.VERSION.SDK_INT >= 29) editor.setTextCursorDrawable(cursorDrawable);
         editor.setHintTextColor(theme.comment);
         editor.setTextSize(prefs.fontSize());
         scheduleEditorBottomPadding();
@@ -2140,7 +2245,7 @@ public class MainActivity extends Activity {
             sub = "未保存的新文件";
         }
         if (filePath == null && fileUri == null) {
-            sub = sub + " · 运行快照（临时副本）";
+            sub = sub + " · 临时副本";
         }
         subtitleView.setText(sub);
         titleView.setContentDescription(displayName);
@@ -2327,7 +2432,15 @@ public class MainActivity extends Activity {
         if (pos > text.length()) return;
         applyingEdit = true;
         try {
-            if (c == '(' || c == '[' || c == '{') {
+            if ((c == ')' || c == ']' || c == '}' || c == '\'' || c == '"')
+                    && pos < text.length() && text.charAt(pos) == c) {
+                // Typed the closing bracket that auto-pair already
+                // put there: step over it instead of doubling it
+                // (cursor ended up buried between "))" and looked
+                // gone).
+                text.delete(lastInsertStart, pos);
+                editor.setSelection(pos);
+            } else if (c == '(' || c == '[' || c == '{') {
                 char close = c == '(' ? ')' : c == '[' ? ']' : '}';
                 if (pos >= text.length() || text.charAt(pos) != close) {
                     text.insert(pos, String.valueOf(close));
@@ -2364,6 +2477,13 @@ public class MainActivity extends Activity {
         } finally {
             applyingEdit = false;
         }
+        // Auto-pair setSelection inside the watcher can leave the
+        // cursor hidden (scroll-settle guard); bring it back now.
+        editorScrolling = false;
+        editor.post(() -> {
+            if (editor.hasFocus()) editor.setCursorVisible(true);
+            editor.invalidate();
+        });
     }
 
     /** Programmatic edits (format/undo/snippet/paste/replace/AI)
@@ -2553,6 +2673,85 @@ public class MainActivity extends Activity {
     }
 
     /** Red / amber wavy underlines, drawn over the text like PyCharm. */
+    /** Indent guide vertical lines (缩进竖线): one faint line per
+     *  indent level on visible lines only, continuous through blank
+     *  lines, cursor's own level highlighted in gold. Cheap enough
+     *  to draw during scroll (no allocation, ~one screen of lines). */
+    private void drawIndentGuides(Canvas canvas) {
+        if (editor == null || prefs == null || !prefs.indentGuides()) return;
+        Layout layout = editor.getLayout();
+        Editable text = editor.getText();
+        if (layout == null || text == null || text.length() == 0) return;
+        int tab = Math.max(1, prefs.tabWidth());
+        float charW = editor.getPaint().measureText(" ");
+        if (charW <= 0) return;
+        int scrollY = editor.getScrollY();
+        int first = Math.max(0, layout.getLineForVertical(scrollY) - 1);
+        int last = Math.min(layout.getLineCount() - 1,
+                layout.getLineForVertical(scrollY + editor.getHeight()) + 1);
+        // Indent columns per visible line; blank lines inherit the
+        // smaller of neighbours so guides do not break at gaps.
+        if (guideIndents.length < last - first + 1)
+            guideIndents = new int[last - first + 1];
+        int[] indents = guideIndents;
+        for (int line = first; line <= last; line++)
+            indents[line - first] = lineIndentCols(layout, text, line, tab);
+        int indentCount = last - first + 1;
+        for (int i = 0; i < indentCount; i++) {
+            if (indents[i] >= 0) continue;
+            int prev = -1, next = -1;
+            for (int j = i - 1; j >= 0; j--)
+                if (indents[j] >= 0) { prev = indents[j]; break; }
+            for (int j = i + 1; j < indentCount; j++)
+                if (indents[j] >= 0) { next = indents[j]; break; }
+            if (prev < 0) prev = lineIndentCols(layout, text,
+                    Math.max(0, first - 1), tab);
+            indents[i] = prev < 0 ? Math.max(0, next)
+                    : next < 0 ? prev : Math.min(prev, next);
+        }
+        int cursorLine = layout.getLineForOffset(
+                Math.max(0, Math.min(editor.getSelectionStart(), text.length())));
+        int cursorIndent = lineIndentCols(layout, text, cursorLine, tab);
+        int activeLevel = cursorIndent > 0 ? cursorIndent / tab - 1 : -1;
+        boolean dark = prefs.editorDark();
+        Paint paint = guidePaint;
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(1f, Ui.dp(this, 1)));
+        for (int line = first; line <= last; line++) {
+            int levels = indents[line - first] / tab;
+            if (levels <= 0) continue;
+            float top = editor.getPaddingTop() + layout.getLineTop(line);
+            float bottom = editor.getPaddingTop() + layout.getLineBottom(line);
+            for (int level = 0; level < levels; level++) {
+                float x = editor.getPaddingLeft()
+                        + level * tab * charW + charW * 0.5f;
+                boolean active = level == activeLevel
+                        && Math.abs(line - cursorLine) <= 60
+                        && indents[line - first] > level * tab;
+                paint.setColor(active
+                        ? (dark ? 0x66C9B37E : 0x59A18B4E)
+                        : (dark ? 0xFF2C2D29 : 0xFFE6E3D8));
+                canvas.drawLine(x, top, x, bottom, paint);
+            }
+        }
+    }
+
+    /** Indent width in columns, or -1 for a blank line. */
+    private int lineIndentCols(Layout layout, Editable text, int line, int tab) {
+        if (line < 0 || line >= layout.getLineCount()) return -1;
+        int start = layout.getLineStart(line);
+        int end = layout.getLineEnd(line);
+        int cols = 0;
+        for (int i = start; i < end; i++) {
+            char c = text.charAt(i);
+            if (c == ' ') cols++;
+            else if (c == '\t') cols += tab - (cols % tab);
+            else if (c == '\n' || c == '\r') return -1;
+            else return cols;
+        }
+        return -1;
+    }
+
     private void drawIssueWaves(Canvas canvas) {
         if (editor == null) return;
         // Pause wave drawing mid-fling (repainted on settle):
@@ -2635,6 +2834,21 @@ public class MainActivity extends Activity {
         return best;
     }
 
+    /** Cursor Ln/Col + total lines at the status bar right end;
+     *  tap jumps to line. Layout-based, no full-text scan. */
+    private void updateCursorPos() {
+        if (cursorPos == null || editor == null) return;
+        try {
+            int off = Math.max(0, editor.getSelectionStart());
+            android.text.Layout lay = editor.getLayout();
+            int line = lay != null ? lay.getLineForOffset(off) : 0;
+            int col = lay != null ? off - lay.getLineStart(line) : off;
+            int total = lay != null ? lay.getLineCount() : 1;
+            String t = (line + 1) + ":" + (col + 1) + " / " + total + " 行";
+            if (!t.equals(cursorPos.getText().toString())) cursorPos.setText(t);
+        } catch (Exception ignored) {}
+    }
+
     private void renderAnalysisBar() {
         if (analysisBar == null || analysisText == null || prefs == null) return;
         if (!analysisRan) {
@@ -2696,8 +2910,11 @@ public class MainActivity extends Activity {
             if (others > 0) sb.append("其他 ").append(others).append(" · ");
             Analyzer.Issue focus = cursorLineIssue();
             if (focus == null) focus = currentIssues.get(0);
+            String shortMsg = focus.message
+                    .replaceFirst("^导入了 (.+) 但没有使用$", "$1 未使用")
+                    .replaceFirst("^未定义的名字[:：]?\\s*", "未定义 ");
             sb.append("第 ").append(focus.line).append(" 行：")
-                    .append(focus.message);
+                    .append(shortMsg);
             label = sb.toString();
         }
         String ext = currentExt();
@@ -2711,6 +2928,7 @@ public class MainActivity extends Activity {
             analysisDiv0.setVisibility(pyFile
                     ? View.VISIBLE : View.GONE);
         }
+        updateCursorPos();
         String sig = errors + "/" + warnings + "/" + others + "/"
                 + dark + "/" + ext + "/" + label;
         if (sig.equals(lastAnalysisSig)
@@ -2721,6 +2939,8 @@ public class MainActivity extends Activity {
         if (!label.equals(analysisText.getText().toString())) {
             analysisText.setText(label);
         }
+        analysisText.setContentDescription(label
+                + (currentIssues.isEmpty() ? "" : "，点按查看全部问题"));
         if (analysisBar.getVisibility() != View.VISIBLE) {
             analysisBar.setVisibility(View.VISIBLE);
         }
@@ -2871,7 +3091,7 @@ public class MainActivity extends Activity {
         panel.setAlpha(0f);
         panel.setTranslationY(Ui.dp(this, 16));
         panel.animate().alpha(1f).translationY(0f).setDuration(180)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                .setInterpolator(Ui.easeOut())
                 .withEndAction(() -> { panel.setAlpha(1f); panel.setTranslationY(0f); })
                 .start();
         panel.postDelayed(() -> { panel.setAlpha(1f); panel.setTranslationY(0f); }, 700);
@@ -3036,7 +3256,8 @@ public class MainActivity extends Activity {
                         && "goto".equals(act[1]);
                 TextView btn = Ui.text(this, act[0], 14,
                         "disable".equals(act[1]) ? Ui.RED
-                                : isPrimary ? android.graphics.Color.WHITE
+                                : isPrimary ? (Ui.dark ? 0xFF191A18
+                                        : android.graphics.Color.WHITE)
                                 : Ui.BLUE_DARK, isPrimary);
                 btn.setSingleLine(true);
                 btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -3842,6 +4063,43 @@ public class MainActivity extends Activity {
         lastTabSignature = "";
         renderTabs();
         persistTabs();
+        followFmToCurrentTab();
+    }
+
+    /** Switching editor tabs moves the file manager with it: same
+     *  folder, current file highlighted and scrolled into view.
+     *  Multi-select state/selection is preserved, not cleared. */
+    private void followFmToCurrentTab() {
+        if (filePath != null) {
+            File parent = new File(filePath).getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                fmExternal = false;
+                treeRootOverride = parent;
+                fmInitialized = true;
+            }
+            fmHighlight = filePath;
+        } else if (fileUri != null) {
+            fmHighlight = fileUri.toString();
+            if (treeUri != null && !treeUri.isEmpty()
+                    && !treeUri.equals(fmExtTreeUri)) {
+                fmExternal = true;
+                fmExtTreeUri = treeUri;
+                fmExtTrailIds.clear();
+                fmExtTrailNames.clear();
+                fmExtTrailIds.add(android.provider.DocumentsContract
+                        .getTreeDocumentId(Uri.parse(treeUri)));
+                fmExtTrailNames.add(projectName == null ? "" : projectName);
+                fmInitialized = true;
+            }
+        } else {
+            return;
+        }
+        fmScrollToHighlight = true;
+        if (filePanel != null
+                && filePanel.getVisibility() == View.VISIBLE) {
+            refreshFileTree();
+        }
+        if (fmInitialized) syncFmState();
     }
 
     private static String canonicalPath(String path) {
@@ -3915,7 +4173,7 @@ public class MainActivity extends Activity {
                     13, active ? Ui.BLUE : Ui.MUTED, active);
             label.setSingleLine(true);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            label.setMaxWidth(Ui.dp(this, 150));
+            label.setMaxWidth(Ui.dp(this, 190));
             label.setContentDescription(tabLabel(t));
             row.addView(label);
             ImageView close = new ImageView(this);
@@ -4587,7 +4845,7 @@ public class MainActivity extends Activity {
                 R.drawable.ic_comment, R.drawable.ic_find, R.drawable.ic_layers,
                 R.drawable.ic_comment, R.drawable.ic_text};
         String[] labels = {
-                "获取名称", "跳转到赋值", "跳转到定义", "注释 / 取消注释",
+                "获取名称", "跳转到赋值", "跳转到定义", "注释/取消",
                 "查找替换", "跳转到行", "去除注释", "去除空行"};
         String[] actions = {
                 "name", "assign", "definition", "comment",
@@ -4642,7 +4900,7 @@ public class MainActivity extends Activity {
                     });
                 }
                 FrameLayout tile = new FrameLayout(this);
-                tile.setBackground(Ui.bg(on ? Ui.BLUE_SOFT : Ui.TRACK, 10, this));
+                tile.setBackground(null);
                 ImageView iv = new ImageView(this);
                 iv.setImageResource(icons[j]);
                 iv.setColorFilter(on ? Ui.BLUE_DARK : Ui.FAINT);
@@ -4812,72 +5070,18 @@ public class MainActivity extends Activity {
     }
 
 
-    /** Class/function/import analysis: tap an item to jump to it. */
+    /** Code outline as a mind map page; tap a node to jump back. */
     private void showClassImportAnalysis(View anchor) {
-        String[] lines = editor.getText().toString().split("\n", -1);
-        java.util.Set<String> installed = new java.util.HashSet<>();
         try {
-            for (String[] row : new PipCore(this).listInstalled()) {
-                installed.add(PipCore.normalize(row[0]));
-            }
-        } catch (Exception ignored) {}
-        java.util.Set<String> stdlib = new java.util.HashSet<>(
-                Arrays.asList("os","sys","re","json","math","random","time",
-                "datetime","collections","itertools","functools","pathlib",
-                "typing","threading","asyncio","socket","hashlib","base64",
-                "urllib","http","sqlite3","csv","io","string","textwrap",
-                "dataclasses","enum","abc","contextlib","traceback","logging",
-                "subprocess","shutil","glob","tempfile","zipfile","tarfile",
-                "struct","array","heapq","bisect","queue","copy","pickle",
-                "unittest","argparse","configparser","decimal","fractions",
-                "statistics","calendar","locale","codecs","unicodedata"));
-        List<Ui.MenuItem> items = new ArrayList<>();
-        java.util.regex.Pattern clsPat = java.util.regex.Pattern.compile(
-                "^\\s*class\\s+([\\p{L}_][\\p{L}\\p{N}_]*)");
-        java.util.regex.Pattern fnPat = java.util.regex.Pattern.compile(
-                "^\\s*(?:async\\s+)?def\\s+([\\p{L}_][\\p{L}\\p{N}_]*)");
-        java.util.regex.Pattern impPat = java.util.regex.Pattern.compile(
-                "^\\s*(?:from\\s+([\\w.]+)\\s+import|import\\s+([\\w., ]+))");
-        for (int i = 0; i < lines.length; i++) {
-            final int lineNo = i + 1;
-            java.util.regex.Matcher m = clsPat.matcher(lines[i]);
-            if (m.find()) {
-                items.add(new Ui.MenuItem(R.drawable.ic_layers,
-                        "class " + m.group(1), "第 " + lineNo + " 行",
-                        () -> gotoLine(lineNo)));
-                continue;
-            }
-            m = fnPat.matcher(lines[i]);
-            if (m.find()) {
-                items.add(new Ui.MenuItem(R.drawable.ic_code,
-                        "def " + m.group(1) + "()", "第 " + lineNo + " 行",
-                        () -> gotoLine(lineNo)));
-                continue;
-            }
-            m = impPat.matcher(lines[i]);
-            if (m.find()) {
-                String raw = m.group(1) != null ? m.group(1) : m.group(2);
-                for (String part : raw.split(",")) {
-                    String mod = part.trim().split("\\s+as\\s+")[0]
-                            .split("\\.")[0].trim();
-                    if (mod.isEmpty()) continue;
-                    String norm = PipCore.normalize(mod);
-                    String state = stdlib.contains(mod) ? "标准库"
-                            : PipCore.BUILTIN.contains(norm) ? "内置库"
-                            : installed.contains(norm) ? "已安装"
-                            : "未安装（Pip 页可装）";
-                    items.add(new Ui.MenuItem(R.drawable.ic_package,
-                            "import " + mod, state + " · 第 " + lineNo + " 行",
-                            () -> gotoLine(lineNo)));
-                }
-            }
+            File f = new File(getFilesDir(), "outline-code.txt");
+            Io.write(f, editor.getText().toString());
+            Intent intent = new Intent(this, OutlineActivity.class);
+            intent.putExtra("codePath", f.getAbsolutePath());
+            intent.putExtra("name", displayName);
+            startActivityForResult(intent, REQ_IMPORT_ANALYSIS);
+        } catch (Exception e) {
+            Ui.notice(this, "打开失败：" + e.getMessage());
         }
-        if (items.isEmpty()) {
-            Ui.notice(this, "当前文件没有类、函数或导入");
-            return;
-        }
-        Ui.showMenu(this, anchor, "类名/导入分析（" + items.size() + "）",
-                items, false);
     }
 
     private void openImportAnalysis() {
@@ -4905,15 +5109,24 @@ public class MainActivity extends Activity {
                             else saveCurrent(true);
                         }),
                 new Ui.MenuItem(R.drawable.ic_play, "调试运行",
-                        breakpoints.isEmpty() ? "点行号设断点，长按运行按钮也可"
+                        breakpoints.isEmpty() ? "点行号设断点"
                                 : "断点 " + breakpointsText(),
                         () -> runCurrent(true)),
                 new Ui.MenuItem(R.drawable.ic_gear, "运行配置",
-                        "参数 / 输入 / 环境变量 / 工作目录",
+                        "参数 · 输入 · 环境 · 目录",
                         this::showRunConfig),
-                new Ui.MenuItem(R.drawable.ic_layers, "导入分析",
+                new Ui.MenuItem(R.drawable.ic_package, "导入分析",
                         "代码需要的库，勾选复制 import",
                         this::openImportAnalysis),
+                new Ui.MenuItem(R.drawable.ic_outline, "代码大纲",
+                        "思维导图 · 导入/变量/类/函数/入口，点节点跳转",
+                        () -> showClassImportAnalysis(anchor)),
+                new Ui.MenuItem(R.drawable.ic_copy, "复制代码",
+                        "整文件复制到剪贴板",
+                        () -> {
+                            setClipboard(editor.getText().toString());
+                            Ui.notice(this, "已复制全部代码");
+                        }),
                 new Ui.MenuItem(R.drawable.ic_sparkle, "AI 辅助",
                         "解释 / 修改 / 生成",
                         () -> showAiMenu(anchor))
@@ -6422,6 +6635,15 @@ public class MainActivity extends Activity {
         }
         String hl = data.getStringExtra("fm_highlight");
         fmHighlight = hl != null ? hl : "";
+        java.util.ArrayList<String> sel =
+                data.getStringArrayListExtra("fm_selected");
+        if (sel != null) {
+            fmSelected.clear();
+            fmSelected.addAll(sel);
+            fmSelectMode = data.getBooleanExtra("fm_select_mode", false)
+                    && !fmSelected.isEmpty();
+            if (!fmSelectMode) fmSelected.clear();
+        }
         fmInitialized = true;
         syncFmState();
     }
@@ -7140,7 +7362,7 @@ public class MainActivity extends Activity {
     }
 
     private String fmDisplayPath() {
-        if (!fmExternal) return treeRootDir().getAbsolutePath();
+        if (!fmExternal) return Io.displayPath(treeRootDir().getAbsolutePath());
         StringBuilder sb = new StringBuilder(
                 fmExtProject != null ? fmExtProject : "外部文件夹");
         for (int i = 1; i < fmExtTrailNames.size(); i++) {
@@ -7157,6 +7379,7 @@ public class MainActivity extends Activity {
     }
 
     private void syncFmState() {
+        DirectoryActivity.writeFmSelection(this, fmSelectMode, fmSelected);
         int y = fmScrollByDir.containsKey(fmDirKey())
                 ? fmScrollByDir.get(fmDirKey()) : 0;
         DirectoryActivity.writeFmState(this, fmExternal,
@@ -7220,6 +7443,16 @@ public class MainActivity extends Activity {
         }
         String hl = sp.getString("fm_state_highlight", "");
         fmHighlight = hl != null ? hl : "";
+        fmSelected.clear();
+        if (sp.getBoolean("fm_state_select_mode", false)) {
+            String saved = sp.getString("fm_state_selected", "");
+            if (saved != null) {
+                for (String k : saved.split("\n")) {
+                    if (!k.isEmpty()) fmSelected.add(k);
+                }
+            }
+        }
+        fmSelectMode = !fmSelected.isEmpty();
         fmInitialized = true;
     }
 
@@ -7255,6 +7488,7 @@ public class MainActivity extends Activity {
     private void clearFmSelection() {
         fmSelectMode = false;
         fmSelected.clear();
+        DirectoryActivity.writeFmSelection(this, false, fmSelected);
     }
 
 
@@ -7461,13 +7695,20 @@ public class MainActivity extends Activity {
             }
             return a.getName().compareToIgnoreCase(b.getName());
         });
-        // ".." at the top goes up (projects root -> internal storage).
-        if (!fmSelectMode && treeQuery.isEmpty()
-                && !"/storage/emulated/0".equals(dir.getAbsolutePath())) {
+        // ".." at the top goes up (projects root -> internal
+        // storage); at the storage root it stays, as 返回.
+        // Same row as the full-screen file manager.
+        if (!fmSelectMode && treeQuery.isEmpty()) {
+            boolean atRoot = "/storage/emulated/0".equals(
+                    dir.getAbsolutePath());
             addFmRow(DirectoryActivity.fmRow(this, "..",
-                    isProjectsRoot(dir) || isProjectsAncestor(dir)
-                            ? "返回内部存储" : "返回上一级",
-                    true, false, null, () -> fmGoUp(), null), false);
+                    atRoot ? "返回"
+                            : isProjectsRoot(dir)
+                                    || isProjectsAncestor(dir)
+                                    ? "返回内部存储" : "返回上一级",
+                    true, false, null,
+                    () -> { if (!fmGoUp()) setSidePanel(null); },
+                    null), false);
         }
         if (sorted.isEmpty()) {
             treeContainer.addView(Ui.emptyState(this, R.drawable.ic_folder,
@@ -7496,10 +7737,12 @@ public class MainActivity extends Activity {
     }
 
     private void renderFmExternal() {
-        if (!fmSelectMode && treeQuery.isEmpty()
-                && fmExtTrailIds.size() > 1) {
-            addFmRow(DirectoryActivity.fmRow(this, "..", "返回上一级",
-                    true, false, null, () -> fmGoUp(), null), false);
+        if (!fmSelectMode && treeQuery.isEmpty()) {
+            addFmRow(DirectoryActivity.fmRow(this, "..",
+                    fmExtTrailIds.size() > 1 ? "返回上一级" : "返回",
+                    true, false, null,
+                    () -> { if (!fmGoUp()) setSidePanel(null); },
+                    null), false);
         }
         List<DirectoryActivity.Doc> docs = DirectoryActivity
                 .listChildrenOf(this, Uri.parse(fmExtTreeUri),
@@ -7614,6 +7857,7 @@ public class MainActivity extends Activity {
             fmSelected.add(key);
         }
         if (fmSelected.isEmpty()) fmSelectMode = false;
+        DirectoryActivity.writeFmSelection(this, fmSelectMode, fmSelected);
         renderTree();
         rebuildFmFooter();
         updateFmTitle();
@@ -7634,6 +7878,7 @@ public class MainActivity extends Activity {
                 }
             }
         }
+        DirectoryActivity.writeFmSelection(this, fmSelectMode, fmSelected);
         rebuildFmFooter();
         updateFmTitle();
     }
@@ -8226,7 +8471,8 @@ public class MainActivity extends Activity {
         // Full-screen manager also locates the current tab file.
         File tabParent = filePath != null
                 ? new File(filePath).getParentFile() : null;
-        boolean locateTab = tabParent != null && tabParent.isDirectory();
+        boolean locateTab = !fmSelectMode && tabParent != null
+                && tabParent.isDirectory();
         i.putExtra("fm_mode", locateTab ? "internal"
                 : fmExternal ? "external" : "internal");
         i.putExtra("fm_path", locateTab ? tabParent.getAbsolutePath()
@@ -8242,6 +8488,9 @@ public class MainActivity extends Activity {
                 fmExternal ? DirectoryActivity.joinTrail(fmExtTrailNames)
                         : "");
         i.putExtra("fm_reopen_drawer", reopenDrawer);
+        i.putExtra("fm_select_mode", fmSelectMode && !fmSelected.isEmpty());
+        i.putStringArrayListExtra("fm_selected",
+                new java.util.ArrayList<>(fmSelected));
         if (filePanel != null
                 && filePanel.getVisibility() == View.VISIBLE) {
             setSidePanel(null);
@@ -8267,12 +8516,12 @@ public class MainActivity extends Activity {
         File download = new File("/storage/emulated/0/Download");
         if (download.isDirectory()) {
             items.add(new Ui.MenuItem(R.drawable.ic_download, "Download",
-                    download.getAbsolutePath(),
+                    "内部存储 / Download",
                     () -> enterFmInternal(download)));
         }
         File projects = new File(getFilesDir(), "projects");
         items.add(new Ui.MenuItem(R.drawable.ic_layers, "项目目录",
-                projects.getAbsolutePath(), () -> {
+                "App 私有目录", () -> {
                     if (!projects.exists()) projects.mkdirs();
                     enterFmInternal(projects);
                 }));
@@ -8740,7 +8989,7 @@ public class MainActivity extends Activity {
     private void promptCreateInternal(File dir, boolean folder) {
         Ui.showInputDialog(this, folder ? "新建文件夹" : "新建文件",
                 folder ? "文件夹名" : "文件名，如 helper.py（可带子目录/）",
-                folder ? "" : "helper.py", "创建", value -> {
+                "", "创建", value -> {
                     String raw = value == null ? "" : value.trim();
                     if (raw.isEmpty()) return;
                     File target = dir;
@@ -8837,7 +9086,7 @@ public class MainActivity extends Activity {
     private void promptCreateExternal(String parentDocId, boolean folder) {
         Ui.showInputDialog(this, folder ? "新建文件夹" : "新建文件",
                 folder ? "文件夹名" : "文件名，如 helper.py",
-                folder ? "" : "helper.py", "创建", value -> {
+                "", "创建", value -> {
                     String raw = value == null ? "" : value.trim();
                     if (raw.isEmpty() || raw.equals(".")
                             || raw.equals("..")) {
@@ -9116,7 +9365,12 @@ public class MainActivity extends Activity {
             // Opening the folder drawer locates the current tab:
             // jump to its folder (incl. the private projects dir)
             // and scroll to the file, wherever the manager was.
-            if (filePath != null) {
+            if (fmSelectMode) {
+                // Keep the folder the selection belongs to; only
+                // the current-file highlight follows the tab.
+                if (filePath != null) fmHighlight = filePath;
+                else if (fileUri != null) fmHighlight = fileUri.toString();
+            } else if (filePath != null) {
                 File cur = new File(filePath);
                 File parent = cur.getParentFile();
                 if (parent != null && parent.isDirectory()) {
@@ -9180,6 +9434,7 @@ public class MainActivity extends Activity {
     private LinearLayout fmFooterBox;
 
     private void updateFmTitle() {
+        DirectoryActivity.writeFmSelection(this, fmSelectMode, fmSelected);
         if (fmTitleView == null) return;
         fmTitleView.setText(fmSelectMode
                 ? "已选 " + fmSelected.size()
@@ -9198,12 +9453,10 @@ public class MainActivity extends Activity {
                 Ui.dp(this, 4), Ui.dp(this, 2));
         LinearLayout titleRow = Ui.row(this);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView upBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回上一级");
+        ImageView upBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         upBtn.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
-        upBtn.setColorFilter(fmCanGoUp() ? Ui.TEXT : Ui.FAINT);
-        upBtn.setOnClickListener(v -> {
-            if (!fmGoUp()) setSidePanel(null);
-        });
+        upBtn.setColorFilter(Ui.TEXT);
+        upBtn.setOnClickListener(v -> setSidePanel(null)); // top back exits
         titleRow.addView(upBtn);
         fmTitleView = Ui.text(this, "文件管理", 15, Ui.TEXT, true);
         fmTitleView.setSingleLine(true);
@@ -9239,6 +9492,11 @@ public class MainActivity extends Activity {
         pathView.setContentDescription("当前路径 " + fmDisplayPath()
                 + "，点击输入路径跳转");
         pathView.setOnClickListener(v -> promptFmPathJump());
+        pathView.setOnLongClickListener(v -> {
+            setClipboard(fmDisplayPath());
+            Ui.notice(this, "已复制路径");
+            return true;
+        });
         LinearLayout.LayoutParams pp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -9361,8 +9619,9 @@ public class MainActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(Ui.dp(this, 10), Ui.dp(this, 6),
                 Ui.dp(this, 4), Ui.dp(this, 8));
-        TextView count = Ui.text(this, "已选 " + fmSelected.size(), 12.5f,
+        TextView count = Ui.text(this, fmSelected.size() + " 项", 12.5f,
                 Ui.TEXT, true);
+        count.setSingleLine(true);
         bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         bar.addView(fmSelIcon(R.drawable.ic_select_all, "全选", this::selectAllFmVisible));
         bar.addView(fmSelIcon(R.drawable.ic_invert, "反选", this::invertFmVisible));

@@ -2322,10 +2322,55 @@ public final class ExtraEditTools {
             }
             symbol.put("endLine", Math.max(end, symbol.optInt("line", 1)));
         }
+        // Globals, entry points and TODOs: same coverage as the
+        // in-app mind-map outline, so AI and UI agree.
+        JSONArray globals = new JSONArray();
+        JSONArray entryPoints = new JSONArray();
+        JSONArray todos = new JSONArray();
+        java.util.regex.Pattern assignPattern = java.util.regex.Pattern.compile(
+                "^([\\p{L}_][\\p{L}\\p{Nd}_]*(?:\\s*,\\s*[\\p{L}_][\\p{L}\\p{Nd}_]*)*)"
+                        + "\\s*(?::[^=]+)?=(?!=)");
+        java.util.regex.Pattern todoPattern = java.util.regex.Pattern.compile(
+                "(TODO|FIXME|XXX|HACK)\\b[:：]?\\s*(.*)");
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            String stripped = line.trim();
+            int hash = line.indexOf('#');
+            if (hash >= 0) {
+                java.util.regex.Matcher tm = todoPattern.matcher(
+                        line.substring(hash + 1).trim());
+                if (tm.find()) {
+                    JSONObject t = new JSONObject();
+                    t.put("line", i + 1);
+                    t.put("kind", tm.group(1));
+                    t.put("text", tm.group(2).trim());
+                    todos.put(t);
+                }
+            }
+            if (indentOf(line) != 0 || stripped.isEmpty()
+                    || stripped.startsWith("#")) continue;
+            if (stripped.startsWith("if __name__")) {
+                JSONObject e = new JSONObject();
+                e.put("line", i + 1);
+                e.put("text", stripped);
+                entryPoints.put(e);
+                continue;
+            }
+            java.util.regex.Matcher am = assignPattern.matcher(stripped);
+            if (am.find()) {
+                JSONObject g = new JSONObject();
+                g.put("line", i + 1);
+                g.put("name", am.group(1).replaceAll("\\s+", ""));
+                globals.put(g);
+            }
+        }
         JSONObject o = new JSONObject();
         o.put("totalLines", lines.size());
         o.put("imports", imports);
         o.put("symbols", symbols);
+        o.put("globals", globals);
+        o.put("entryPoints", entryPoints);
+        o.put("todos", todos);
         return o;
     }
 
@@ -2340,6 +2385,9 @@ public final class ExtraEditTools {
         o.put("totalLines", parsed.optInt("totalLines", 0));
         o.put("imports", parsed.optJSONArray("imports"));
         o.put("symbols", parsed.optJSONArray("symbols"));
+        o.put("globals", parsed.optJSONArray("globals"));
+        o.put("entryPoints", parsed.optJSONArray("entryPoints"));
+        o.put("todos", parsed.optJSONArray("todos"));
         return o.toString();
     }
 

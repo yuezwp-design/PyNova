@@ -1007,7 +1007,8 @@ public final class BuiltinTools {
         o.put("projectDir", Io.displayPath(snap.optString("projectDir", "")));
         o.put("area", tempOnly ? "temp" : wantTemp ? "all" : "project");
         if (!tempOnly) {
-            JSONArray files = snap.optJSONArray("projectFiles");
+            JSONArray files = liveProjectFiles(snap);
+            if (files == null) files = snap.optJSONArray("projectFiles");
             if (files == null || files.length() == 0) {
                 files = snap.optJSONArray("openFiles");
             }
@@ -1065,6 +1066,45 @@ public final class BuiltinTools {
                     + "改源文件请用项目文件 path");
         }
         return o.toString();
+    }
+
+
+    /** Live filesystem scan so deleted/created files (by tools or
+     *  run outputs) never show stale snapshot entries. Returns
+     *  null for SAF/unknown dirs, caller falls back to snapshot. */
+    private JSONArray liveProjectFiles(JSONObject snap) {
+        try {
+            String dir = snap.optString("projectDir", "");
+            if (dir.isEmpty()) return null;
+            File rootDir = new File(dir);
+            if (!rootDir.isDirectory()) return null;
+            JSONArray out = new JSONArray();
+            collectLive(rootDir, rootDir, 0, out, new int[]{MAX_PROJECT_FILES});
+            return out;
+        } catch (Exception e) { return null; }
+    }
+    private void collectLive(File rootDir, File f, int depth,
+                             JSONArray out, int[] budget) throws Exception {
+        if (budget[0] <= 0 || depth > 6) return;
+        File[] kids = f.listFiles();
+        if (kids == null) return;
+        java.util.Arrays.sort(kids, (a, b) -> {
+            if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+            return a.getName().compareToIgnoreCase(b.getName());
+        });
+        for (File k : kids) {
+            if (budget[0] <= 0) return;
+            JSONObject e = new JSONObject();
+            e.put("name", k.getName());
+            e.put("path", Io.displayPath(k.getAbsolutePath()));
+            e.put("uri", Uri.fromFile(k).toString());
+            if (k.isDirectory()) e.put("isDir", true);
+            out.put(e); budget[0]--;
+            String n = k.getName();
+            if (k.isDirectory() && !n.equals("__pycache__") && !n.equals(".git")) {
+                collectLive(rootDir, k, depth + 1, out, budget);
+            }
+        }
     }
 
     private String readProjectFile(String name, int offset, int limit) throws Exception {

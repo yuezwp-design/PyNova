@@ -4,6 +4,30 @@
 
 [中文](#中文) · [English](#english)
 
+## v2.0.2 更新介绍
+
+相对 v2.0.1 的体验与稳定性大修：
+
+- **代码大纲思维导图**：独立页面展示，导入 / 变量 / 类与方法 / 函数 / 入口 / 待办六类节点，顶部统计与分类筛选，点节点跳回编辑器对应行；长代码实测无重叠。
+- **编辑器**：缩进竖线（当前层级高亮，可关）、括号光标与符号栏整链修复、菜单去副标题、长文字不再截断、滚动时悬浮钮淡出不挡代码、状态栏问题摘要可点开。
+- **文件管理**：修复闪退，抽屉多选进全屏保留状态、切标签跟随定位、当前文件与多选底色分开、顶栏返回退出页面、长按路径复制。
+- **Pip 清单闭环**：库页一键复制 requirements 清单，安装页粘贴清单多包一键装齐（注释/重复/失败逐项汇总）；页面重排变短、进入更快，内置库常用 8 / 全部 27 口径统一，「删除」改与实际一致的「禁用」。
+- **AI 不答非所问**：提问只答问题，不自作主张写文件跑脚本；附件只进当前对话不转项目，支持多选（上限 10、去重、满额拦截），草稿按对话落盘切对话不串、杀进程可恢复；引用长文保留头尾，历史旧图省略后如实说明不编造；工具/思考展开原地不跳，输入框焦点修复。
+- **更新检测**：启动后台查 GitHub 新版，有新版才弹窗，关闭后当天不再弹，断网不检测，非强制；关于页可手动检测。
+- **深色与丝滑**：深色逐页补齐，冷启动与切主题不再闪白；图标换经典易懂款并统一描边，状态栏与顶栏同色，动画与页面衔接统一。
+
+包名与签名不变，可覆盖安装 v2.0.1，数据不丢；仅 arm64。完整更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 界面预览（v2.0.2）
+
+| 编辑器（缩进竖线） | 代码大纲思维导图 | AI 助手 |
+| --- | --- | --- |
+| ![编辑器（v2.0.2）](docs/screenshots/18-editor-v202.svg) | ![代码大纲（v2.0.2）](docs/screenshots/19-outline-v202.svg) | ![AI 助手（v2.0.2）](docs/screenshots/20-ai-v202.svg) |
+
+| Pip 库页 | 文件管理 | 深色编辑器 |
+| --- | --- | --- |
+| ![Pip 库页（v2.0.2）](docs/screenshots/21-pip-v202.svg) | ![文件管理（v2.0.2）](docs/screenshots/22-files-v202.svg) | ![深色编辑器（v2.0.2）](docs/screenshots/23-dark-editor-v202.svg) |
+
 ## v2.0.1 更新介绍
 
 **这一版 UI 风格和配色整体换了**：从之前的蓝色主色 + 大量悬浮卡片，换成 **Minimal Studio 极简高级风**。
@@ -83,7 +107,7 @@
 
 ### MCP 工具
 
-AI 通过内置 MCP 工具真正操作 App 与项目，共 **86 个**（客户端），按分类可在设置中逐项开关：
+AI 通过内置 MCP 工具真正操作 App 与项目，共 **80 余个**（客户端），按分类可在设置中逐项开关：
 
 | 分类 | 工具 |
 | --- | --- |
@@ -102,7 +126,7 @@ AI 通过内置 MCP 工具真正操作 App 与项目，共 **86 个**（客户�
 
 ### 更新日志
 
-见 [CHANGELOG.md](CHANGELOG.md)，v2.0.1（UI 风格与配色整体更换）与 v2.0.0 的更新内容在其中。
+见 [CHANGELOG.md](CHANGELOG.md)，v2.0.2、v2.0.1（UI 风格与配色整体更换）与 v2.0.0 的更新内容在其中。
 
 ### 说明
 
@@ -133,6 +157,10 @@ gradle :app:assembleDebug
 
 PyNova is a Python interpreter and code editor for Android (arm64), with Python 3.12 built in.
 
+### What's new in v2.0.2
+
+A major experience and stability pass over v2.0.1: a mind-map code outline page (imports / variables / classes & methods / functions / entry point / TODOs, tap a node to jump to its line), editor indent guides, file-manager crash fix with multi-select state kept into full screen and tab-following location, a Pip requirements loop (copy the installed list, paste a list to install many packages at once), an AI assistant that answers the question first without writing files or running code unasked (attachments stay in the current chat, multi-select up to 10 with de-duplication, per-chat drafts persisted to disk, long quotes keep head and tail, omitted history images are reported honestly instead of hallucinated), startup update check (only prompts when a new release exists, dismissing silences it for the day, no check offline, never forced), dark mode completed page by page with no white flash on cold start or theme switch, classic icons, and unified animation. Same package and signature — installs over v2.0.1 without losing data; arm64 only. Screenshots are in the v2.0.2 preview above. See [CHANGELOG.md](CHANGELOG.md).
+
 ### What's new in v2.0.1
 
 **The UI style and color scheme have been completely redesigned** — from the previous blue theme with many floating cards to a **Minimal Studio** look: warm-white background (`#F7F7F5`), ink text (`#191A18`), mist-gray dividers (`#E9E9E5`), and olive-gold (`#A18B4E`) used only as a small accent; dark mode is separately designed in charcoal (`#171815`) with soft gold accents. Layouts use flat lists, group titles, and hairlines instead of cards, with unified margins, row heights, and thin-line icons. Selected items stay square with slight rounding (6dp) in a soft fill instead of turning round or black on tap. Dialogs follow a unified MD style, transitions are smoother, and the status bar adapts to light/dark themes automatically. Also included: AI stream auto-resume/retry with thinking and tool calls preserved in order after interruption, an import-analysis page, editor save/save-as improvements, Pip source/update fixes, draft persistence with an auto-save toggle, and more. Same package and signature — installs over v2.0.0 without losing data. Screenshots are in the v2.0.1 preview above. See [CHANGELOG.md](CHANGELOG.md).
@@ -162,7 +190,7 @@ A major update over v1.9.8: redesigned drawer file manager (breadcrumb path, tap
 
 ### MCP Tools
 
-The AI operates the app and your project through built-in MCP tools — **86** in the client build — each toggleable by category in settings:
+The AI operates the app and your project through built-in MCP tools — **80+** in the client build — each toggleable by category in settings:
 
 | Category | Tools |
 | --- | --- |

@@ -375,7 +375,7 @@ public class ImportAnalysisActivity extends Activity {
             if (!it.imported) missing++;
         }
         String s = "共 " + items.size() + " 个库"
-                + (missing > 0 ? "，其中 " + missing + " 个未导入" : "，全部已导入")
+                + (items.isEmpty() ? "" : missing > 0 ? "，其中 " + missing + " 个未导入" : "，全部已导入")
                 + " · 已选 " + selected + " 条";
         if (syntaxBroken) s += "\n代码有语法错误，结果可能不完整";
         summary.setText(s);

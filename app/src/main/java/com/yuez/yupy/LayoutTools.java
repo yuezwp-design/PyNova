@@ -14,6 +14,10 @@ public final class LayoutTools {
 
     private LayoutTools() {}
 
+    public static String friendlyName(String name) {
+        return null;
+    }
+
     public static boolean isExtra(String name) {
         return false;
     }

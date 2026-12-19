@@ -127,7 +127,7 @@ public class InlineConsoleView extends EditText {
         lightTheme = luminance(bg) > 0.5;
         setBackgroundColor(bg);
         setTextColor(fg);
-        setHighlightColor(lightTheme ? 0x8C7FB2FF : 0x8C3B8BFF);
+        setHighlightColor(lightTheme ? 0x4DA18B4E : 0x59C9B37E);
         setHintTextColor(fg);
         inputColor = fg; // 输入回显用默认前景色
         setTextSize(fontSizeSp);
