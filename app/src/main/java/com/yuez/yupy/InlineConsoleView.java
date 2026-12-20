@@ -9,6 +9,7 @@ import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.text.style.UnderlineSpan;
+import android.text.style.URLSpan;
 import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -43,6 +44,8 @@ public class InlineConsoleView extends EditText {
     private CharSequence beforeSnapshot;
     private int beforeSelStart;
     private int beforeSelEnd;
+    private int beforeInputStart;
+    private int beforeOutputCursor;
     private boolean newlinePending;
     private boolean revertPending;
     private final StringBuilder pendingOutput = new StringBuilder();
@@ -64,7 +67,9 @@ public class InlineConsoleView extends EditText {
 
     public InlineConsoleView(Context c) {
         super(c);
-        setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+        setGravity(android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        setLayoutDirection(android.view.View.LAYOUT_DIRECTION_LTR);
+        setTextDirection(android.view.View.TEXT_DIRECTION_LTR);
         setTypeface(Typeface.MONOSPACE);
         setSingleLine(false);
         setHorizontallyScrolling(false);
@@ -119,8 +124,8 @@ public class InlineConsoleView extends EditText {
     }
 
     public void setFontFamily(String family) {
-        setTypeface("serif".equals(family) ? Typeface.SERIF
-                : "sans".equals(family) ? Typeface.SANS_SERIF : Typeface.MONOSPACE);
+        setTypeface(Ui.typeface(getContext(), true, false));
+        setLineSpacing(0, new Prefs(getContext()).lineHeight());
     }
 
     public void initTheme(int bg, int fg, int inputFg, float fontSizeSp) {
@@ -155,11 +160,28 @@ public class InlineConsoleView extends EditText {
      * coalesced for one frame so print-heavy programs stay smooth;
      * flushOutput() forces immediate display (before input prompts).
      */
+    private static final int MAX_PENDING_CHARS = 262144;
+    private long droppedOutputChars;
     public void appendOutput(String s) {
         if (s == null || s.isEmpty()) return;
         pendingOutput.append(s);
-        if (pendingOutput.length() > 65536) {
-            flushOutput();
+        if (pendingOutput.length() > MAX_PENDING_CHARS) {
+            // Output flood: drop oldest whole lines from the pending
+            // queue instead of letting it grow unbounded / flushing
+            // megabytes synchronously on the UI thread. The marker
+            // is emitted on next flush so loss is never silent.
+            int excess = pendingOutput.length() - MAX_PENDING_CHARS;
+            int cut = excess;
+            while (cut < pendingOutput.length()
+                    && pendingOutput.charAt(cut) != '\n') cut++;
+            if (cut < pendingOutput.length()) cut++;
+            droppedOutputChars += cut;
+            pendingOutput.delete(0, cut);
+        }
+        // Never flush synchronously from the producer: schedule it.
+        if (pendingOutput.length() > 65536 && !flushScheduled) {
+            flushScheduled = true;
+            post(() -> { flushScheduled = false; flushOutput(); });
             return;
         }
         if (!flushScheduled) {
@@ -176,13 +198,29 @@ public class InlineConsoleView extends EditText {
     }
 
     public void flushOutput() {
-        if (pendingOutput.length() == 0) return;
-        String s = ansiPending + pendingOutput.toString();
+        // A queued illegal-edit revert must land before new
+        // output, or the revert restores the old snapshot over
+        // it (swallowed output + stale inputStart).
+        if (revertPending) runRevert();
+        if (pendingOutput.length() == 0 && droppedOutputChars == 0) return;
+        // Flush at most one chunk per frame; the rest stays queued
+        // and reschedules, so a flood cannot monopolise the UI.
+        int take = Math.min(pendingOutput.length(), 65536);
+        String chunk = pendingOutput.substring(0, take);
+        pendingOutput.delete(0, take);
+        String marker = droppedOutputChars > 0
+                ? "\n[输出过多，已省略 " + droppedOutputChars + " 字符]\n" : "";
+        droppedOutputChars = 0;
+        String s = marker + ansiPending + chunk;
         ansiPending = "";
-        pendingOutput.setLength(0);
+        if (pendingOutput.length() > 0 && !flushScheduled) {
+            flushScheduled = true;
+            postDelayed(() -> { flushScheduled = false; flushOutput(); }, 16);
+        }
         boolean cursorInInput = getSelectionStart() >= inputStart && !selectMode;
         internal = true;
         applyTerminalStream(s);
+        if (ansiPending.length() > 4096) ansiPending = "";
         trimHistory();
         internal = false;
         if (cursorInInput) setSelection(getText().length());
@@ -219,6 +257,7 @@ public class InlineConsoleView extends EditText {
                     int cut = end >= 0 && (end2 < 0 || end < end2) ? end + 1
                             : end2 >= 0 ? end2 + 2 : -1;
                     if (cut < 0) { ansiPending = s.substring(i); return; }
+                    handleOsc(s.substring(i + 2, cut));
                     i = cut;
                     continue;
                 } else {
@@ -250,6 +289,36 @@ public class InlineConsoleView extends EditText {
         flushRun(run);
     }
 
+    private String osc8Url;
+    private void handleOsc(String osc) {
+        try {
+            String body = osc.replace("\u0007", "").replace("\u001B\\", "");
+            if (body.startsWith("52;")) {
+                String[] parts = body.split(";", 3);
+                if (parts.length == 3 && !parts[2].equals("?")
+                        && parts[2].length() <= 140000) {
+                    byte[] raw = android.util.Base64.decode(parts[2],
+                            android.util.Base64.DEFAULT);
+                    if (raw.length <= 100000) {
+                        String text = new String(raw,
+                                java.nio.charset.StandardCharsets.UTF_8);
+                        android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) getContext()
+                            .getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(android.content.ClipData
+                                    .newPlainText("PyNova", text));
+                            Ui.notice(getContext(), "已复制到剪贴板");
+                        }
+                    }
+                }
+            } else if (body.startsWith("8;")) {
+                String[] parts = body.split(";", 3);
+                osc8Url = parts.length == 3 && !parts[2].isEmpty()
+                        ? parts[2] : null;
+            }
+        } catch (Throwable ignored) {}
+    }
     private void flushRun(StringBuilder run) {
         if (run.length() == 0) return;
         writeRun(run.toString());
@@ -352,7 +421,8 @@ public class InlineConsoleView extends EditText {
         Editable e = getText();
         for (Object span : e.getSpans(start, end, Object.class)) {
             if (span instanceof ForegroundColorSpan || span instanceof BackgroundColorSpan
-                    || span instanceof StyleSpan || span instanceof UnderlineSpan) {
+                    || span instanceof StyleSpan || span instanceof UnderlineSpan
+                    || span instanceof URLSpan) {
                 // Only drop spans fully inside the overwritten range; the
                 // current-input echo spans live after inputStart anyway.
                 if (e.getSpanStart(span) >= start && e.getSpanEnd(span) <= end) {
@@ -385,6 +455,18 @@ public class InlineConsoleView extends EditText {
         }
         if (ansiUnderline) {
             e.setSpan(new UnderlineSpan(), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if (osc8Url != null && (osc8Url.startsWith("https://")
+                || osc8Url.startsWith("http://")
+                || osc8Url.startsWith("mailto:"))) {
+            e.setSpan(new URLSpan(osc8Url), start, end,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            e.setSpan(new UnderlineSpan(), start, end,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (ansiFg == -1) {
+                e.setSpan(new ForegroundColorSpan(Ui.BLUE), start, end,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
         }
     }
 
@@ -571,7 +653,7 @@ public class InlineConsoleView extends EditText {
     private void trimHistory() {
         Editable e = getText();
         if (e.length() <= MAX_HISTORY_CHARS) return;
-        int cut = e.length() - MAX_HISTORY_CHARS;
+        int cut = e.length() - 262144; // hysteresis: trim to low water
         while (cut < e.length() && e.charAt(cut) != '\n') cut++;
         if (cut >= inputStart) return;
         e.delete(0, cut + 1);
@@ -580,8 +662,15 @@ public class InlineConsoleView extends EditText {
     }
 
     public String getAllText() {
-        flushOutput();
+        while (pendingOutput.length() > 0 || droppedOutputChars > 0) {
+            flushOutput();
+        }
         return getText().toString();
+    }
+    public void flushAllOutput() {
+        while (pendingOutput.length() > 0 || droppedOutputChars > 0) {
+            flushOutput();
+        }
     }
 
     /** Insert text at the cursor inside the current input line (paste/TAB). */
@@ -643,8 +732,17 @@ public class InlineConsoleView extends EditText {
         android.content.ClipboardManager cm = (android.content.ClipboardManager)
                 getContext().getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(android.content.ClipData.newPlainText(
-                    "PyNova 输出", getText().subSequence(a, b).toString()));
+            try {
+                String text = getText().subSequence(a, b).toString();
+                if (text.length() > 100000) {
+                    text = text.substring(text.length() - 100000);
+                }
+                cm.setPrimaryClip(android.content.ClipData
+                        .newPlainText("PyNova 输出", text));
+            } catch (Exception e) {
+                Ui.toast(getContext(), "复制失败，内容过长");
+                return;
+            }
         }
         // 复制后自动取消选中：退出选择模式、手柄消失，不弹键盘。
         selectMode = false;
@@ -658,8 +756,17 @@ public class InlineConsoleView extends EditText {
         android.content.ClipboardManager cm = (android.content.ClipboardManager)
                 getContext().getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("PyNova 输出", getAllText()));
-            Ui.toast(getContext(), "已全部复制");
+            try {
+                String text = getAllText();
+                boolean cut = text.length() > 100000;
+                if (cut) text = text.substring(text.length() - 100000);
+                cm.setPrimaryClip(android.content.ClipData
+                        .newPlainText("PyNova 输出", text));
+                Ui.toast(getContext(),
+                        cut ? "内容过长，已复制最后 10 万字" : "已全部复制");
+            } catch (Exception e) {
+                Ui.toast(getContext(), "复制失败，内容过长");
+            }
         }
     }
 
@@ -747,16 +854,24 @@ public class InlineConsoleView extends EditText {
 
     private float downX;
     private float downY;
+    private final float[] handleA = new float[2];
+    private final float[] handleB = new float[2];
+    private final android.graphics.Paint handlePaint =
+            new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
 
     private float[] handlePos(int offset) {
+        return handlePos(offset, handleA);
+    }
+
+    private float[] handlePos(int offset, float[] out) {
         android.text.Layout layout = getLayout();
         if (layout == null) return null;
-        int line = layout.getLineForOffset(
-                Math.max(0, Math.min(offset, getText().length())));
-        float x = layout.getPrimaryHorizontal(offset) + getPaddingLeft()
+        int safe = Math.max(0, Math.min(offset, getText().length()));
+        int line = layout.getLineForOffset(safe);
+        out[0] = layout.getPrimaryHorizontal(safe) + getPaddingLeft()
                 - getScrollX();
-        float y = layout.getLineBottom(line) + getPaddingTop() - getScrollY();
-        return new float[]{x, y};
+        out[1] = layout.getLineBottom(line) + getPaddingTop() - getScrollY();
+        return out;
     }
 
     @Override
@@ -766,18 +881,25 @@ public class InlineConsoleView extends EditText {
         int a = getSelectionStart();
         int b = getSelectionEnd();
         if (a < 0 || b <= a) return;
-        android.graphics.Paint paint = new android.graphics.Paint(
-                android.graphics.Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(0xFFA18B4E);
+        handlePaint.setColor(0xFFA18B4E);
         float r = Ui.dp(getContext(), 9);
-        for (int offset : new int[]{a, b}) {
-            float[] pos = handlePos(offset);
-            if (pos == null) continue;
-            canvas.drawCircle(pos[0], pos[1] + r * 0.6f, r, paint);
-            canvas.drawRect(pos[0] - Ui.dp(getContext(), 1), pos[1] - Ui.dp(getContext(), 6),
-                    pos[0] + Ui.dp(getContext(), 1), pos[1] + r * 0.6f, paint);
+        float one = Ui.dp(getContext(), 1);
+        float six = Ui.dp(getContext(), 6);
+        float[] pos = handlePos(a, handleA);
+        if (pos != null) {
+            canvas.drawCircle(pos[0], pos[1] + r * 0.6f, r, handlePaint);
+            canvas.drawRect(pos[0] - one, pos[1] - six,
+                    pos[0] + one, pos[1] + r * 0.6f, handlePaint);
+        }
+        pos = handlePos(b, handleB);
+        if (pos != null) {
+            canvas.drawCircle(pos[0], pos[1] + r * 0.6f, r, handlePaint);
+            canvas.drawRect(pos[0] - one, pos[1] - six,
+                    pos[0] + one, pos[1] + r * 0.6f, handlePaint);
         }
     }
+
+    @Override public boolean performClick() { return super.performClick(); }
 
     @Override
     public boolean onTouchEvent(android.view.MotionEvent ev) {
@@ -794,8 +916,8 @@ public class InlineConsoleView extends EditText {
                 // start handle every time (right handle "stuck").
                 float tol = Ui.dp(getContext(), 40);
                 float r = Ui.dp(getContext(), 9);
-                float[] ps = handlePos(getSelectionStart());
-                float[] pe = handlePos(getSelectionEnd());
+                float[] ps = handlePos(getSelectionStart(), handleA);
+                float[] pe = handlePos(getSelectionEnd(), handleB);
                 double ds = Double.MAX_VALUE;
                 double de = Double.MAX_VALUE;
                 if (ps != null) {
@@ -837,6 +959,30 @@ public class InlineConsoleView extends EditText {
                     getParent().requestDisallowInterceptTouchEvent(false);
                 }
                 return true;
+            }
+            if (!selectMode && action == android.view.MotionEvent.ACTION_UP) {
+                float slop = Ui.dp(getContext(), 12);
+                if (Math.abs(ev.getX() - downX) < slop
+                        && Math.abs(ev.getY() - downY) < slop) {
+                    int offset = getOffsetForPosition(ev.getX(), ev.getY());
+                    if (offset >= 0 && offset < inputStart) {
+                        URLSpan[] links = getText().getSpans(offset, offset + 1,
+                                URLSpan.class);
+                        if (links.length > 0) {
+                            try {
+                                android.content.Intent it =
+                                    new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse(links[0].getURL()));
+                                it.addFlags(android.content.Intent
+                                        .FLAG_ACTIVITY_NEW_TASK);
+                                getContext().startActivity(it);
+                                performClick();
+                                return true;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
             }
             if (selectMode) {
                 float slop = Ui.dp(getContext(), 12);
@@ -989,9 +1135,16 @@ public class InlineConsoleView extends EditText {
         @Override
         public void beforeTextChanged(CharSequence s, int start, int count, int after) {
             if (internal) return;
-            beforeSnapshot = new android.text.SpannableString(s);
+            // Only edits that can touch history need the rollback
+            // snapshot; copying up to 350k chars + spans on every
+            // keystroke in the input area made typing lag grow
+            // with output history.
+            beforeSnapshot = (!inputEnabled || start < inputStart)
+                    ? new android.text.SpannableString(s) : null;
             beforeSelStart = getSelectionStart();
             beforeSelEnd = getSelectionEnd();
+            beforeInputStart = inputStart;
+            beforeOutputCursor = outputCursor;
         }
 
         @Override
@@ -1028,21 +1181,26 @@ public class InlineConsoleView extends EditText {
     private void scheduleRevert() {
         if (revertPending) return;
         revertPending = true;
-        final CharSequence snapshot = beforeSnapshot;
-        final int selStart = beforeSelStart;
-        final int selEnd = beforeSelEnd;
-        post(() -> {
-            revertPending = false;
-            if (snapshot == null) return;
-            internal = true;
-            setText(snapshot, BufferType.SPANNABLE);
-            int len = getText().length();
-            int a = Math.max(Math.min(inputStart, len), Math.min(selStart, len));
-            int b = Math.max(a, Math.min(selEnd, len));
-            try { setSelection(a, b); } catch (Exception ignored) {}
-            internal = false;
-            colorizeCurrent();
-        });
+        post(this::runRevert);
+    }
+
+    private void runRevert() {
+        if (!revertPending) return;
+        revertPending = false;
+        CharSequence snapshot = beforeSnapshot;
+        beforeSnapshot = null;
+        if (snapshot == null) return;
+        internal = true;
+        setText(snapshot, BufferType.SPANNABLE);
+        int len = getText().length();
+        inputStart = Math.min(beforeInputStart, len);
+        outputCursor = beforeOutputCursor < 0 ? -1
+                : Math.min(beforeOutputCursor, len);
+        int a = Math.max(inputStart, Math.min(beforeSelStart, len));
+        int b = Math.max(a, Math.min(beforeSelEnd, len));
+        try { setSelection(a, b); } catch (Exception ignored) {}
+        internal = false;
+        colorizeCurrent();
     }
 
     @Override

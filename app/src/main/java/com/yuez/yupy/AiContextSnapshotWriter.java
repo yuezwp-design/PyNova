@@ -64,6 +64,55 @@ final class AiContextSnapshotWriter {
         return cut > 0 ? s.substring(0, cut + 1) : s.substring(0, max);
     }
 
+    private static JSONObject pendingFields;
+    private static Context pendingCtx;
+    private static boolean pendingScheduled;
+    private static final java.util.concurrent.ExecutorService WRITER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "yupy-snapshot");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * Coalescing background merge for the console/terminal output
+     * path: merge() reads+parses+rewrites the whole snapshot
+     * (code field up to 1M chars) and was running on the UI
+     * thread every 800ms while output streamed. Fields from
+     * different owners accumulate into one pending document, so
+     * coalescing never drops another owner's keys.
+     */
+    static void mergeAsync(Context ctx, JSONObject fields) {
+        if (ctx == null || fields == null) return;
+        synchronized (AiContextSnapshotWriter.class) {
+            if (pendingFields == null) pendingFields = new JSONObject();
+            Iterator<String> keys = fields.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                try {
+                    pendingFields.put(key, fields.opt(key));
+                } catch (Exception ignored) {
+                }
+            }
+            pendingCtx = ctx.getApplicationContext();
+            if (pendingScheduled) return;
+            pendingScheduled = true;
+        }
+        WRITER.execute(() -> {
+            JSONObject drain;
+            Context drainCtx;
+            synchronized (AiContextSnapshotWriter.class) {
+                drain = pendingFields;
+                drainCtx = pendingCtx;
+                pendingFields = null;
+                pendingScheduled = false;
+            }
+            if (drain != null && drainCtx != null) {
+                merge(drainCtx, drain);
+            }
+        });
+    }
+
     /** Merge {@code fields} into ai_context.json, preserving other keys. */
     static void merge(Context ctx, JSONObject fields) {
         if (ctx == null || fields == null) return;

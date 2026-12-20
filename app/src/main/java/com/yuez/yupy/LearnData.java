@@ -38,7 +38,7 @@ public final class LearnData {
 
     public static final Chapter[] CHAPTERS = {
         new Chapter("第1章 Python概述", "认识 Python 与开发环境",
-            "Python 是一门语法简洁、用途广泛的编程语言，广泛用于数据分析、人工智能、Web 开发和自动化脚本。PyNova 内置 Python 3.12，写完点运行按钮就能看到结果，不需要另外安装环境。",
+            "Python 是一门语法简洁、用途广泛的编程语言，广泛用于数据分析、人工智能、Web 开发和自动化脚本。PyNova 内置 Python " + BuildConfig.PY_VERSION + "，写完点运行按钮就能看到结果，不需要另外安装环境。",
             new String[][]{
                 s("Python 能做什么",
                   "日常能碰到的很多系统背后都有 Python：网站后端、爬虫、数据报表、机器学习模型、运维脚本。它的特点是上手快、库丰富，同一件事往往几行代码就能完成，特别适合初学者建立编程思维。",
@@ -100,7 +100,7 @@ public final class LearnData {
                   "for i in range(1, 11):\n    if i == 3:\n        continue\n    if i == 7:\n        break\n    print(i)"),
             },
             new String[][]{
-                ex("第3章-猜数字.py", "import random\n\nanswer = random.randint(1, 100)\ncount = 0\nwhile True:\n    try:\n        guess = int(input('猜一个1-100的数：'))\n    except ValueError:\n        print('请输入数字')\n        continue\n    count += 1\n    if guess < answer:\n        print('太小了')\n    elif guess > answer:\n        print('太大了')\n    else:\n        print(f'猜对了，一共猜了{count}次')\n        break\n"),
+                ex("第3章-猜数字.py", "import random\n\nanswer = random.randint(1, 100)\ncount = 0\nwhile True:\n    try:\n        guess = int(input('猜一个1-100的数：'))\n    except EOFError:\n        print('已退出')\n        break\n    except ValueError:\n        print('请输入数字')\n        continue\n    count += 1\n    if guess < answer:\n        print('太小了')\n    elif guess > answer:\n        print('太大了')\n    else:\n        print(f'猜对了，一共猜了{count}次')\n        break\n"),
                 ex("第3章-九九乘法表.py", "for i in range(1, 10):\n    row = ''\n    for j in range(1, i + 1):\n        row += f'{j}x{i}={i * j}\\t'\n    print(row)\n"),
             },
             "1. 输出 1-100 里所有偶数的和。\n2. 判断一个数是不是素数。\n3. 用循环打印直角三角形星号图（5行）。",
@@ -123,7 +123,7 @@ public final class LearnData {
                   "price = 9.9\nprint(f'价格 {price:.2f} 元')\nprint(f'编号 {7:05d}')\nprint(f'完成率 {0.856:.1%}')"),
             },
             new String[][]{
-                ex("第4章-单词统计.py", "text = input('输入一句英文：')\nwords = text.split()\nprint('单词个数', len(words))\nprint('最长的单词', max(words, key=len))\nprint('全部大写', text.upper())\n"),
+                ex("第4章-单词统计.py", "text = input('输入一句英文：')\nwords = text.split()\nprint('单词个数', len(words))\nprint('最长的单词', max(words, key=len, default='（空）'))\nprint('全部大写', text.upper())\n"),
                 ex("第4章-回文判断.py", "s = input('输入一串字符：')\nif s == s[::-1]:\n    print('是回文')\nelse:\n    print('不是回文')\n"),
             },
             "1. 统计一句话里某个字母出现的次数。\n2. 把手机号中间四位替换成 ****。\n3. 输入姓名和成绩，用 f-string 对齐打印成表格行。",
@@ -146,7 +146,7 @@ public final class LearnData {
                   "squares = [x * x for x in range(10)]\nevens = [x for x in range(20) if x % 2 == 0]\nprint(squares)\nprint(evens)"),
             },
             new String[][]{
-                ex("第5章-成绩管理.py", "scores = []\nwhile True:\n    s = input('输入成绩（q结束）：')\n    if s == 'q':\n        break\n    try:\n        scores.append(float(s))\n    except ValueError:\n        print('不是数字，已跳过')\nif scores:\n    print('人数', len(scores))\n    print('最高', max(scores), '最低', min(scores))\n    print('平均', round(sum(scores) / len(scores), 1))\nelse:\n    print('没有输入成绩')\n"),
+                ex("第5章-成绩管理.py", "scores = []\nwhile True:\n    try:\n        s = input('输入成绩（q结束）：')\n        if s == 'q':\n            break\n        scores.append(float(s))\n    except EOFError:\n        print('已退出')\n        break\n    except ValueError:\n        print('不是数字，已跳过')\nif scores:\n    print('人数', len(scores))\n    print('最高', max(scores), '最低', min(scores))\n    print('平均', round(sum(scores) / len(scores), 1))\nelse:\n    print('没有输入成绩')\n"),
                 ex("第5章-词频统计.py", "text = 'apple banana apple orange banana apple'\ncount = {}\nfor word in text.split():\n    count[word] = count.get(word, 0) + 1\nprint(count)\n"),
             },
             "1. 找出列表中的最大值和它的下标。\n2. 用字典存 3 个同学的成绩，输出最高分同学。\n3. 用列表推导式生成 1-50 里能被3整除的数。",
@@ -215,7 +215,7 @@ public final class LearnData {
                   "rows = [['姓名', '成绩'], ['小明', '95'], ['小红', '88']]\nwith open('scores.csv', 'w', encoding='utf-8') as f:\n    for row in rows:\n        f.write(','.join(row) + '\\n')\nprint('已生成 scores.csv')"),
             },
             new String[][]{
-                ex("第8章-记事本.py", "while True:\n    text = input('写点什么（q退出）：')\n    if text == 'q':\n        break\n    with open('diary.txt', 'a', encoding='utf-8') as f:\n        f.write(text + '\\n')\nprint('已保存到 diary.txt')\n"),
+                ex("第8章-记事本.py", "while True:\n    try:\n        text = input('写点什么（q退出）：')\n    except EOFError:\n        print('已退出')\n        break\n    if text == 'q':\n        break\n    with open('diary.txt', 'a', encoding='utf-8') as f:\n        f.write(text + '\\n')\nprint('已保存到 diary.txt')\n"),
                 ex("第8章-统计行数.py", "name = input('文件名：')\ntry:\n    with open(name, encoding='utf-8') as f:\n        lines = f.readlines()\n    print('共', len(lines), '行')\nexcept FileNotFoundError:\n    print('文件不存在')\n"),
             },
             "1. 把 1-100 写入文件，每行一个数。\n2. 读取成绩文件，计算平均分。\n3. 列出当前目录所有 .py 文件。",
@@ -226,7 +226,7 @@ public final class LearnData {
             new String[][]{
                 s("try-except 基本结构",
                   "可能出错的代码放 try，except 写处理办法。可以按异常类型分别处理；else 是没出错时执行；finally 是无论如何都执行，常用来释放资源。",
-                  "try:\n    n = int(input('输入一个整数：'))\n    print(100 / n)\nexcept ValueError:\n    print('输入的不是整数')\nexcept ZeroDivisionError:\n    print('不能除以 0')"),
+                  "try:\n    n = int(input('输入一个整数：'))\n    print(100 / n)\nexcept EOFError:\n    print('已退出')\nexcept ValueError:\n    print('输入的不是整数')\nexcept ZeroDivisionError:\n    print('不能除以 0')"),
                 s("常见异常类型",
                   "ValueError 值不合法、TypeError 类型不对、IndexError 下标越界、KeyError 键不存在、FileNotFoundError 文件不存在、ZeroDivisionError 除零。先认识名字，看到报错就能定位。",
                   "data = {'a': 1}\nprint(data.get('b', '没有这个键'))\nnums = [1, 2]\nprint(nums[5] if len(nums) > 5 else '下标越界，先判断长度')"),
@@ -238,8 +238,8 @@ public final class LearnData {
                   ""),
             },
             new String[][]{
-                ex("第9章-安全输入.py", "def input_int(prompt):\n    while True:\n        try:\n            return int(input(prompt))\n        except ValueError:\n            print('请输入整数')\n\nage = input_int('年龄：')\nprint('年龄是', age)\n"),
-                ex("第9章-除法计算器.py", "while True:\n    expr = input('输入如 10/3（q退出）：')\n    if expr == 'q':\n        break\n    try:\n        a, b = expr.split('/')\n        print(float(a) / float(b))\n    except (ValueError, ZeroDivisionError) as e:\n        print('计算失败：', e)\n"),
+                ex("第9章-安全输入.py", "def input_int(prompt):\n    while True:\n        try:\n            return int(input(prompt))\n        except EOFError:\n            return None\n        except ValueError:\n            print('请输入整数')\n\nage = input_int('年龄：')\nprint('年龄是', age if age is not None else '未输入')\n"),
+                ex("第9章-除法计算器.py", "while True:\n    try:\n        expr = input('输入如 10/3（q退出）：')\n    except EOFError:\n        print('已退出')\n        break\n    if expr == 'q':\n        break\n    try:\n        a, b = expr.split('/')\n        print(float(a) / float(b))\n    except (ValueError, ZeroDivisionError) as e:\n        print('计算失败：', e)\n"),
             },
             "1. 输入成绩并判断范围，非法输入给出提示不崩溃。\n2. 读取不存在的文件并友好提示。\n3. 给第6章素数函数加上参数校验。",
             "进阶：traceback 模块记录完整堆栈；断言 assert；日志 logging 代替 print 调试。"),
@@ -258,7 +258,7 @@ public final class LearnData {
                   "# 假设同目录有 tools.py，里面定义了 add 函数\n# from tools import add\n# print(add(1, 2))\nprint('本文件直接运行时 __name__ =', __name__)"),
                 s("第三方包与 Pip",
                   "标准库之外的包用 Pip 安装，如 requests、numpy。PyNova 的 Pip 页默认清华源，纯 Python 包可直接装，numpy 等原生包已预置。装之前先在快速安装里看看有没有。",
-                  "import requests\n\nresp = requests.get('https://example.com', timeout=10)\nprint('状态码', resp.status_code)"),
+                  "import requests\n\ntry:\n    resp = requests.get('https://example.com', timeout=10)\n    print('状态码', resp.status_code)\nexcept Exception as e:\n    print('网络请求失败（没网或超时）：', e)"),
             },
             new String[][]{
                 ex("第10章-随机点名.py", "import random\n\nnames = ['小明', '小红', '小刚', '小丽', '小强']\nrandom.shuffle(names)\nprint('点名顺序：', names)\nprint('抽中：', random.choice(names))\n"),
@@ -326,16 +326,16 @@ public final class LearnData {
                   "两个对象坐标重合或相邻就算撞上。子弹和敌机同格：敌机消失、得分加一；敌机和玩家同格：游戏结束。图形版用矩形重叠判断，原理相同。",
                   "bullet = (5, 3)\nenemy = (5, 3)\nprint('撞上了' if bullet == enemy else '没撞上')"),
                 s("操作说明",
-                  "打开下面的完整示例运行：输入 a 左移、d 右移、空格或 f 发射、直接回车等待一回合、q 退出。敌机落到底部或撞上玩家扣命，三条命用完结束。",
+                  "打开下面的完整示例运行：输入 a 左移、d 右移、f 发射、直接回车等待一回合、q 退出。敌机落到底部或撞上玩家扣命，三条命用完结束。",
                   ""),
             },
             new String[][]{
                 ex("第13章-飞机大战.py",
-                   "import random\n\nW, H = 11, 10\n\nclass Obj:\n    def __init__(self, x, y):\n        self.x, self.y = x, y\n\nplayer = Obj(W // 2, H - 1)\nbullets, enemies = [], []\nscore, lives, turn = 0, 3, 0\n\ndef draw():\n    grid = [['.'] * W for _ in range(H)]\n    for e in enemies:\n        if 0 <= e.y < H:\n            grid[e.y][e.x] = 'V'\n    for b in bullets:\n        if 0 <= b.y < H:\n            grid[b.y][b.x] = '|'\n    grid[player.y][player.x] = 'A'\n    print('\\n'.join(''.join(row) for row in grid))\n    print(f'得分 {score}  生命 {lives}  回合 {turn}')\n\nprint('飞机大战：a左移 d右移 f发射 回车等待 q退出')\nwhile lives > 0:\n    turn += 1\n    if turn % 2 == 1:\n        enemies.append(Obj(random.randrange(W), 0))\n    draw()\n    cmd = input('操作：').strip().lower()\n    if cmd == 'q':\n        break\n    if cmd == 'a' and player.x > 0:\n        player.x -= 1\n    elif cmd == 'd' and player.x < W - 1:\n        player.x += 1\n    elif cmd in ('f', ' '):\n        bullets.append(Obj(player.x, player.y - 1))\n    for b in bullets:\n        b.y -= 1\n    for e in enemies:\n        e.y += 1\n    hit = [e for e in enemies if any(b.x == e.x and b.y == e.y for b in bullets)]\n    score += len(hit) * 10\n    enemies = [e for e in enemies if e not in hit]\n    bullets = [b for b in bullets if b.y >= 0]\n    crashed = [e for e in enemies if e.y >= H - 1]\n    if crashed:\n        lives -= len(crashed)\n        enemies = [e for e in enemies if e.y < H - 1]\n        print('敌机突破防线！')\nprint('游戏结束，最终得分', score)\n"),
-                ex("第13章-计分板.py", "scores = []\nwhile True:\n    name = input('玩家名（q结束）：')\n    if name == 'q':\n        break\n    try:\n        score = int(input('得分：'))\n    except ValueError:\n        print('得分要是数字，已跳过')\n        continue\n    scores.append((name, score))\nscores.sort(key=lambda s: s[1], reverse=True)\nfor i, (name, score) in enumerate(scores, 1):\n    print(i, name, score)\n"),
+                   "import random\n\nW, H = 11, 10\n\nclass Obj:\n    def __init__(self, x, y):\n        self.x, self.y = x, y\n\nplayer = Obj(W // 2, H - 1)\nbullets, enemies = [], []\nscore, lives, turn = 0, 3, 0\n\ndef draw():\n    grid = [['.'] * W for _ in range(H)]\n    for e in enemies:\n        if 0 <= e.y < H:\n            grid[e.y][e.x] = 'V'\n    for b in bullets:\n        if 0 <= b.y < H:\n            grid[b.y][b.x] = '|'\n    grid[player.y][player.x] = 'A'\n    print('\\n'.join(''.join(row) for row in grid))\n    print(f'得分 {score}  生命 {lives}  回合 {turn}')\n\nprint('飞机大战：a左移 d右移 f发射 回车等待 q退出')\nwhile lives > 0:\n    turn += 1\n    if turn % 2 == 1:\n        enemies.append(Obj(random.randrange(W), 0))\n    draw()\n    try:\n        cmd = input('操作：').strip().lower()\n    except EOFError:\n        print('已退出')\n        break\n    if cmd == 'q':\n        break\n    if cmd == 'a' and player.x > 0:\n        player.x -= 1\n    elif cmd == 'd' and player.x < W - 1:\n        player.x += 1\n    elif cmd in ('f', ' '):\n        bullets.append(Obj(player.x, player.y - 1))\n    for b in bullets:\n        b.y -= 1\n    for e in enemies:\n        e.y += 1\n    hit = [e for e in enemies if any(b.x == e.x and b.y == e.y for b in bullets)]\n    score += len(hit) * 10\n    enemies = [e for e in enemies if e not in hit]\n    bullets = [b for b in bullets if b.y >= 0]\n    crashed = [e for e in enemies if e.y >= H - 1]\n    if crashed:\n        lives -= len(crashed)\n        enemies = [e for e in enemies if e.y < H - 1]\n        print('敌机突破防线！')\nprint('游戏结束，最终得分', score)\n"),
+                ex("第13章-计分板.py", "scores = []\nwhile True:\n    try:\n        name = input('玩家名（q结束）：')\n        if name == 'q':\n            break\n        score = int(input('得分：'))\n    except EOFError:\n        print('已退出')\n        break\n    except ValueError:\n        print('得分要是数字，已跳过')\n        continue\n    scores.append((name, score))\nscores.sort(key=lambda s: s[1], reverse=True)\nfor i, (name, score) in enumerate(scores, 1):\n    print(i, name, score)\n"),
             },
             "1. 给游戏加难度：回合越多敌机生成越快。\n2. 玩家能上下移动（w/s）。\n3. 把最高分保存到文件，下次打开能看到。",
-            "进阶：图形版用 pygame，窗口、图片、音效、帧率控制；PyNova 暂不支持图形窗口，逻辑练熟后到电脑上迁移。"),
+            "进阶：PyNova 可用 pynova_gui 真窗口做图形布局（见示例页 GUI 布局）；电脑端图形版可用 pygame，窗口、图片、音效、帧率控制。"),
     };
 
     // ---------- v1.5.0 扩充：标签 / 更多小节 / 常见坑 / 参考答案 / 更多示例 ----------
@@ -441,7 +441,7 @@ public final class LearnData {
               "import sys\n\nprint('Python 版本', sys.version.split()[0])\nprint('搜索路径条数', len(sys.path))", "进阶"),
             s("虚拟环境与依赖",
               "电脑上做项目用 venv 给每个项目隔离依赖，pip freeze 导出清单。手机 PyNova 里包都装在应用私有目录，互不干扰。装包前先看 Pip 页快速安装有没有预置版本。",
-              "import sys\n\nprint('解释器路径', sys.executable)\nprint('平台', sys.platform)", "实战"),
+              "import sys\n\nprint('解释器路径', sys.executable or 'PyNova 内嵌解释器（无独立进程）')\nprint('平台', sys.platform)", "实战"),
         },
         {
             s("__str__ 与 __repr__",

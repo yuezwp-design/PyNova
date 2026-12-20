@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /** 学习：章节列表（搜索 + 标签栏 + 进度）+ 章节页（标签栏定位 +
@@ -70,7 +71,7 @@ public class LearnActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         content.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 28));
-        scroll.addView(content);
+        scroll.addView(Ui.centered(this, content, 760));
         return scroll;
     }
 
@@ -110,7 +111,7 @@ public class LearnActivity extends Activity {
             TextView c = tagCapsule(tag);
             LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            p.rightMargin = Ui.dp(this, 6);
+            p.setMarginEnd(Ui.dp(this, 6));
             row.addView(c, p);
         }
         return row;
@@ -123,13 +124,13 @@ public class LearnActivity extends Activity {
         Ui.hFade(hs);
         hs.setBackgroundColor(Ui.CARD);
         LinearLayout bar = Ui.row(this);
-        bar.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        bar.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         for (int i = 0; i < labels.size(); i++) {
             final String value = values.get(i);
             TextView chip = Ui.chip(this, labels.get(i), value.equals(active));
             LinearLayout.LayoutParams cp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            cp.rightMargin = Ui.dp(this, 8);
+            cp.setMarginEnd(Ui.dp(this, 8));
             chip.setOnClickListener(v -> onPick.accept(value));
             bar.addView(chip, cp);
         }
@@ -138,30 +139,38 @@ public class LearnActivity extends Activity {
     }
 
     private int firstUndone() {
+        return firstUndone(doneSet());
+    }
+
+    private int firstUndone(Set<String> done) {
         for (int i = 0; i < LearnData.CHAPTERS.length; i++) {
-            if (!isDone(i)) return i;
+            if (!done.contains(String.valueOf(i))) return i;
         }
         return -1;
     }
 
-    private boolean matches(int i) {
-        if ("未学".equals(filter) && isDone(i)) return false;
-        if ("已学".equals(filter) && !isDone(i)) return false;
+    private static String lower(String s) {
+        return s == null ? "" : s.toLowerCase(Locale.ROOT);
+    }
+
+    private boolean matches(int i, Set<String> done, String q) {
+        boolean learned = done.contains(String.valueOf(i));
+        if ("未学".equals(filter) && learned) return false;
+        if ("已学".equals(filter) && !learned) return false;
         if (!"全部".equals(filter) && !"未学".equals(filter) && !"已学".equals(filter)) {
             boolean hit = false;
             for (String t : LearnData.TAGS[i]) if (t.equals(filter)) hit = true;
             if (!hit) return false;
         }
-        String q = query.trim().toLowerCase();
         if (q.isEmpty()) return true;
         LearnData.Chapter ch = LearnData.CHAPTERS[i];
-        if (ch.title.toLowerCase().contains(q) || ch.sub.toLowerCase().contains(q)
-                || ch.intro.toLowerCase().contains(q)) return true;
+        if (lower(ch.title).contains(q) || lower(ch.sub).contains(q)
+                || lower(ch.intro).contains(q)) return true;
         for (String[] sec : ch.sections) {
-            if (sec[0].toLowerCase().contains(q)) return true;
+            if (lower(sec[0]).contains(q)) return true;
         }
         for (String[] sec : LearnData.EXTRA_SECTIONS[i]) {
-            if (sec[0].toLowerCase().contains(q)) return true;
+            if (lower(sec[0]).contains(q)) return true;
         }
         return false;
     }
@@ -190,11 +199,6 @@ public class LearnActivity extends Activity {
         ImageView dotsBtn = Ui.iconBtn(this, R.drawable.ic_dots, "更多");
         dotsBtn.setOnClickListener(v -> {
             List<Ui.MenuItem> items = new ArrayList<>();
-            if (next >= 0) {
-                items.add(new Ui.MenuItem(R.drawable.ic_play,
-                        "继续学习第 " + (next + 1) + " 章",
-                        LearnData.CHAPTERS[next].title, () -> showChapter(next)));
-            }
             items.add(new Ui.MenuItem(R.drawable.ic_refresh, "重置学习进度",
                     "清空全部已学标记", () -> Ui.showDialog(this, "重置学习进度",
                             "确定清空全部 " + done + " 章的已学标记？", "重置", true, () -> {
@@ -211,7 +215,7 @@ public class LearnActivity extends Activity {
         if (searchOpen) {
             LinearLayout searchRow = Ui.row(this);
             searchRow.setBackgroundColor(Ui.CARD);
-            searchRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 8), Ui.dp(this, 8));
+            searchRow.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 8), Ui.dp(this, 8));
             EditText input = Ui.input(this, "搜索章节、知识点，如：循环", query);
             input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
             searchRow.addView(input, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -280,9 +284,10 @@ public class LearnActivity extends Activity {
         if (chapterListHost == null) return;
         LinearLayout list = chapterListHost;
         list.removeAllViews();
-        int done = doneSet().size();
+        Set<String> doneSet = doneSet();
+        int done = doneSet.size();
         int total = LearnData.CHAPTERS.length;
-        int next = firstUndone();
+        int next = firstUndone(doneSet);
 
         // Flat progress section with a hairline underneath.
         LinearLayout progress = Ui.col(this);
@@ -329,10 +334,11 @@ public class LearnActivity extends Activity {
         list.addView(progress, pp);
 
         int shown = 0;
+        String q = lower(query.trim());
         for (int i = 0; i < total; i++) {
-            if (!matches(i)) continue;
+            if (!matches(i, doneSet, q)) continue;
             shown++;
-            list.addView(chapterRow(i));
+            list.addView(chapterRow(i, doneSet.contains(String.valueOf(i))));
         }
         if (shown == 0) {
             list.addView(Ui.emptyState(this, R.drawable.ic_book,
@@ -350,9 +356,8 @@ public class LearnActivity extends Activity {
         Ui.enterChildren(list, 14);
     }
 
-    private View chapterRow(int idx) {
+    private View chapterRow(int idx, boolean done) {
         LearnData.Chapter ch = LearnData.CHAPTERS[idx];
-        boolean done = isDone(idx);
         LinearLayout row = Ui.row(this);
         row.setBackground(Ui.flatBg(this));
         Ui.addRipple(row, 0);
@@ -413,8 +418,8 @@ public class LearnActivity extends Activity {
         box.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
-        TextView tv = Ui.text(this, code, 13, Ui.TEXT, false);
-        tv.setTypeface(Typeface.MONOSPACE);
+        TextView tv = Ui.rawText(this, code, 13, Ui.TEXT, false);
+        tv.setTypeface(Ui.typeface(this, true, false));
         tv.setLineSpacing(0, 1.4f);
         tv.setTextIsSelectable(true);
         hs.addView(tv);
@@ -546,7 +551,7 @@ public class LearnActivity extends Activity {
         Ui.hFade(hs);
         hs.setBackgroundColor(Ui.CARD);
         LinearLayout tabRow = Ui.row(this);
-        tabRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        tabRow.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         tabViews.clear();
         anchors.clear();
         activeTab = 0;
@@ -555,7 +560,7 @@ public class LearnActivity extends Activity {
             TextView chip = Ui.chip(this, tabNames[i], i == 0);
             LinearLayout.LayoutParams cp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            cp.rightMargin = Ui.dp(this, 8);
+            cp.setMarginEnd(Ui.dp(this, 8));
             chip.setOnClickListener(v -> scrollToTab(tab));
             tabViews.add(chip);
             tabRow.addView(chip, cp);

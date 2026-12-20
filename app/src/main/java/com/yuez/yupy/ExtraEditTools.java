@@ -599,6 +599,9 @@ public final class ExtraEditTools {
             throw new Fail("bad_path", "无法解析路径：" + raw);
         }
         String path = canon.getPath();
+        if (Io.isAppPrivateData(ctx, canon)) {
+            throw new Fail("dangerous_path", "拒绝访问 App 私有数据（会话/备份/草稿/凭据）：" + path);
+        }
         if (isSystemPath(path)) {
             throw new Fail("dangerous_path", "拒绝操作系统目录：" + path);
         }
@@ -615,6 +618,14 @@ public final class ExtraEditTools {
             }
             if (isUnder(path, filesDir + "/ai_backups")) {
                 throw new Fail("dangerous_path", "不能直接改备份目录：" + path);
+            }
+            // filesDir holds site-packages (.pth persistence),
+            // conversations, drafts and state: AI file writes
+            // there bypass terminal gating. Only projects/.
+            if (inFiles && !inProject
+                    && !isUnder(path, filesDir + "/projects")) {
+                throw new Fail("dangerous_path",
+                        "不能直接改 App 内部目录（仅项目目录可写）：" + path);
             }
             String name = canon.getName();
             if (filesDir.equals(canonPath(canon.getParentFile() == null
@@ -659,8 +670,12 @@ public final class ExtraEditTools {
         if (isSystemPath(path)) {
             throw new Fail("dangerous_path", "拒绝读系统目录：" + path);
         }
-        if ((path.startsWith("/data/data/") || path.startsWith("/data/user/"))
-                && !isUnder(path, appDirPath(ctx))) {
+        if (isUnder(path, appDirPath(ctx))) {
+            // Own private dir holds provider keys / MCP auth in
+            // shared_prefs; external reads must never reach it.
+            throw new Fail("dangerous_path", "拒绝读 App 私有目录：" + path);
+        }
+        if (path.startsWith("/data/data/") || path.startsWith("/data/user/")) {
             throw new Fail("dangerous_path", "拒绝读其他应用的私有数据：" + path);
         }
         return canon;
@@ -1694,8 +1709,8 @@ public final class ExtraEditTools {
         o.put("length", toRead);
         o.put("totalSize", total);
         o.put("truncated", offset + toRead < total);
-        o.put("base64", base64);
-        if (image && offset == 0) {
+        if (!(image && offset == 0 && toRead >= total)) o.put("base64", base64);
+        if (image && offset == 0 && toRead >= total) {
             JSONObject img = new JSONObject();
             img.put("name", file.getName());
             img.put("mime", mime);
@@ -1790,7 +1805,7 @@ public final class ExtraEditTools {
         File[] kids = dir.listFiles();
         if (kids == null) return;
         for (File kid : kids) {
-            if (kid.isDirectory()) {
+            if (kid.isDirectory() && !Io.isSymlink(kid)) {
                 if (!skipDirName(kid.getName())) collectFiles(kid, out, exclude);
             } else if (kid.isFile()) {
                 if (exclude != null
@@ -2048,7 +2063,7 @@ public final class ExtraEditTools {
         if (kids == null) return;
         for (File kid : kids) {
             if (out.size() >= cap) return;
-            if (kid.isDirectory()) {
+            if (kid.isDirectory() && !Io.isSymlink(kid)) {
                 if (!skipDirName(kid.getName())) collectForSearch(kid, out, cap);
             } else if (kid.isFile()) {
                 out.add(kid);

@@ -55,7 +55,7 @@ public class AiGenerationService extends Service {
                     getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null && Build.VERSION.SDK_INT >= 26) {
                 manager.createNotificationChannel(new NotificationChannel(
-                        CHANNEL, "AI 生成", NotificationManager.IMPORTANCE_LOW));
+                        CHANNEL, I18n.t(this, "AI 生成"), NotificationManager.IMPORTANCE_LOW));
             }
             Intent open = new Intent(this, AiActivity.class);
             open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
@@ -69,8 +69,8 @@ public class AiGenerationService extends Service {
                     : new Notification.Builder(this);
             Notification notification = builder
                     .setSmallIcon(R.drawable.ic_sparkle)
-                    .setContentTitle("AI 正在生成")
-                    .setContentText("跳页检查中，执行完自动回到 AI 对话")
+                    .setContentTitle(I18n.t(this, "AI 正在生成"))
+                    .setContentText(I18n.t(this, "跳页检查中，执行完自动回到 AI 对话"))
                     .setContentIntent(pending)
                     .setOngoing(true)
                     .build();

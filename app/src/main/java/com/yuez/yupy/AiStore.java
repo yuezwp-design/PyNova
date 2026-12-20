@@ -47,7 +47,10 @@ public final class AiStore {
         public boolean capChat = true;
         public boolean capVision = false;
         public boolean capTools = true;
-        public boolean capReasoning = false;
+        // Reasoning defaults ON (Yue): unset models think and
+        // stream reasoning live; an explicitly stored false
+        // (user switched it off) is respected on parse below.
+        public boolean capReasoning = true;
         public int contextLength = 1000000;
         /** Provider rewrite: base URL override for this model only. */
         public String baseUrlOverride = "";
@@ -146,13 +149,15 @@ public final class AiStore {
         c.outputModalities.add("text");
         if (m.contains("embedding") || m.contains("embed-")) {
             c.type = "embedding"; c.capChat = false; c.capTools = false;
+            c.capReasoning = false;
         } else if (m.contains("dall-e") || m.contains("image")
                 || m.contains("flux") || m.contains("stable-diffusion")) {
             c.type = "image"; c.capChat = false; c.capTools = false;
+            c.capReasoning = false;
             c.outputModalities.clear(); c.outputModalities.add("image");
         } else if (m.contains("whisper") || m.contains("tts")
                 || m.contains("speech") || m.contains("audio")) {
-            c.capTools = false;
+            c.capTools = false; c.capReasoning = false;
         }
         if (m.contains("vision") || m.contains("-vl") || m.contains("vl-")
                 || m.contains("gpt-4o") || m.contains("gpt-4.1")
@@ -248,12 +253,38 @@ public final class AiStore {
     public static final String CAT_APP = "app";
     /** Read-only tools: always allowed, never gated. */
     public static final String CAT_READ = "read";
+    /**
+     * Sensitive reads (external files, clipboard, history, fetch_url,
+     * secret-looking paths): gated like writes. Readonly refuses,
+     * ask confirms, full allows. Prompt injection in a project file
+     * or web page must not silently exfiltrate these in readonly mode.
+     */
+    public static final String CAT_SENSITIVE = "sensitive";
 
     public static final String[] PERM_CATEGORIES =
-            {CAT_FILE, CAT_TERMINAL, CAT_PIP, CAT_SETTINGS};
+            {CAT_FILE, CAT_TERMINAL, CAT_PIP, CAT_SETTINGS, CAT_SENSITIVE};
 
     private static final int MAX_TOOL_LOG = 100;
 
+    // One process-wide lock: caches below are static, so instance
+    // monitors would NOT exclude other AiStore instances (chat page,
+    // settings, MCP tools each build their own). Every public
+    // read-modify-write runs under LOCK; it is reentrant for nested
+    // calls. The one exception is the first full conversation parse:
+    // file IO + JSON parsing run OUTSIDE LOCK (see conversations()),
+    // because holding LOCK for the whole history scan blocked every
+    // other AiStore operation. LOCK is taken only to snapshot the
+    // inputs, to record writes that land during the parse in the
+    // pending channel below, and to merge + install the result.
+    // No internal caller may hold LOCK while joining that parse:
+    // becoming the loader would re-trap the parse inside the
+    // caller's lock, and waiting would break its critical section.
+    private static final Object LOCK = new Object();
+    // Serializes replaceProviderModels end-to-end (its conversation
+    // phase joins the parse outside LOCK). Nothing else takes it,
+    // and it is never held while acquiring LOCK in the opposite
+    // order elsewhere, so it cannot deadlock with LOCK.
+    private static final Object REPLACE_MODELS_LOCK = new Object();
     private final Context ctx;
     private final SharedPreferences sp;
 
@@ -264,14 +295,129 @@ public final class AiStore {
     // serve copies, persist conversations off the UI thread.
     private static List<Provider> providerCache;
     private static List<Conversation> conversationCache;
+    // Same parse-once treatment for the smaller lists: assistants /
+    // MCP servers / extensions used to re-parse their whole JSON
+    // string on EVERY call (currentAssistantId alone parsed twice,
+    // extensionPrompt three times per send). Caches hold stored
+    // order; callers always receive deep copies, and every write*
+    // refreshes the cache with copies of what it persisted, so
+    // unsaved caller edits never pollute the cache. All guarded
+    // by LOCK like the caches above.
+    private static List<Assistant> assistantCache;
+    private static List<McpServer> mcpCache;
+    private static final java.util.Map<String, List<ExtensionItem>>
+            extensionCache = new java.util.HashMap<>();
+    // Single-conversation direct reads (AI page entry) before the
+    // full history scan: identity is preserved by reusing these
+    // objects when conversations() later parses everything.
+    private static final java.util.Map<String, Conversation>
+            directConversationCache = new java.util.HashMap<>();
+    // First-load state, all guarded by LOCK. While conversationCache
+    // is null exactly one thread (the loader, generation
+    // convLoadGen) parses outside LOCK; other conversations()
+    // callers wait on LOCK (wait releases it) and writers record
+    // ordered pending ops instead of blocking or forcing a second
+    // parse. Install replays the ops in record order over the
+    // parsed list, so a save/delete/rename/delete-all that landed
+    // mid-parse is never overwritten by the older disk snapshot.
+    // If the loader fails, ops stay queued for the next attempt.
+    private static boolean convLoading;
+    private static long convLoadGen;
+    private static boolean convLoadQueued;
+    private static final List<PendingConvOp> pendingConvOps =
+            new ArrayList<>();
+
+    /** One conversation write recorded while the first full parse
+     *  is still running (or not yet started). Replayed in order at
+     *  install; SAVE keeps the caller's exact object (identity). */
+    private static final class PendingConvOp {
+        static final int SAVE = 1;
+        static final int DELETE = 2;
+        static final int RENAME = 3;
+        static final int DELETE_ALL_EXCEPT = 4;
+        final int type;
+        final Conversation conv; // SAVE only
+        final String id; // DELETE/RENAME target, DELETE_ALL keep id
+        final String title; // RENAME only
+        final boolean manual; // RENAME only
+        final boolean auto; // RENAME only
+        int removedCount; // DELETE_ALL_EXCEPT, filled at replay
+
+        private PendingConvOp(int type, Conversation conv, String id,
+                              String title, boolean manual,
+                              boolean auto) {
+            this.type = type;
+            this.conv = conv;
+            this.id = id;
+            this.title = title;
+            this.manual = manual;
+            this.auto = auto;
+        }
+
+        static PendingConvOp save(Conversation c) {
+            return new PendingConvOp(SAVE, c, c.id, null, false, false);
+        }
+
+        static PendingConvOp delete(String id) {
+            return new PendingConvOp(DELETE, null, id, null, false, false);
+        }
+
+        static PendingConvOp rename(String id, String title,
+                                    boolean manual, boolean auto) {
+            return new PendingConvOp(RENAME, null, id, title, manual, auto);
+        }
+
+        static PendingConvOp deleteAllExcept(String keepId) {
+            return new PendingConvOp(DELETE_ALL_EXCEPT, null, keepId,
+                    null, false, false);
+        }
+    }
     private static final java.util.concurrent.ExecutorService PERSIST =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "yupy-ai-persist");
                 t.setDaemon(true);
                 return t;
             });
+    // Debounce for pending single-file saves: a burst of saves
+    // for the same id while the first parse is still running
+    // (streaming partial saves) collapses to ONE file write of
+    // the latest snapshot, 250ms after the last save. Guarded by
+    // LOCK; the timer thread only claims the entry and enqueues
+    // the write on PERSIST, so callers never block and FIFO
+    // order against pending deletes is preserved.
+    private static final long PENDING_SAVE_DEBOUNCE_MS = 250;
+    private static final java.util.Map<String, PendingSavePersist>
+            pendingSavePersists = new java.util.HashMap<>();
+    private static long pendingSaveSeq;
+    private static final java.util.concurrent.ScheduledExecutorService
+            PENDING_SAVE_TIMER =
+            java.util.concurrent.Executors
+                    .newSingleThreadScheduledExecutor(r -> {
+                        Thread t = new Thread(r,
+                                "yupy-ai-persist-timer");
+                        t.setDaemon(true);
+                        return t;
+                    });
+
+    /** Latest not-yet-written pending save for one id. */
+    private static final class PendingSavePersist {
+        final long seq;
+        final Conversation snapshot;
+        final java.io.File dir;
+        java.util.concurrent.ScheduledFuture<?> future;
+
+        PendingSavePersist(long seq, Conversation snapshot,
+                           java.io.File dir) {
+            this.seq = seq;
+            this.snapshot = snapshot;
+            this.dir = dir;
+        }
+    }
     private static volatile boolean convPersistPending;
+    private static volatile long convPersistGen;
+    private static volatile long convPersistDoneGen;
     private static volatile List<Conversation> convPersistSnapshot;
+    private static volatile java.util.Set<String> convPersistLiveIds;
     private static SharedPreferences convPersistSp;
     // Conversations live one file per conversation under
     // filesDir/ai_conversations (streamed write, fingerprint skip),
@@ -287,15 +433,28 @@ public final class AiStore {
     private static final java.util.Set<String> convPersistedIds =
             new java.util.HashSet<>();
     private static volatile boolean convLegacyPending;
+    private static volatile boolean selfCheckPurged;
 
     public AiStore(Context c) {
         ctx = c.getApplicationContext();
         sp = ctx.getSharedPreferences("yupy", Context.MODE_PRIVATE);
-        synchronized (AiStore.class) {
+        boolean claimPurge;
+        synchronized (LOCK) {
             seedIfNeeded();
             migrateLegacyIfNeeded();
-            if (!BuildConfig.DEV_TOOLS) purgeSelfCheckData();
+            // Purge once per process: marker scan reads every
+            // conversation file, repeating it per AiStore
+            // construction (AI entry, tools) wasted IO. Claim it
+            // under LOCK, run it after releasing LOCK: the scan
+            // and any full parse it triggers must not block other
+            // AiStore operations. Read paths filter self-check
+            // data in the client edition meanwhile (assistants /
+            // extensions / conversation install), so a concurrent
+            // reader cannot observe it before the purge lands.
+            claimPurge = !BuildConfig.DEV_TOOLS && !selfCheckPurged;
+            if (claimPurge) selfCheckPurged = true;
         }
+        if (claimPurge) purgeSelfCheckData();
     }
 
     // ---------- seeding & migration ----------
@@ -315,10 +474,16 @@ public final class AiStore {
 
         List<Assistant> assistants = new ArrayList<>();
         assistants.add(builtinAssistant("coder", "Coder 代码助手",
-                "你是 PyNova 里的 Python 编程专家。用户在手机上写 Python，环境是 Python 3.12"
-                        + "（Chaquopy，arm64），可用 pip 安装纯 Python 包，numpy、pillow、"
+                "你是 PyNova 里的 Python 编程专家。用户在手机上写 Python，环境是 Python "
+                        + BuildConfig.PY_VERSION + "（Chaquopy，" + BuildConfig.APP_ABI + "），可用 pip 安装纯 Python 包，numpy、pillow、"
                         + "matplotlib、requests 等已预装。回答用简体中文，先给结论再给代码；"
-                        + "代码要完整可运行、简洁，并指出常见坑。需要看当前文件、项目结构或"
+                        + "代码要完整可运行、简洁，并指出常见坑。"
+                        + "PyNova 没有 Tkinter/pygame/Kivy 图形窗口运行时，"
+                        + "不要写这些跑不了的 GUI 代码；用户要可视化/布局时默认用 "
+                        + "matplotlib（Agg）画好 savefig 成 PNG、生成 layout.html，"
+                        + "或用内置 pynova_gui 真窗口（Window/label/button/rect/circle/show）"
+                        + "让用户在编辑器菜单「布局预览」里看，并说明这一点。"
+                        + "需要看当前文件、项目结构或"
                         + "控制台输出时，先调用提供的工具获取，不要凭空猜测；用户让改代码时"
                         + "直接调用 propose_edit 修改，不要口头问「要不要我改」，权限确认由"
                         + " App 弹权限窗口处理。"));
@@ -349,33 +514,109 @@ public final class AiStore {
      * self-check conversations, and quick/inject/world/skills
      * shortcuts mentioning self_check/自检. Dev keeps everything.
      */
-    private synchronized void purgeSelfCheckData() {
+    private void purgeSelfCheckData() {
         try {
-            List<Assistant> assistants = assistants();
-            int before = assistants.size();
-            assistants.removeIf(a -> SelfCheck.ASSISTANT_ID.equals(a.id)
-                    || SelfCheck.ASSISTANT_NAME.equals(a.name));
-            if (assistants.size() != before) writeAssistants(assistants);
-            if (SelfCheck.ASSISTANT_ID.equals(
-                    sp.getString(K_CURRENT_ASSISTANT, ""))) {
-                setCurrentAssistantId(assistants.isEmpty()
-                        ? "" : assistants.get(0).id);
+            synchronized (LOCK) {
+                // Read paths already filter self-check in the
+                // client edition; purge the stored copies too, so
+                // operate on the caches directly (the filtered
+                // lists assistants()/extensions() return would
+                // make this a no-op).
+                assistants(); // populate cache
+                if (assistantCache != null) {
+                    int before = assistantCache.size();
+                    assistantCache.removeIf(a ->
+                            SelfCheck.ASSISTANT_ID.equals(a.id)
+                                    || SelfCheck.ASSISTANT_NAME.equals(a.name));
+                    if (assistantCache.size() != before) {
+                        writeAssistants(new ArrayList<>(assistantCache));
+                    }
+                }
+                if (SelfCheck.ASSISTANT_ID.equals(
+                        sp.getString(K_CURRENT_ASSISTANT, ""))) {
+                    List<Assistant> visible = assistants();
+                    setCurrentAssistantId(visible.isEmpty()
+                            ? "" : visible.get(0).id);
+                }
+                for (String kind : new String[]{EXT_QUICK, EXT_INJECT,
+                        EXT_WORLD, EXT_SKILLS}) {
+                    extensions(kind); // populate cache
+                    List<ExtensionItem> cached =
+                            extensionCache.get(extKey(kind));
+                    if (cached == null) continue;
+                    int n = cached.size();
+                    cached.removeIf(item -> isSelfCheckText(item.name)
+                            || isSelfCheckText(item.content));
+                    if (cached.size() != n) {
+                        writeExtensions(kind, new ArrayList<>(cached));
+                    }
+                }
             }
-            for (String kind : new String[]{EXT_QUICK, EXT_INJECT,
-                    EXT_WORLD, EXT_SKILLS}) {
-                List<ExtensionItem> items = extensions(kind);
-                int n = items.size();
-                items.removeIf(item -> isSelfCheckText(item.name)
-                        || isSelfCheckText(item.content));
-                if (items.size() != n) writeExtensions(kind, items);
+            // Fast path: only full-parse history when a raw
+            // marker scan finds self-check data. Parsing every
+            // conversation (base64 images included) on every
+            // AiStore construction defeated conversation(id)'s
+            // single-file fast path and slowed AI entry/tools.
+            // Scan + parse run outside LOCK; the removal itself
+            // re-checks the installed cache under LOCK (install
+            // already filters self-check conversations in the
+            // client edition, so this mainly persists the file
+            // deletion / legacy-key cleanup).
+            if (hasSelfCheckConversationMarker()) {
+                conversations();
+                synchronized (LOCK) {
+                    if (conversationCache != null) {
+                        List<Conversation> convs =
+                                new ArrayList<>(conversationCache);
+                        convs.removeIf(c -> SelfCheck.ASSISTANT_ID.equals(
+                                c.assistantId));
+                        // Write even when install already filtered
+                        // them out: live-ids reconciliation is what
+                        // deletes their files.
+                        writeConversations(convs);
+                    }
+                }
             }
-            List<Conversation> convs = conversations();
-            int n = convs.size();
-            convs.removeIf(c -> SelfCheck.ASSISTANT_ID.equals(
-                    c.assistantId));
-            if (convs.size() != n) writeConversations(convs);
         } catch (Exception ignored) {
         }
+    }
+
+    /** Raw byte scan for the self-check assistant id in
+     *  conversation files / legacy string, without JSON parsing. */
+    private boolean hasSelfCheckConversationMarker() {
+        String marker = "\"" + SelfCheck.ASSISTANT_ID + "\"";
+        try {
+            String legacy = sp.getString(K_CONVERSATIONS, null);
+            if (legacy != null && legacy.contains(marker)) return true;
+            java.io.File[] files = convDir().listFiles(
+                    (d, name) -> name.endsWith(".json"));
+            if (files == null) return false;
+            byte[] needle = marker.getBytes(StandardCharsets.UTF_8);
+            byte[] buf = new byte[64 * 1024];
+            for (java.io.File f : files) {
+                try (java.io.FileInputStream in =
+                             new java.io.FileInputStream(f)) {
+                    int carry = 0;
+                    int n;
+                    while ((n = in.read(buf, carry,
+                            buf.length - carry)) > 0) {
+                        int total = carry + n;
+                        outer:
+                        for (int i = 0; i + needle.length <= total; i++) {
+                            for (int j = 0; j < needle.length; j++) {
+                                if (buf[i + j] != needle[j]) continue outer;
+                            }
+                            return true;
+                        }
+                        carry = Math.min(needle.length - 1, total);
+                        System.arraycopy(buf, total - carry, buf, 0, carry);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     private static boolean isSelfCheckText(String text) {
@@ -465,26 +706,28 @@ public final class AiStore {
      * default) first in stored order, untouched presets below.
      * New providers are stored at index 0, so the newest sits on top.
      */
-    public synchronized List<Provider> providers() {
-        if (providerCache == null) {
-            List<Provider> parsed = new ArrayList<>();
-            try {
-                JSONArray a = new JSONArray(sp.getString(K_PROVIDERS, "[]"));
-                for (int i = 0; i < a.length(); i++) {
-                    parsed.add(providerFromJson(a.getJSONObject(i)));
+    public List<Provider> providers() {
+        synchronized (LOCK) {
+            if (providerCache == null) {
+                List<Provider> parsed = new ArrayList<>();
+                try {
+                    JSONArray a = new JSONArray(sp.getString(K_PROVIDERS, "[]"));
+                    for (int i = 0; i < a.length(); i++) {
+                        parsed.add(providerFromJson(a.getJSONObject(i)));
+                    }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
+                providerCache = parsed;
             }
-            providerCache = parsed;
+            // Deep copies: callers edit provider objects before saving,
+            // and unsaved edits must not pollute the cache.
+            List<Provider> out = new ArrayList<>(providerCache.size());
+            for (Provider p : providerCache) out.add(copyProvider(p));
+            String defId = defaultProviderId();
+            out.sort((x, y) -> Integer.compare(
+                    providerRank(x, defId), providerRank(y, defId)));
+            return out;
         }
-        // Deep copies: callers edit provider objects before saving,
-        // and unsaved edits must not pollute the cache.
-        List<Provider> out = new ArrayList<>(providerCache.size());
-        for (Provider p : providerCache) out.add(copyProvider(p));
-        String defId = defaultProviderId();
-        out.sort((x, y) -> Integer.compare(
-                providerRank(x, defId), providerRank(y, defId)));
-        return out;
     }
 
     private static Provider copyProvider(Provider p) {
@@ -518,10 +761,12 @@ public final class AiStore {
         return 1;
     }
 
-    public synchronized Provider provider(String id) {
-        if (id == null) return null;
-        for (Provider p : providers()) if (id.equals(p.id)) return p;
-        return null;
+    public Provider provider(String id) {
+        synchronized (LOCK) {
+            if (id == null) return null;
+            for (Provider p : providers()) if (id.equals(p.id)) return p;
+            return null;
+        }
     }
 
     /**
@@ -529,30 +774,36 @@ public final class AiStore {
      * "" clears it, anything else replaces it (stored encrypted).
      * A null/empty provider id is assigned a fresh UUID in place.
      */
-    public synchronized void saveProvider(Provider p, String apiKeyOrNull) {
-        if (p == null) return;
-        normalizeProvider(p);
-        List<Provider> list = providers();
-        boolean replaced = false;
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id.equals(p.id)) {
-                list.set(i, p);
-                replaced = true;
-                break;
+    /** Returns false only when a non-empty key failed to encrypt/store. */
+    public boolean saveProvider(Provider p, String apiKeyOrNull) {
+        synchronized (LOCK) {
+            if (p == null) return true;
+            normalizeProvider(p);
+            List<Provider> list = providers();
+            boolean replaced = false;
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).id.equals(p.id)) {
+                    list.set(i, p);
+                    replaced = true;
+                    break;
+                }
             }
+            if (!replaced) list.add(0, p); // newest provider on top
+            writeProviders(list);
+            return apiKeyOrNull == null
+                    || saveApiKey(p.id, apiKeyOrNull.trim());
         }
-        if (!replaced) list.add(0, p); // newest provider on top
-        writeProviders(list);
-        if (apiKeyOrNull != null) saveApiKey(p.id, apiKeyOrNull.trim());
     }
 
-    public synchronized void deleteProvider(String id) {
-        if (id == null) return;
-        List<Provider> list = providers();
-        list.removeIf(p -> id.equals(p.id));
-        writeProviders(list);
-        sp.edit().remove(K_KEY_PREFIX + id).apply();
-        if (id.equals(defaultProviderId())) setDefault("", "");
+    public void deleteProvider(String id) {
+        synchronized (LOCK) {
+            if (id == null) return;
+            List<Provider> list = providers();
+            list.removeIf(p -> id.equals(p.id));
+            writeProviders(list);
+            sp.edit().remove(K_KEY_PREFIX + id).apply();
+            if (id.equals(defaultProviderId())) setDefault("", "");
+        }
     }
 
     /**
@@ -568,97 +819,130 @@ public final class AiStore {
      * available one. Callers must only invoke this after a
      * successful fetch, so a failed request never wipes the list.
      */
-    public synchronized ModelReplaceResult replaceProviderModels(
+    public ModelReplaceResult replaceProviderModels(
             String providerId, List<String> fetchedModels) {
-        ModelReplaceResult result = new ModelReplaceResult();
-        java.util.LinkedHashSet<String> cleanSet =
-                new java.util.LinkedHashSet<>();
-        if (fetchedModels != null) {
-            for (String m : fetchedModels) {
-                if (m == null) continue;
-                String t = m.trim();
-                if (!t.isEmpty()) cleanSet.add(t);
-            }
-        }
-        List<String> clean = new ArrayList<>(cleanSet);
-        result.total = clean.size();
-        if (providerId == null || providerId.isEmpty()) return result;
-        List<Provider> list = providers();
-        Provider target = null;
-        for (Provider p : list) {
-            if (providerId.equals(p.id)) { target = p; break; }
-        }
-        if (target == null) return result;
-        if (target.modelConfigs == null) {
-            target.modelConfigs = new java.util.LinkedHashMap<>();
-        }
-        // Preserve user-edited models (stored config) that the
-        // gateway did not return this time, settings included.
-        if (target.models != null) {
-            for (String old : target.models) {
-                if (old == null) continue;
-                String t = old.trim();
-                if (t.isEmpty() || cleanSet.contains(t)) continue;
-                if (target.modelConfigs.containsKey(t)
-                        || target.modelConfigs.containsKey(old)) {
-                    cleanSet.add(t);
-                    clean.add(t);
-                } else {
-                    result.removed++;
+        // REPLACE_MODELS_LOCK keeps concurrent replaces serialized
+        // end-to-end (as the old single LOCK block did) while the
+        // conversation phase below joins the first full parse
+        // WITHOUT holding LOCK, so the loader can install and
+        // other AiStore operations proceed meanwhile.
+        synchronized (REPLACE_MODELS_LOCK) {
+          ModelReplaceResult result = new ModelReplaceResult();
+          java.util.LinkedHashSet<String> cleanSet;
+          String first;
+          synchronized (LOCK) {
+            cleanSet = new java.util.LinkedHashSet<>();
+            if (fetchedModels != null) {
+                for (String m : fetchedModels) {
+                    if (m == null) continue;
+                    String t = m.trim();
+                    if (!t.isEmpty()) cleanSet.add(t);
                 }
             }
-        }
-        result.total = clean.size();
-        target.models = new ArrayList<>(clean);
-        target.modelConfigs.keySet().retainAll(cleanSet);
-        writeProviders(list);
-        // Prune favorites pointing at vanished models of this provider.
-        java.util.Set<String> favorites = favoriteModels();
-        String prefix = providerId + "\u0001";
-        boolean favChanged = favorites.removeIf(key ->
-                key.startsWith(prefix)
-                        && !cleanSet.contains(key.substring(prefix.length())));
-        if (favChanged) {
-            sp.edit().putString("ai2_favorite_models",
-                    new JSONArray(favorites).toString()).apply();
-        }
-        String first = clean.isEmpty() ? "" : clean.get(0);
-        result.switchedTo = first;
-        // Default model: switch when it vanished from this provider.
-        if (providerId.equals(defaultProviderId())) {
-            String def = defaultModel();
-            String defTrim = def == null ? "" : def.trim();
-            if (!defTrim.isEmpty() && !cleanSet.contains(defTrim)) {
-                result.defaultSwitched = true;
-                result.switchedFrom = defTrim;
-                setDefault(providerId, first);
-            } else if (defTrim.isEmpty() && !first.isEmpty()) {
-                setDefault(providerId, first);
+            List<String> clean = new ArrayList<>(cleanSet);
+            result.total = clean.size();
+            if (providerId == null || providerId.isEmpty()) return result;
+            List<Provider> list = providers();
+            Provider target = null;
+            for (Provider p : list) {
+                if (providerId.equals(p.id)) { target = p; break; }
             }
-        }
-        // Conversations bound to this provider (or falling back to it
-        // as the default) must not keep sending to a deleted model.
-        List<Conversation> convs = conversations();
-        boolean convChanged = false;
-        for (Conversation c : convs) {
-            String cProvider = c.providerId == null ? "" : c.providerId;
-            boolean bound = providerId.equals(cProvider)
-                    || (cProvider.isEmpty()
-                            && providerId.equals(defaultProviderId()));
-            if (!bound) continue;
-            String cModel = c.model == null ? "" : c.model.trim();
-            if (!cModel.isEmpty() && !cleanSet.contains(cModel)) {
-                if (result.switchedFrom.isEmpty()) {
-                    result.switchedFrom = cModel;
+            if (target == null) return result;
+            if (target.modelConfigs == null) {
+                target.modelConfigs = new java.util.LinkedHashMap<>();
+            }
+            // Preserve user-edited models (stored config) that the
+            // gateway did not return this time, settings included.
+            if (target.models != null) {
+                for (String old : target.models) {
+                    if (old == null) continue;
+                    String t = old.trim();
+                    if (t.isEmpty() || cleanSet.contains(t)) continue;
+                    if (target.modelConfigs.containsKey(t)
+                            || target.modelConfigs.containsKey(old)) {
+                        cleanSet.add(t);
+                        clean.add(t);
+                    } else {
+                        result.removed++;
+                    }
                 }
-                c.providerId = providerId;
-                c.model = first;
-                result.conversationsSwitched++;
-                convChanged = true;
             }
+            result.total = clean.size();
+            target.models = new ArrayList<>(clean);
+            target.modelConfigs.keySet().retainAll(cleanSet);
+            writeProviders(list);
+            // Prune favorites pointing at vanished models of this provider.
+            java.util.Set<String> favorites = favoriteModels();
+            String prefix = providerId + "\u0001";
+            boolean favChanged = favorites.removeIf(key ->
+                    key.startsWith(prefix)
+                            && !cleanSet.contains(key.substring(prefix.length())));
+            if (favChanged) {
+                sp.edit().putString("ai2_favorite_models",
+                        new JSONArray(favorites).toString()).apply();
+            }
+            first = clean.isEmpty() ? "" : clean.get(0);
+            result.switchedTo = first;
+            // Default model: switch when it vanished from this provider.
+            if (providerId.equals(defaultProviderId())) {
+                String def = defaultModel();
+                String defTrim = def == null ? "" : def.trim();
+                if (!defTrim.isEmpty() && !cleanSet.contains(defTrim)) {
+                    result.defaultSwitched = true;
+                    result.switchedFrom = defTrim;
+                    setDefault(providerId, first);
+                } else if (defTrim.isEmpty() && !first.isEmpty()) {
+                    setDefault(providerId, first);
+                }
+            }
+          } // LOCK: provider / favorites / default phase done.
+          // Conversations bound to this provider (or falling back to it
+          // as the default) must not keep sending to a deleted model.
+          // Join (or trigger) the first full parse outside LOCK;
+          // writes recorded meanwhile replay at install, before
+          // this returns, so the switch below sees them too.
+          conversations();
+          synchronized (LOCK) {
+            if (conversationCache == null) return result;
+            // Provider deleted while joining: do not rebind
+            // conversations to a provider that no longer exists.
+            boolean providerAlive = false;
+            if (providerCache != null) {
+                for (Provider p : providerCache) {
+                    if (providerId.equals(p.id)) {
+                        providerAlive = true;
+                        break;
+                    }
+                }
+            }
+            if (!providerAlive) return result;
+            // Current cache under LOCK, not the list conversations()
+            // returned: saves/deletes since then must not be lost
+            // or resurrected by writing a stale list back.
+            List<Conversation> convs =
+                    new ArrayList<>(conversationCache);
+            boolean convChanged = false;
+            for (Conversation c : convs) {
+                String cProvider = c.providerId == null ? "" : c.providerId;
+                boolean bound = providerId.equals(cProvider)
+                        || (cProvider.isEmpty()
+                                && providerId.equals(defaultProviderId()));
+                if (!bound) continue;
+                String cModel = c.model == null ? "" : c.model.trim();
+                if (!cModel.isEmpty() && !cleanSet.contains(cModel)) {
+                    if (result.switchedFrom.isEmpty()) {
+                        result.switchedFrom = cModel;
+                    }
+                    c.providerId = providerId;
+                    c.model = first;
+                    result.conversationsSwitched++;
+                    convChanged = true;
+                }
+            }
+            if (convChanged) writeConversations(convs);
+          }
+          return result;
         }
-        if (convChanged) writeConversations(convs);
-        return result;
     }
 
     /** True when a key is stored (no decryption; list rendering). */
@@ -684,10 +968,10 @@ public final class AiStore {
         }
     }
 
-    private void saveApiKey(String providerId, String key) {
+    private boolean saveApiKey(String providerId, String key) {
         if (key == null || key.isEmpty()) {
             sp.edit().remove(K_KEY_PREFIX + providerId).apply();
-            return;
+            return true;
         }
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -697,12 +981,52 @@ public final class AiStore {
                             cipher.doFinal(key.getBytes(StandardCharsets.UTF_8)),
                             Base64.NO_WRAP);
             sp.edit().putString(K_KEY_PREFIX + providerId, stored).apply();
+            return true;
         } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Field-level encryption for credential-bearing config stored in
+     * provider/MCP JSON (MCP authHeader, customHeaders/customBody,
+     * proxy): same KeyStore AES-GCM as API keys, "enc:v1:" prefix.
+     * Legacy plaintext (no prefix) reads as-is and migrates to
+     * ciphertext on next save. In-memory fields stay plaintext.
+     */
+    private static String encryptField(String plain) {
+        if (plain == null || plain.isEmpty()) return "";
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, keystoreKey());
+            return "enc:v1:" + Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP)
+                    + ":" + Base64.encodeToString(
+                            cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8)),
+                            Base64.NO_WRAP);
+        } catch (Exception e) {
+            // Fail closed: never persist credential fields in plaintext.
+            return "";
+        }
+    }
+
+    private static String decryptField(String stored) {
+        if (stored == null || stored.isEmpty()) return "";
+        if (!stored.startsWith("enc:v1:")) return stored;
+        try {
+            String[] parts = stored.substring(7).split(":", 2);
+            byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
+            byte[] cipherText = Base64.decode(parts[1], Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, keystoreKey(),
+                    new GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(cipherText), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
         }
     }
 
     /** Same AndroidKeyStore key and format as Prefs' legacy AI key. */
-    private SecretKey keystoreKey() throws Exception {
+    private static SecretKey keystoreKey() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (ks.containsAlias("yupy_ai_key")) {
@@ -758,13 +1082,13 @@ public final class AiStore {
                 o.put("baseUrl", p.baseUrl);
                 o.put("protocol", p.protocol);
                 o.put("chatPath", p.chatPath);
-                o.put("proxy", p.proxy);
+                o.put("proxy", encryptField(p.proxy));
                 o.put("enabled", p.enabled);
                 o.put("models", new JSONArray(p.models));
                 o.put("responseApi", p.responseApi);
                 o.put("passReasoning", p.passReasoning);
-                o.put("customHeaders", p.customHeaders == null ? "" : p.customHeaders);
-                o.put("customBody", p.customBody == null ? "" : p.customBody);
+                o.put("customHeaders", encryptField(p.customHeaders));
+                o.put("customBody", encryptField(p.customBody));
                 JSONObject configs = new JSONObject();
                 if (p.modelConfigs != null) {
                     for (java.util.Map.Entry<String, ModelConfig> e
@@ -790,7 +1114,7 @@ public final class AiStore {
         p.baseUrl = o.optString("baseUrl", "");
         p.protocol = o.optString("protocol", "OpenAI Chat");
         p.chatPath = o.optString("chatPath", "/chat/completions");
-        p.proxy = o.optString("proxy", "");
+        p.proxy = decryptField(o.optString("proxy", ""));
         p.enabled = o.optBoolean("enabled", false);
         p.models = new ArrayList<>();
         JSONArray models = o.optJSONArray("models");
@@ -802,8 +1126,8 @@ public final class AiStore {
         }
         p.responseApi = o.optBoolean("responseApi", false);
         p.passReasoning = o.optBoolean("passReasoning", false);
-        p.customHeaders = o.optString("customHeaders", "");
-        p.customBody = o.optString("customBody", "");
+        p.customHeaders = decryptField(o.optString("customHeaders", ""));
+        p.customBody = decryptField(o.optString("customBody", ""));
         p.modelConfigs = new java.util.LinkedHashMap<>();
         JSONObject configs = o.optJSONObject("modelConfigs");
         if (configs != null) {
@@ -830,8 +1154,8 @@ public final class AiStore {
         o.put("capReasoning", c.capReasoning);
         o.put("contextLength", c.contextLength);
         o.put("baseUrlOverride", c.baseUrlOverride == null ? "" : c.baseUrlOverride);
-        o.put("customHeaders", c.customHeaders == null ? "" : c.customHeaders);
-        o.put("customBody", c.customBody == null ? "" : c.customBody);
+        o.put("customHeaders", encryptField(c.customHeaders));
+        o.put("customBody", encryptField(c.customBody));
         o.put("builtinTools", c.builtinTools);
         return o;
     }
@@ -848,11 +1172,11 @@ public final class AiStore {
         c.capVision = o.optBoolean("capVision", false);
         c.normalizeModalities();
         c.capTools = o.optBoolean("capTools", true);
-        c.capReasoning = o.optBoolean("capReasoning", false);
+        c.capReasoning = o.optBoolean("capReasoning", true);
         c.contextLength = o.optInt("contextLength", 1000000);
         c.baseUrlOverride = o.optString("baseUrlOverride", "");
-        c.customHeaders = o.optString("customHeaders", "");
-        c.customBody = o.optString("customBody", "");
+        c.customHeaders = decryptField(o.optString("customHeaders", ""));
+        c.customBody = decryptField(o.optString("customBody", ""));
         c.builtinTools = o.optBoolean("builtinTools", true);
         return c;
     }
@@ -870,95 +1194,130 @@ public final class AiStore {
 
     // ---------- assistants ----------
 
-    public synchronized List<Assistant> assistants() {
-        List<Assistant> out = new ArrayList<>();
-        try {
-            JSONArray a = new JSONArray(sp.getString(K_ASSISTANTS, "[]"));
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject o = a.getJSONObject(i);
-                Assistant as = new Assistant();
-                as.id = o.optString("id", "");
-                as.name = o.optString("name", "");
-                as.systemPrompt = o.optString("systemPrompt", "").replace("YuPy", "PyNova");
-                as.builtin = o.optBoolean("builtin", false);
-                out.add(as);
-            }
-        } catch (Exception ignored) {
-        }
-        if (!BuildConfig.DEV_TOOLS) {
-            out.removeIf(a -> SelfCheck.ASSISTANT_ID.equals(a.id));
-        }
-        boolean hasSelfCheck = false;
-        for (Assistant a : out) {
-            if (SelfCheck.ASSISTANT_ID.equals(a.id)) hasSelfCheck = true;
-        }
-        if (BuildConfig.DEV_TOOLS) {
-            boolean promptUpdated = false;
-            for (Assistant a : out) {
-                if (SelfCheck.ASSISTANT_ID.equals(a.id)
-                        && !SelfCheck.PROMPT_FULL.equals(a.systemPrompt)) {
-                    a.systemPrompt = SelfCheck.PROMPT_FULL;
-                    promptUpdated = true;
-                }
-            }
-            if (promptUpdated) writeAssistants(out);
-        }
-        if (BuildConfig.DEV_TOOLS && !hasSelfCheck && !out.isEmpty()) {
-            out.add(builtinAssistant(SelfCheck.ASSISTANT_ID,
-                    SelfCheck.ASSISTANT_NAME, SelfCheck.PROMPT_FULL));
-            writeAssistants(out);
-        }
-        // User-added assistants first (newest stored at index 0),
-        // builtins below; stable sort keeps stored order in each group.
-        out.sort((x, y) -> Boolean.compare(x.builtin, y.builtin));
-        return out;
+    private static Assistant copyAssistant(Assistant a) {
+        Assistant c = new Assistant();
+        c.id = a.id;
+        c.name = a.name;
+        c.systemPrompt = a.systemPrompt;
+        c.builtin = a.builtin;
+        return c;
     }
 
-    public synchronized Assistant assistant(String id) {
-        if (id == null) return null;
-        for (Assistant a : assistants()) if (id.equals(a.id)) return a;
-        return null;
+    public List<Assistant> assistants() {
+        synchronized (LOCK) {
+            if (assistantCache == null) {
+                List<Assistant> parsed = new ArrayList<>();
+                try {
+                    JSONArray a = new JSONArray(sp.getString(K_ASSISTANTS, "[]"));
+                    for (int i = 0; i < a.length(); i++) {
+                        JSONObject o = a.getJSONObject(i);
+                        Assistant as = new Assistant();
+                        as.id = o.optString("id", "");
+                        as.name = o.optString("name", "");
+                        as.systemPrompt = o.optString("systemPrompt", "").replace("YuPy", "PyNova");
+                        as.builtin = o.optBoolean("builtin", false);
+                        parsed.add(as);
+                    }
+                } catch (Exception ignored) {
+                }
+                if (!BuildConfig.DEV_TOOLS) {
+                    parsed.removeIf(a -> SelfCheck.ASSISTANT_ID.equals(a.id));
+                }
+                boolean hasSelfCheck = false;
+                for (Assistant a : parsed) {
+                    if (SelfCheck.ASSISTANT_ID.equals(a.id)) hasSelfCheck = true;
+                }
+                assistantCache = parsed;
+                if (BuildConfig.DEV_TOOLS) {
+                    boolean promptUpdated = false;
+                    for (Assistant a : parsed) {
+                        if (SelfCheck.ASSISTANT_ID.equals(a.id)
+                                && !SelfCheck.PROMPT_FULL.equals(a.systemPrompt)) {
+                            a.systemPrompt = SelfCheck.PROMPT_FULL;
+                            promptUpdated = true;
+                        }
+                    }
+                    if (promptUpdated) writeAssistants(parsed);
+                }
+                if (BuildConfig.DEV_TOOLS && !hasSelfCheck && !parsed.isEmpty()) {
+                    parsed.add(builtinAssistant(SelfCheck.ASSISTANT_ID,
+                            SelfCheck.ASSISTANT_NAME, SelfCheck.PROMPT_FULL));
+                    writeAssistants(parsed);
+                }
+            }
+            // Deep copies in display order: user-added assistants
+            // first (newest stored at index 0), builtins below;
+            // stable sort keeps stored order in each group. The
+            // cache itself stays in stored order.
+            List<Assistant> out = new ArrayList<>(assistantCache.size());
+            for (Assistant a : assistantCache) {
+                // Client edition never exposes self-check, even
+                // before the once-per-process purge lands.
+                if (!BuildConfig.DEV_TOOLS
+                        && (SelfCheck.ASSISTANT_ID.equals(a.id)
+                                || SelfCheck.ASSISTANT_NAME.equals(a.name))) {
+                    continue;
+                }
+                out.add(copyAssistant(a));
+            }
+            out.sort((x, y) -> Boolean.compare(x.builtin, y.builtin));
+            return out;
+        }
+    }
+
+    public Assistant assistant(String id) {
+        synchronized (LOCK) {
+            if (id == null) return null;
+            for (Assistant a : assistants()) if (id.equals(a.id)) return a;
+            return null;
+        }
     }
 
     /** Upserts an assistant; builtin prompts may be edited this way. */
-    public synchronized void saveAssistant(Assistant a) {
-        if (a == null) return;
-        if (!BuildConfig.DEV_TOOLS
-                && (SelfCheck.ASSISTANT_ID.equals(a.id)
-                        || SelfCheck.ASSISTANT_NAME.equals(a.name))) return;
-        if (a.id == null || a.id.trim().isEmpty()) a.id = UUID.randomUUID().toString();
-        if (a.name == null) a.name = "";
-        if (a.systemPrompt == null) a.systemPrompt = "";
-        List<Assistant> list = assistants();
-        boolean replaced = false;
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id.equals(a.id)) {
-                // Keep the stored builtin flag: editing a preset must not
-                // turn it into a deletable custom assistant or vice versa.
-                a.builtin = list.get(i).builtin;
-                list.set(i, a);
-                replaced = true;
-                break;
+    public void saveAssistant(Assistant a) {
+        synchronized (LOCK) {
+            if (a == null) return;
+            if (!BuildConfig.DEV_TOOLS
+                    && (SelfCheck.ASSISTANT_ID.equals(a.id)
+                            || SelfCheck.ASSISTANT_NAME.equals(a.name))) return;
+            if (a.id == null || a.id.trim().isEmpty()) a.id = UUID.randomUUID().toString();
+            if (a.name == null) a.name = "";
+            if (a.systemPrompt == null) a.systemPrompt = "";
+            List<Assistant> list = assistants();
+            boolean replaced = false;
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).id.equals(a.id)) {
+                    // Keep the stored builtin flag: editing a preset must not
+                    // turn it into a deletable custom assistant or vice versa.
+                    a.builtin = list.get(i).builtin;
+                    list.set(i, a);
+                    replaced = true;
+                    break;
+                }
             }
+            if (!replaced) list.add(0, a); // newest assistant on top
+            writeAssistants(list);
         }
-        if (!replaced) list.add(0, a); // newest assistant on top
-        writeAssistants(list);
     }
 
     /** Builtin assistants are protected and cannot be deleted. */
-    public synchronized void deleteAssistant(String id) {
-        if (id == null) return;
-        List<Assistant> list = assistants();
-        list.removeIf(a -> id.equals(a.id) && !a.builtin);
-        writeAssistants(list);
-        if (id.equals(currentAssistantId()) && assistant(id) == null) {
-            setCurrentAssistantId(list.isEmpty() ? "" : list.get(0).id);
+    public void deleteAssistant(String id) {
+        synchronized (LOCK) {
+            if (id == null) return;
+            List<Assistant> list = assistants();
+            list.removeIf(a -> id.equals(a.id) && !a.builtin);
+            writeAssistants(list);
+            if (id.equals(currentAssistantId()) && assistant(id) == null) {
+                setCurrentAssistantId(list.isEmpty() ? "" : list.get(0).id);
+            }
         }
     }
 
     private void writeAssistants(List<Assistant> list) {
         JSONArray a = new JSONArray();
+        List<Assistant> cached = new ArrayList<>(list.size());
         for (Assistant as : list) {
+            cached.add(copyAssistant(as));
             try {
                 JSONObject o = new JSONObject();
                 o.put("id", as.id);
@@ -969,13 +1328,16 @@ public final class AiStore {
             } catch (Exception ignored) {
             }
         }
+        assistantCache = cached;
         sp.edit().putString(K_ASSISTANTS, a.toString()).apply();
     }
 
     public String currentAssistantId() {
         String id = sp.getString(K_CURRENT_ASSISTANT, "");
-        if (!id.isEmpty() && assistant(id) != null) return id;
         List<Assistant> list = assistants();
+        if (!id.isEmpty()) {
+            for (Assistant a : list) if (id.equals(a.id)) return id;
+        }
         return list.isEmpty() ? "" : list.get(0).id;
     }
 
@@ -985,64 +1347,100 @@ public final class AiStore {
 
     // ---------- MCP servers ----------
 
-    public synchronized List<McpServer> mcpServers() {
-        List<McpServer> out = new ArrayList<>();
-        try {
-            JSONArray a = new JSONArray(sp.getString(K_MCP, "[]"));
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject o = a.getJSONObject(i);
-                McpServer s = new McpServer();
-                s.id = o.optString("id", "");
-                s.name = o.optString("name", "");
-                s.url = o.optString("url", "");
-                s.authHeader = o.optString("authHeader", "");
-                s.enabled = o.optBoolean("enabled", false);
-                s.toolCount = o.optInt("toolCount", -1);
-                s.lastStatus = o.optString("lastStatus", "");
-                out.add(s);
-            }
-        } catch (Exception ignored) {
-        }
-        return out;
+    private static McpServer copyMcpServer(McpServer s) {
+        McpServer c = new McpServer();
+        c.id = s.id;
+        c.name = s.name;
+        c.url = s.url;
+        c.authHeader = s.authHeader;
+        c.enabled = s.enabled;
+        c.toolCount = s.toolCount;
+        c.lastStatus = s.lastStatus;
+        return c;
     }
 
-    public synchronized void saveMcpServer(McpServer s) {
-        if (s == null) return;
-        if (s.id == null || s.id.trim().isEmpty()) s.id = UUID.randomUUID().toString();
-        if (s.name == null) s.name = "";
-        if (s.url == null) s.url = "";
-        s.url = s.url.trim();
-        if (s.authHeader == null) s.authHeader = "";
-        s.authHeader = s.authHeader.trim();
-        List<McpServer> list = mcpServers();
-        boolean replaced = false;
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id.equals(s.id)) {
-                list.set(i, s);
-                replaced = true;
-                break;
+    public List<McpServer> mcpServers() {
+        synchronized (LOCK) {
+            if (mcpCache == null) {
+                List<McpServer> parsed = new ArrayList<>();
+                try {
+                    JSONArray a = new JSONArray(sp.getString(K_MCP, "[]"));
+                    for (int i = 0; i < a.length(); i++) {
+                        JSONObject o = a.getJSONObject(i);
+                        McpServer s = new McpServer();
+                        s.id = o.optString("id", "");
+                        s.name = o.optString("name", "");
+                        s.url = o.optString("url", "");
+                        s.authHeader = decryptField(o.optString("authHeader", ""));
+                        s.enabled = o.optBoolean("enabled", false);
+                        s.toolCount = o.optInt("toolCount", -1);
+                        s.lastStatus = o.optString("lastStatus", "");
+                        parsed.add(s);
+                    }
+                } catch (Exception ignored) {
+                }
+                mcpCache = parsed;
             }
+            List<McpServer> out = new ArrayList<>(mcpCache.size());
+            for (McpServer s : mcpCache) out.add(copyMcpServer(s));
+            return out;
         }
-        if (!replaced) list.add(0, s); // newest MCP server on top
-        writeMcpServers(list);
     }
 
-    public synchronized void deleteMcpServer(String id) {
-        if (id == null) return;
-        List<McpServer> list = mcpServers();
-        list.removeIf(s -> id.equals(s.id));
-        writeMcpServers(list);
+    public void saveMcpServer(McpServer s) {
+        synchronized (LOCK) {
+            if (s == null) return;
+            if (s.id == null || s.id.trim().isEmpty()) s.id = UUID.randomUUID().toString();
+            if (s.name == null) s.name = "";
+            if (s.url == null) s.url = "";
+            s.url = s.url.trim();
+            if (s.authHeader == null) s.authHeader = "";
+            s.authHeader = s.authHeader.trim();
+            List<McpServer> list = mcpServers();
+            boolean replaced = false;
+            boolean configChanged = true;
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).id.equals(s.id)) {
+                    McpServer old = list.get(i);
+                    // Status/toolCount-only saves (after every send)
+                    // must not defeat the tools cache.
+                    configChanged = !java.util.Objects.equals(old.url, s.url)
+                            || !java.util.Objects.equals(old.name, s.name)
+                            || !java.util.Objects.equals(
+                                    old.authHeader, s.authHeader)
+                            || old.enabled != s.enabled;
+                    list.set(i, s);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) list.add(0, s); // newest MCP server on top
+            writeMcpServers(list);
+            if (configChanged) McpClient.invalidateToolsCache();
+        }
+    }
+
+    public void deleteMcpServer(String id) {
+        synchronized (LOCK) {
+            if (id == null) return;
+            List<McpServer> list = mcpServers();
+            list.removeIf(s -> id.equals(s.id));
+            writeMcpServers(list);
+            McpClient.invalidateToolsCache();
+        }
     }
 
     private void writeMcpServers(List<McpServer> list) {
         JSONArray a = new JSONArray();
+        List<McpServer> cached = new ArrayList<>(list.size());
         for (McpServer s : list) {
+            cached.add(copyMcpServer(s));
             try {
                 JSONObject o = new JSONObject();
                 o.put("id", s.id);
                 o.put("name", s.name);
                 o.put("url", s.url);
-                o.put("authHeader", s.authHeader);
+                o.put("authHeader", encryptField(s.authHeader));
                 o.put("enabled", s.enabled);
                 o.put("toolCount", s.toolCount);
                 o.put("lastStatus", s.lastStatus == null ? "" : s.lastStatus);
@@ -1050,6 +1448,7 @@ public final class AiStore {
             } catch (Exception ignored) {
             }
         }
+        mcpCache = cached;
         sp.edit().putString(K_MCP, a.toString()).apply();
     }
 
@@ -1074,28 +1473,232 @@ public final class AiStore {
         return out.toString(StandardCharsets.UTF_8.name());
     }
 
-    /** All conversations, most recently updated first. */
-    public synchronized List<Conversation> conversations() {
-        if (conversationCache == null) {
-            List<Conversation> parsed = new ArrayList<>();
-            java.io.File dir = convDir();
+    /** Sort a copy most-recently-updated first. Keys are captured
+     *  up front: Conversation objects are shared and their
+     *  updatedAt can change on another thread mid-sort, which
+     *  would break the comparator contract. */
+    private static List<Conversation> sortedConversations(
+            List<Conversation> list) {
+        int n = list.size();
+        long[] keys = new long[n];
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            Conversation c = list.get(i);
+            keys[i] = c == null ? 0 : c.updatedAt;
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> {
+            int cmp = Long.compare(keys[b], keys[a]);
+            return cmp != 0 ? cmp : Integer.compare(a, b);
+        });
+        List<Conversation> out = new ArrayList<>(n);
+        for (int i : order) out.add(list.get(i));
+        return out;
+    }
+
+    /** Queue the first full parse on the preload thread if nobody
+     *  is loading / queued yet. LOCK must be held, cache null. */
+    private void kickConversationLoadLocked() {
+        if (convLoading || convLoadQueued) return;
+        convLoadQueued = true;
+        try {
+            PRELOAD.execute(() -> {
+                try { conversations(); } catch (Throwable ignored) { }
+            });
+        } catch (Throwable t) {
+            convLoadQueued = false;
+        }
+    }
+
+    private boolean hasLegacyConversationsLocked() {
+        String legacy = sp.getString(K_CONVERSATIONS, null);
+        return legacy != null && !legacy.isEmpty()
+                && !"[]".equals(legacy);
+    }
+
+    /**
+     * Effective state of one id before install, from the pending
+     * channel: returns the live object when a pending save (or a
+     * direct read not since deleted) proves it present, sets
+     * deletedOut[0] when a pending delete / delete-all proves it
+     * gone, and returns null with deletedOut false when only the
+     * disk snapshot can decide. LOCK must be held.
+     */
+    private Conversation pendingConversationLocked(String id,
+                                                   boolean[] deletedOut) {
+        Conversation current = directConversationCache.get(id);
+        boolean deleted = false;
+        for (PendingConvOp op : pendingConvOps) {
+            switch (op.type) {
+                case PendingConvOp.SAVE:
+                    if (id.equals(op.id)) {
+                        current = op.conv;
+                        deleted = false;
+                    }
+                    break;
+                case PendingConvOp.DELETE:
+                    if (id.equals(op.id)) {
+                        current = null;
+                        deleted = true;
+                    }
+                    break;
+                case PendingConvOp.DELETE_ALL_EXCEPT:
+                    if (op.id == null || !op.id.equals(id)) {
+                        current = null;
+                        deleted = true;
+                    }
+                    break;
+                default:
+                    break; // RENAME never creates or deletes
+            }
+        }
+        deletedOut[0] = deleted;
+        return deleted ? null : current;
+    }
+
+    /** Apply one pending op to the merged list at install.
+     *  LOCK must be held. */
+    private void applyPendingConvOpLocked(List<Conversation> merged,
+                                          PendingConvOp op) {
+        switch (op.type) {
+            case PendingConvOp.SAVE: {
+                Conversation c = op.conv;
+                if (c == null || c.id == null) return;
+                if (!BuildConfig.DEV_TOOLS
+                        && SelfCheck.ASSISTANT_ID.equals(c.assistantId)) {
+                    merged.removeIf(x -> x != null && c.id.equals(x.id));
+                    directConversationCache.remove(c.id);
+                    return;
+                }
+                boolean replaced = false;
+                for (int i = 0; i < merged.size(); i++) {
+                    Conversation x = merged.get(i);
+                    if (x != null && c.id.equals(x.id)) {
+                        merged.set(i, c); // keep the new object
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) merged.add(c);
+                directConversationCache.put(c.id, c);
+                break;
+            }
+            case PendingConvOp.DELETE:
+                merged.removeIf(x -> x != null && op.id != null
+                        && op.id.equals(x.id));
+                if (op.id != null) directConversationCache.remove(op.id);
+                break;
+            case PendingConvOp.RENAME:
+                for (Conversation x : merged) {
+                    if (x != null && op.id != null && op.id.equals(x.id)) {
+                        x.title = op.title;
+                        x.titleManual = op.manual;
+                        x.titleAuto = op.auto;
+                        break;
+                    }
+                }
+                break;
+            case PendingConvOp.DELETE_ALL_EXCEPT: {
+                int before = merged.size();
+                merged.removeIf(x -> x == null || op.id == null
+                        || !op.id.equals(x.id));
+                op.removedCount = before - merged.size();
+                directConversationCache.keySet().removeIf(
+                        key -> op.id == null || !op.id.equals(key));
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /**
+     * All conversations, most recently updated first.
+     *
+     * The first call parses the whole history. That parse (file
+     * IO + JSON, image base64 included) runs OUTSIDE LOCK: the
+     * loader snapshots the direct cache and the legacy string
+     * under LOCK, parses unlocked, then merges and installs under
+     * LOCK. Concurrent callers wait on LOCK (wait releases it, so
+     * the loader can install); concurrent writers do not wait at
+     * all — they record ordered pending ops that install replays
+     * over the disk snapshot, so no write landing mid-parse is
+     * overwritten or lost. Direct-read objects added mid-parse
+     * win over their parsed duplicates (identity preserved).
+     * Callers must not hold LOCK when calling this.
+     */
+    public List<Conversation> conversations() {
+        List<Conversation> ready = null;
+        long gen = 0;
+        java.io.File dir = null;
+        String legacy = null;
+        java.util.Map<String, Conversation> directSnapshot = null;
+        boolean interrupted = false;
+        synchronized (LOCK) {
+            while (conversationCache == null && convLoading) {
+                try {
+                    LOCK.wait();
+                } catch (InterruptedException e) {
+                    interrupted = true; // keep waiting; restore below
+                }
+            }
+            if (conversationCache != null) {
+                // Shared Conversation objects (identity matters to
+                // the chat page), fresh list so callers may
+                // sort/remove freely.
+                ready = new ArrayList<>(conversationCache);
+            } else {
+                // Become the loader. Snapshot inputs under LOCK;
+                // the legacy string is immutable, direct objects
+                // are shared by reference on purpose.
+                convLoading = true;
+                convLoadQueued = false;
+                gen = ++convLoadGen;
+                dir = convDir();
+                legacy = sp.getString(K_CONVERSATIONS, null);
+                directSnapshot =
+                        new java.util.HashMap<>(directConversationCache);
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        if (ready != null) return sortedConversations(ready);
+
+        // ---- parse outside LOCK ----
+        List<Conversation> parsed = new ArrayList<>();
+        java.util.Map<String, String> diskPrints =
+                new java.util.HashMap<>();
+        boolean legacyFound = false;
+        try {
             java.io.File[] files = dir.listFiles(
                     (d, name) -> name.endsWith(".json"));
             if (files != null && files.length > 0) {
+                // Direct-read conversations (main chat) are
+                // already parsed with their disk fingerprint
+                // registered: skip re-reading/re-parsing them.
+                java.util.Map<String, Conversation> directByFile =
+                        new java.util.HashMap<>();
+                for (Conversation d : directSnapshot.values()) {
+                    if (d != null && d.id != null) {
+                        directByFile.put(convFileName(d.id), d);
+                    }
+                }
                 // One file per conversation: a corrupt/huge file
                 // costs only itself, never the whole history.
                 for (java.io.File f : files) {
+                    Conversation directHit = directByFile.get(f.getName());
+                    if (directHit != null) {
+                        parsed.add(directHit);
+                        continue;
+                    }
                     try {
                         String text = readFileUtf8(f);
                         Conversation c = conversationFromJson(
                                 new JSONObject(text));
                         if (c.id == null || c.id.isEmpty()) continue;
+                        diskPrints.put(c.id, conversationPrint(c));
+                        Conversation direct = directSnapshot.get(c.id);
+                        if (direct != null) c = direct;
                         parsed.add(c);
-                        synchronized (convPersistedPrint) {
-                            convPersistedPrint.put(c.id,
-                                    conversationPrint(c));
-                            convPersistedIds.add(c.id);
-                        }
                     } catch (Throwable ignored) {
                         // Skip this file (parse error or OOM guard);
                         // the rest of the history still loads.
@@ -1106,7 +1709,6 @@ public final class AiStore {
             // not already on disk (covers a migration interrupted
             // halfway), then persist migrates and drops the key.
             try {
-                String legacy = sp.getString(K_CONVERSATIONS, null);
                 if (legacy != null && !legacy.isEmpty()
                         && !"[]".equals(legacy)) {
                     java.util.Set<String> have = new java.util.HashSet<>();
@@ -1119,30 +1721,260 @@ public final class AiStore {
                             parsed.add(c);
                         }
                     }
-                    convLegacyPending = true;
+                    legacyFound = true;
                 }
             } catch (Throwable ignored) {
             }
-            conversationCache = parsed;
-            if (convLegacyPending) {
-                // Migrate promptly so the giant string leaves
-                // SharedPreferences even without a new save.
-                convPersistSnapshot = new ArrayList<>(parsed);
-                convPersistSp = sp;
-                PERSIST.execute(AiStore::persistConversationsNow);
+        } catch (Throwable t) {
+            // Loader died: clear the flag and wake waiters so one
+            // of them retries; pending ops stay queued, not lost.
+            synchronized (LOCK) {
+                if (convLoadGen == gen) convLoading = false;
+                LOCK.notifyAll();
             }
+            if (t instanceof RuntimeException) {
+                throw (RuntimeException) t;
+            }
+            if (t instanceof Error) throw (Error) t;
+            throw new IllegalStateException(t);
         }
-        // Shared Conversation objects (identity matters to the chat
-        // page), fresh list so callers may sort/remove freely.
-        List<Conversation> out = new ArrayList<>(conversationCache);
-        out.sort((x, y) -> Long.compare(y.updatedAt, x.updatedAt));
-        return out;
+        return installLoadedConversations(gen, parsed, diskPrints,
+                legacyFound);
     }
 
-    public synchronized Conversation conversation(String id) {
+    /** Merge a finished parse with everything that changed while
+     *  it ran, install it as the cache, and wake waiters. */
+    private List<Conversation> installLoadedConversations(
+            long gen, List<Conversation> parsed,
+            java.util.Map<String, String> diskPrints,
+            boolean legacyFound) {
+        List<Conversation> out;
+        install: {
+        synchronized (LOCK) {
+            if (conversationCache != null) {
+                // A newer load already installed; never overwrite
+                // it (and its replayed writes) with this snapshot.
+                if (convLoadGen == gen) convLoading = false;
+                LOCK.notifyAll();
+                out = new ArrayList<>(conversationCache);
+                break install; // sort after releasing LOCK
+            }
+            List<Conversation> merged = new ArrayList<>(parsed);
+            synchronized (convPersistedPrint) {
+                for (java.util.Map.Entry<String, String> e
+                        : diskPrints.entrySet()) {
+                    convPersistedPrint.put(e.getKey(), e.getValue());
+                    convPersistedIds.add(e.getKey());
+                }
+            }
+            // Direct objects as they are NOW win over parsed
+            // duplicates: one added or mutated mid-parse (chat
+            // page holding the main conversation) keeps identity
+            // and its newest in-memory state.
+            java.util.Set<String> mergedIds = new java.util.HashSet<>();
+            for (Conversation c : merged) {
+                if (c != null && c.id != null) mergedIds.add(c.id);
+            }
+            for (int i = 0; i < merged.size(); i++) {
+                Conversation c = merged.get(i);
+                if (c == null || c.id == null) continue;
+                Conversation direct = directConversationCache.get(c.id);
+                if (direct != null && direct != c) merged.set(i, direct);
+            }
+            for (Conversation direct : directConversationCache.values()) {
+                if (direct != null && direct.id != null
+                        && !mergedIds.contains(direct.id)) {
+                    merged.add(direct);
+                    mergedIds.add(direct.id);
+                }
+            }
+            // Client edition: self-check conversations never enter
+            // the cache, even if the purge has not landed yet.
+            boolean filteredSelfCheck = false;
+            if (!BuildConfig.DEV_TOOLS) {
+                int before = merged.size();
+                merged.removeIf(c -> c != null
+                        && SelfCheck.ASSISTANT_ID.equals(c.assistantId));
+                filteredSelfCheck = merged.size() != before;
+                directConversationCache.values().removeIf(c -> c != null
+                        && SelfCheck.ASSISTANT_ID.equals(c.assistantId));
+            }
+            // Replay writes that landed during the parse, in the
+            // order they were recorded, over the disk snapshot.
+            List<PendingConvOp> ops = new ArrayList<>(pendingConvOps);
+            pendingConvOps.clear();
+            for (PendingConvOp op : ops) {
+                applyPendingConvOpLocked(merged, op);
+            }
+            conversationCache = merged;
+            if (legacyFound) convLegacyPending = true;
+            convLoading = false;
+            // Debounced pending saves are superseded by the
+            // merged cache: cancel them under LOCK so a timer
+            // firing after install cannot overwrite newer
+            // cache-path saves with its older snapshot. One
+            // already claimed is queued on PERSIST ahead of the
+            // persist below (FIFO), and the fingerprint check
+            // there still writes the merged state if it differs.
+            // Their presence also forces that persist, so
+            // cancelling never drops the latest state.
+            boolean hadDebouncedSaves =
+                    cancelAllPendingSavePersistsLocked();
+            if (!ops.isEmpty() || legacyFound || filteredSelfCheck
+                    || hadDebouncedSaves) {
+                // Persist the merged truth: pending saves/renames
+                // land, deleted files are reconciled away, legacy
+                // migrates and its key drops. Fingerprint checks
+                // inside skip files already written by the pending
+                // single-file persist tasks.
+                writeConversations(merged);
+            }
+            LOCK.notifyAll();
+            out = new ArrayList<>(conversationCache);
+        }
+        }
+        return sortedConversations(out);
+    }
+
+    /** True once the full history has been parsed into cache. */
+    public boolean conversationsReady() {
+        synchronized (LOCK) { return conversationCache != null; }
+    }
+
+    private static final java.util.concurrent.ExecutorService PRELOAD =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "yupy-conv-preload");
+                t.setDaemon(true);
+                return t;
+            });
+    private static volatile boolean preloadRunning = false;
+
+    /**
+     * Parse the whole history off the UI thread (drawer first open
+     * used to parse every conversation file synchronously).
+     * done runs on the preload thread; callers post to UI.
+     */
+    public void preloadConversations(Runnable done) {
+        if (conversationsReady()) {
+            if (done != null) done.run();
+            return;
+        }
+        synchronized (AiStore.class) {
+            if (preloadRunning) {
+                if (done != null) PRELOAD.execute(() -> {
+                    conversations();
+                    done.run();
+                });
+                return;
+            }
+            preloadRunning = true;
+        }
+        PRELOAD.execute(() -> {
+            try { conversations(); } catch (Throwable ignored) { }
+            preloadRunning = false;
+            if (done != null) done.run();
+        });
+    }
+
+    public Conversation conversation(String id) {
         if (id == null) return null;
-        for (Conversation c : conversations()) if (id.equals(c.id)) return c;
+        java.io.File file;
+        synchronized (LOCK) {
+            // Pending channel first: a save/delete recorded during
+            // the first parse is newer than anything on disk.
+            boolean[] deleted = new boolean[1];
+            Conversation pending = pendingConversationLocked(id, deleted);
+            if (deleted[0]) return null;
+            if (pending != null) {
+                return !BuildConfig.DEV_TOOLS
+                        && SelfCheck.ASSISTANT_ID.equals(pending.assistantId)
+                        ? null : pending;
+            }
+            if (conversationCache != null) {
+                for (Conversation c : conversationCache) {
+                    if (id.equals(c.id)) return c;
+                }
+                return null;
+            }
+            file = new java.io.File(convDir(), convFileName(id));
+        }
+        // Fast path: read only this conversation's file instead of
+        // parsing the whole history before the AI page first frame.
+        // The read itself runs outside LOCK; state is re-checked
+        // under LOCK before the object is cached or returned, so
+        // a save/delete/install landing mid-read wins.
+        Conversation read = null;
+        String readPrint = null;
+        try {
+            if (file.isFile()) {
+                Conversation c = conversationFromJson(
+                        new JSONObject(readFileUtf8(file)));
+                if (id.equals(c.id)) {
+                    read = c;
+                    readPrint = conversationPrint(c);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (read != null) {
+            synchronized (LOCK) {
+                boolean[] deleted = new boolean[1];
+                Conversation pending =
+                        pendingConversationLocked(id, deleted);
+                if (deleted[0]) return null;
+                if (pending != null) {
+                    return !BuildConfig.DEV_TOOLS
+                            && SelfCheck.ASSISTANT_ID.equals(
+                                    pending.assistantId)
+                            ? null : pending;
+                }
+                if (conversationCache != null) {
+                    for (Conversation c : conversationCache) {
+                        if (id.equals(c.id)) return c;
+                    }
+                    return null;
+                }
+                if (!BuildConfig.DEV_TOOLS
+                        && SelfCheck.ASSISTANT_ID.equals(read.assistantId)) {
+                    return null;
+                }
+                directConversationCache.put(id, read);
+                synchronized (convPersistedPrint) {
+                    convPersistedPrint.put(read.id, readPrint);
+                    convPersistedIds.add(read.id);
+                }
+                return read;
+            }
+        }
+        // Legacy format / missing file: full scan decides. Joined
+        // outside LOCK; pending writes replay at install, so the
+        // result already includes them.
+        for (Conversation c : conversations()) {
+            if (id.equals(c.id)) return c;
+        }
         return null;
+    }
+
+    /** Cheap existence check without parsing any conversation. */
+    public boolean conversationExists(String id) {
+        if (id == null || id.isEmpty()) return false;
+        synchronized (LOCK) {
+            boolean[] deleted = new boolean[1];
+            Conversation pending = pendingConversationLocked(id, deleted);
+            if (deleted[0]) return false;
+            if (pending != null) {
+                return BuildConfig.DEV_TOOLS
+                        || !SelfCheck.ASSISTANT_ID.equals(
+                                pending.assistantId);
+            }
+            if (conversationCache != null) {
+                for (Conversation c : conversationCache) {
+                    if (id.equals(c.id)) return true;
+                }
+                return false;
+            }
+            return new java.io.File(convDir(), convFileName(id)).isFile();
+        }
     }
 
     /** The one main conversation the drawer AI entry opens by default. */
@@ -1211,56 +2043,60 @@ public final class AiStore {
      * key, not to the file name, so same-named files never share a
      * conversation and renaming keeps the same conversation.
      */
-    public synchronized String specificFileKey(String identity) {
-        if (identity == null || identity.isEmpty()) return "";
-        // Learn chapters already carry a stable specific key.
-        if (identity.startsWith("learn:")) return identity;
-        try {
-            JSONObject all = new JSONObject(
-                    sp.getString("ai2_file_identity_keys", "{}"));
-            String key = all.optString(identity, "");
-            if (key.isEmpty()) {
-                key = "file:" + UUID.randomUUID().toString();
-                all.put(identity, key);
-                while (all.length() > 200) {
-                    java.util.Iterator<String> keys = all.keys();
-                    if (!keys.hasNext()) break;
-                    all.remove(keys.next());
+    public String specificFileKey(String identity) {
+        synchronized (LOCK) {
+            if (identity == null || identity.isEmpty()) return "";
+            // Learn chapters already carry a stable specific key.
+            if (identity.startsWith("learn:")) return identity;
+            try {
+                JSONObject all = new JSONObject(
+                        sp.getString("ai2_file_identity_keys", "{}"));
+                String key = all.optString(identity, "");
+                if (key.isEmpty()) {
+                    key = "file:" + UUID.randomUUID().toString();
+                    all.put(identity, key);
+                    while (all.length() > 200) {
+                        java.util.Iterator<String> keys = all.keys();
+                        if (!keys.hasNext()) break;
+                        all.remove(keys.next());
+                    }
+                    sp.edit().putString("ai2_file_identity_keys", all.toString())
+                            .apply();
                 }
-                sp.edit().putString("ai2_file_identity_keys", all.toString())
-                        .apply();
+                return key;
+            } catch (Exception e) {
+                return identity;
             }
-            return key;
-        } catch (Exception e) {
-            return identity;
         }
     }
 
     /** Carry a file's specific key to its new identity (save-as,
      *  first save of an unsaved tab, in-app rename). */
-    public synchronized void migrateFileIdentity(String oldIdentity,
+    public void migrateFileIdentity(String oldIdentity,
                                                  String newIdentity) {
-        if (oldIdentity == null || newIdentity == null
-                || oldIdentity.isEmpty() || newIdentity.isEmpty()
-                || oldIdentity.equals(newIdentity)) return;
-        try {
-            JSONObject all = new JSONObject(
-                    sp.getString("ai2_file_identity_keys", "{}"));
-            String key = all.optString(oldIdentity, "");
-            if (key.isEmpty()) {
-                // No specific key yet: a legacy conversation may be
-                // bound straight to the old identity; adopt it.
-                String legacyConv = fileConversationId(oldIdentity);
-                if (!legacyConv.isEmpty()) {
-                    key = specificFileKey(newIdentity);
-                    setFileConversationId(key, legacyConv);
+        synchronized (LOCK) {
+            if (oldIdentity == null || newIdentity == null
+                    || oldIdentity.isEmpty() || newIdentity.isEmpty()
+                    || oldIdentity.equals(newIdentity)) return;
+            try {
+                JSONObject all = new JSONObject(
+                        sp.getString("ai2_file_identity_keys", "{}"));
+                String key = all.optString(oldIdentity, "");
+                if (key.isEmpty()) {
+                    // No specific key yet: a legacy conversation may be
+                    // bound straight to the old identity; adopt it.
+                    String legacyConv = fileConversationId(oldIdentity);
+                    if (!legacyConv.isEmpty()) {
+                        key = specificFileKey(newIdentity);
+                        setFileConversationId(key, legacyConv);
+                    }
+                    return;
                 }
-                return;
+                all.put(newIdentity, key);
+                sp.edit().putString("ai2_file_identity_keys", all.toString())
+                        .apply();
+            } catch (Exception ignored) {
             }
-            all.put(newIdentity, key);
-            sp.edit().putString("ai2_file_identity_keys", all.toString())
-                    .apply();
-        } catch (Exception ignored) {
         }
     }
 
@@ -1286,6 +2122,7 @@ public final class AiStore {
 
     private void setMappedConversationId(String prefKey, String key,
                                          String convId, int keep) {
+        synchronized (LOCK) {
         if (key == null || key.isEmpty() || convId == null) return;
         try {
             JSONObject all = new JSONObject(sp.getString(prefKey, "{}"));
@@ -1300,72 +2137,370 @@ public final class AiStore {
             sp.edit().putString(prefKey, all.toString()).apply();
         } catch (Exception ignored) {
         }
+        }
+    }
+
+    /**
+     * Persist one pending save/rename straight to its own file,
+     * without waiting for install: if the process dies mid-parse
+     * the newest state is already on disk (install replay +
+     * fingerprint reconciliation cover the in-memory side).
+     * Debounced per id: a burst collapses to the latest snapshot
+     * only, written 250ms after the last save — intermediate
+     * snapshots are dropped, the latest never is (flush and
+     * install also force it out, see below). The timer only
+     * enqueues onto PERSIST, so save/delete file operations keep
+     * record order: a delete cancels a not-yet-fired save for
+     * its id (no resurrection), and a save recorded after a
+     * delete enqueues its write after that delete (the file is
+     * recreated with the new state). LOCK must be held; the
+     * snapshot copy is taken here, scheduling is non-blocking,
+     * the write is not done here.
+     */
+    private void enqueuePendingSavePersistLocked(Conversation c) {
+        Conversation snapshot = copyConversationSnapshot(c);
+        PendingSavePersist prev = pendingSavePersists.get(c.id);
+        if (prev != null && prev.future != null) {
+            prev.future.cancel(false);
+        }
+        long seq = ++pendingSaveSeq;
+        PendingSavePersist entry =
+                new PendingSavePersist(seq, snapshot, convDir());
+        pendingSavePersists.put(c.id, entry);
+        String id = c.id;
+        try {
+            entry.future = PENDING_SAVE_TIMER.schedule(
+                    () -> firePendingSavePersist(id, seq),
+                    PENDING_SAVE_DEBOUNCE_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            // Timer unavailable: write now rather than lose it.
+            if (pendingSavePersists.get(id) == entry) {
+                pendingSavePersists.remove(id);
+                enqueuePendingSaveWriteLocked(entry);
+            }
+        }
+    }
+
+    /** Timer fired: claim the entry iff it is still the latest
+     *  for its id, and enqueue its write on PERSIST. Claiming
+     *  and enqueueing under LOCK makes this atomic against a
+     *  delete cancelling it and against install cancelling all
+     *  of them: either the write is queued ahead of the delete /
+     *  install persist in FIFO order, or it never happens. */
+    private static void firePendingSavePersist(String id, long seq) {
+        synchronized (LOCK) {
+            PendingSavePersist entry = pendingSavePersists.get(id);
+            if (entry == null || entry.seq != seq) return;
+            pendingSavePersists.remove(id);
+            enqueuePendingSaveWriteLocked(entry);
+        }
+    }
+
+    /** Enqueue one claimed pending save write on PERSIST.
+     *  LOCK must be held (see firePendingSavePersist). */
+    private static void enqueuePendingSaveWriteLocked(
+            PendingSavePersist entry) {
+        Conversation snapshot = entry.snapshot;
+        java.io.File dir = entry.dir;
+        try {
+        PERSIST.execute(() -> {
+            boolean ok = writeConversationFile(dir, snapshot);
+            if (!ok) {
+                try { Thread.sleep(120); } catch (Exception ignored) { }
+                ok = writeConversationFile(dir, snapshot);
+            }
+            if (ok) {
+                synchronized (convPersistedPrint) {
+                    convPersistedPrint.put(snapshot.id,
+                            conversationPrint(snapshot));
+                    convPersistedIds.add(snapshot.id);
+                }
+            }
+            // On failure the fingerprint stays stale, so install's
+            // writeConversations retries this conversation.
+        });
+        } catch (Throwable ignored) {
+            // Same retry path as a failed write, at install.
+        }
+    }
+
+    /** Drop a not-yet-fired debounced save for one id (an
+     *  earlier save must not resurrect a later delete). LOCK
+     *  must be held. A save already claimed is queued on
+     *  PERSIST ahead of the delete that follows, so FIFO still
+     *  ends deleted. */
+    private static void cancelPendingSavePersistLocked(String id) {
+        if (id == null) return;
+        PendingSavePersist entry = pendingSavePersists.remove(id);
+        if (entry != null && entry.future != null) {
+            entry.future.cancel(false);
+        }
+    }
+
+    /** Drop every not-yet-fired debounced save (install: the
+     *  merged cache supersedes them). Returns true if any were
+     *  pending. LOCK must be held. */
+    private static boolean cancelAllPendingSavePersistsLocked() {
+        if (pendingSavePersists.isEmpty()) return false;
+        for (PendingSavePersist entry
+                : pendingSavePersists.values()) {
+            if (entry.future != null) entry.future.cancel(false);
+        }
+        pendingSavePersists.clear();
+        return true;
+    }
+
+    /** Enqueue every debounced save now (flush/onPause: do not
+     *  leave the latest state only in memory for the debounce
+     *  window). LOCK must be held. */
+    private static void drainPendingSavePersistsLocked() {
+        if (pendingSavePersists.isEmpty()) return;
+        List<PendingSavePersist> entries =
+                new ArrayList<>(pendingSavePersists.values());
+        pendingSavePersists.clear();
+        for (PendingSavePersist entry : entries) {
+            if (entry.future != null) entry.future.cancel(false);
+            enqueuePendingSaveWriteLocked(entry);
+        }
+    }
+
+    /** Delete one pending-deleted file promptly (same durability
+     *  reasoning as above). LOCK must be held. */
+    private void enqueuePendingDeletePersistLocked(String id) {
+        // Delete wins over an earlier not-yet-fired save of the
+        // same id; a later save schedules a fresh entry whose
+        // write enqueues after this delete.
+        cancelPendingSavePersistLocked(id);
+        java.io.File dir = convDir();
+        try {
+        PERSIST.execute(() -> {
+            try {
+                new java.io.File(dir, convFileName(id)).delete();
+            } catch (Throwable ignored) {
+            }
+            synchronized (convPersistedPrint) {
+                convPersistedPrint.remove(id);
+                convPersistedIds.remove(id);
+            }
+        });
+        } catch (Throwable ignored) {
+            // Install reconciliation deletes the file instead.
+        }
     }
 
     /** Upserts a conversation and stamps updatedAt to now. */
-    public synchronized void saveConversation(Conversation c) {
-        if (c == null) return;
-        if (!BuildConfig.DEV_TOOLS
-                && SelfCheck.ASSISTANT_ID.equals(c.assistantId)) return;
-        if (c.id == null || c.id.trim().isEmpty()) c.id = UUID.randomUUID().toString();
-        if (c.title == null) c.title = "";
-        if (c.assistantId == null) c.assistantId = "";
-        if (c.providerId == null) c.providerId = "";
-        if (c.model == null) c.model = "";
-        if (c.messages == null) c.messages = new JSONArray();
-        long now = System.currentTimeMillis();
-        if (c.createdAt <= 0) c.createdAt = now;
-        c.updatedAt = now;
-        List<Conversation> list = conversations();
-        boolean replaced = false;
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id.equals(c.id)) {
-                list.set(i, c);
-                replaced = true;
-                break;
+    public void saveConversation(Conversation c) {
+        synchronized (LOCK) {
+            if (c == null) return;
+            if (!BuildConfig.DEV_TOOLS
+                    && SelfCheck.ASSISTANT_ID.equals(c.assistantId)) return;
+            if (c.id == null || c.id.trim().isEmpty()) c.id = UUID.randomUUID().toString();
+            if (c.title == null) c.title = "";
+            if (c.assistantId == null) c.assistantId = "";
+            if (c.providerId == null) c.providerId = "";
+            if (c.model == null) c.model = "";
+            if (c.messages == null) c.messages = new JSONArray();
+            long now = System.currentTimeMillis();
+            if (c.createdAt <= 0) c.createdAt = now;
+            c.updatedAt = now;
+            if (conversationCache == null) {
+                // First parse not installed yet: record, persist
+                // this one file, and let install replay the exact
+                // object over the disk snapshot. Never block on
+                // (or trigger a second) full parse here.
+                pendingConvOps.add(PendingConvOp.save(c));
+                directConversationCache.put(c.id, c);
+                enqueuePendingSavePersistLocked(c);
+                kickConversationLoadLocked();
+                return;
             }
+            List<Conversation> list = new ArrayList<>(conversationCache);
+            boolean replaced = false;
+            for (int i = 0; i < list.size(); i++) {
+                Conversation x = list.get(i);
+                if (x != null && c.id.equals(x.id)) {
+                    list.set(i, c);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) list.add(c);
+            writeConversations(list);
         }
-        if (!replaced) list.add(c);
-        writeConversations(list);
     }
 
     /** Rename without bumping updatedAt (no list reordering). */
-    public synchronized void renameConversation(String id, String title,
+    public void renameConversation(String id, String title,
                                                 boolean manual, boolean auto) {
-        if (id == null || title == null) return;
-        List<Conversation> list = conversations();
-        for (Conversation c : list) {
-            if (id.equals(c.id)) {
-                c.title = title;
-                c.titleManual = manual;
-                c.titleAuto = auto;
-                writeConversations(list);
+        synchronized (LOCK) {
+            if (id == null || title == null) return;
+            if (conversationCache == null) {
+                boolean[] deleted = new boolean[1];
+                Conversation known =
+                        pendingConversationLocked(id, deleted);
+                if (deleted[0]) return; // rename of a deleted id: no-op
+                pendingConvOps.add(
+                        PendingConvOp.rename(id, title, manual, auto));
+                if (known != null) {
+                    // Object already in hand (direct read / pending
+                    // save): mutate + persist it now; replay sets
+                    // the same values again at install.
+                    known.title = title;
+                    known.titleManual = manual;
+                    known.titleAuto = auto;
+                    enqueuePendingSavePersistLocked(known);
+                }
+                // Unknown id: replay renames the parsed object at
+                // install and writeConversations persists it then.
+                kickConversationLoadLocked();
                 return;
+            }
+            List<Conversation> list = new ArrayList<>(conversationCache);
+            for (Conversation c : list) {
+                if (c != null && id.equals(c.id)) {
+                    c.title = title;
+                    c.titleManual = manual;
+                    c.titleAuto = auto;
+                    writeConversations(list);
+                    return;
+                }
             }
         }
     }
 
     /** Delete every conversation except the main one. Returns count. */
-    public synchronized int deleteAllExcept(String keepId) {
-        List<Conversation> list = conversations();
-        int before = list.size();
-        list.removeIf(c -> keepId == null || !keepId.equals(c.id));
-        writeConversations(list);
-        return before - list.size();
+    public int deleteAllExcept(String keepId) {
+        PendingConvOp op;
+        synchronized (LOCK) {
+            if (conversationCache != null) {
+                List<Conversation> list =
+                        new ArrayList<>(conversationCache);
+                int before = list.size();
+                list.removeIf(c -> c == null || keepId == null
+                        || !keepId.equals(c.id));
+                directConversationCache.keySet().removeIf(
+                        key -> keepId == null || !keepId.equals(key));
+                writeConversations(list);
+                return before - list.size();
+            }
+            // Recorded in pending order, so a save recorded after
+            // this call survives and one recorded before does not;
+            // the exact count is filled in at replay.
+            op = PendingConvOp.deleteAllExcept(keepId);
+            pendingConvOps.add(op);
+            kickConversationLoadLocked();
+        }
+        // Join the parse outside LOCK (this thread may become the
+        // loader); install replays the op before returning.
+        conversations();
+        synchronized (LOCK) {
+            return op.removedCount;
+        }
     }
 
-    public synchronized void deleteConversation(String id) {
+    public void deleteConversation(String id) {
         if (id == null) return;
-        List<Conversation> list = conversations();
-        list.removeIf(c -> id.equals(c.id));
-        writeConversations(list);
+        synchronized (LOCK) {
+            if (conversationCache != null) {
+                List<Conversation> list =
+                        new ArrayList<>(conversationCache);
+                list.removeIf(c -> c != null && id.equals(c.id));
+                directConversationCache.remove(id);
+                writeConversations(list);
+                return;
+            }
+            if (!hasLegacyConversationsLocked()) {
+                pendingConvOps.add(PendingConvOp.delete(id));
+                directConversationCache.remove(id);
+                enqueuePendingDeletePersistLocked(id);
+                kickConversationLoadLocked();
+                return;
+            }
+            // Legacy string still holds conversations: an early
+            // file delete alone would resurrect this one from the
+            // legacy copy if the process died before install.
+            // Join the parse (outside LOCK) and delete against
+            // the installed cache instead; migration then drops
+            // the legacy key with the deletion included.
+        }
+        conversations();
+        synchronized (LOCK) {
+            if (conversationCache == null) {
+                // Load failed and threw would have propagated;
+                // defensive: record the delete so it is not lost.
+                pendingConvOps.add(PendingConvOp.delete(id));
+                directConversationCache.remove(id);
+                kickConversationLoadLocked();
+                return;
+            }
+            List<Conversation> list = new ArrayList<>(conversationCache);
+            list.removeIf(c -> c != null && id.equals(c.id));
+            directConversationCache.remove(id);
+            writeConversations(list);
+        }
     }
 
+    /** Structural snapshot copy for the persist thread. */
+    private static Conversation copyConversationSnapshot(Conversation c) {
+        Conversation copy = new Conversation();
+        copy.id = c.id; copy.title = c.title;
+        copy.createdAt = c.createdAt; copy.updatedAt = c.updatedAt;
+        copy.assistantId = c.assistantId; copy.providerId = c.providerId;
+        copy.model = c.model; copy.titleManual = c.titleManual;
+        copy.titleAuto = c.titleAuto;
+        // Structural copy, NOT serialize+reparse: streaming
+        // partial saves run this on the UI thread every ~2s,
+        // and the old round-trip copied the whole history
+        // (image base64 included) twice per save. Containers
+        // are copied so later in-place edits (partial tail,
+        // star) cannot mutate the snapshot; immutable leaves
+        // (strings/numbers/booleans) are shared.
+        copy.messages = c.messages == null ? new JSONArray()
+                : copyMessagesTail(c.messages);
+        return copy;
+    }
+
+    /** Install list as the cache and schedule its persist.
+     *  LOCK must be held and the first parse must be installed
+     *  (or installing): writing a partial list before then would
+     *  make persist reconciliation delete every other file. */
     private void writeConversations(List<Conversation> list) {
+        if (conversationCache == null) {
+            // Defensive, unreachable via the public writers: keep
+            // the objects as pending saves instead of installing
+            // a partial cache. Absence-as-deletion is not honored
+            // on this path, by design (no data loss over intent).
+            for (Conversation c : list) {
+                if (c != null && c.id != null && !c.id.isEmpty()) {
+                    pendingConvOps.add(PendingConvOp.save(c));
+                    directConversationCache.put(c.id, c);
+                }
+            }
+            kickConversationLoadLocked();
+            return;
+        }
         conversationCache = new ArrayList<>(list);
-        // Serialize + write off the UI thread, coalescing bursts
-        // (send / stream-done / title saves land back to back).
-        convPersistSnapshot = conversationCache;
+        // Deep-snapshot changed conversations under LOCK: the persist
+        // thread used to serialize the same mutable Conversation /
+        // JSONArray objects the UI kept appending to, so a write
+        // could capture a half-mutated tail (or fingerprint a state
+        // that was never written). Unchanged conversations are not
+        // copied; only their ids travel for deletion reconciliation.
+        List<Conversation> snapshot = new ArrayList<>();
+        java.util.Set<String> live = new java.util.HashSet<>();
+        for (Conversation c : conversationCache) {
+            if (c == null || c.id == null || c.id.isEmpty()) continue;
+            live.add(c.id);
+            String print = conversationPrint(c);
+            synchronized (convPersistedPrint) {
+                if (print.equals(convPersistedPrint.get(c.id))) continue;
+            }
+            snapshot.add(copyConversationSnapshot(c));
+        }
+        convPersistSnapshot = snapshot;
+        convPersistLiveIds = live;
+        convPersistGen++;
         convPersistSp = sp;
         convDir();
         if (convPersistPending) return;
@@ -1383,16 +2518,99 @@ public final class AiStore {
      * unchanged fingerprint means the file on disk is already this
      * conversation and re-serializing it would be pure waste.
      */
+    /** Snapshot messages: share immutable history containers, deep
+     *  copy only the tail message that streaming mutates in place.
+     *  Full-history deep copy on every partial save was O(history)
+     *  on the UI thread; older messages are never mutated during
+     *  streaming (star edits serialize their current state). */
+    private static JSONArray copyMessagesTail(JSONArray src) {
+        JSONArray out = new JSONArray();
+        int n = src.length();
+        for (int i = 0; i < n; i++) {
+            Object v = src.opt(i);
+            out.put(i == n - 1 ? copyJson(v, 0) : v);
+        }
+        return out;
+    }
+
+    /** Structural JSON copy sharing immutable leaves. */
+    private static Object copyJson(Object v, int depth) {
+        if (depth > 24) return v;
+        if (v instanceof JSONObject) {
+            JSONObject src = (JSONObject) v;
+            JSONObject out = new JSONObject();
+            java.util.Iterator<String> keys = src.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                try {
+                    out.put(k, copyJson(src.opt(k), depth + 1));
+                } catch (Exception ignored) {
+                }
+            }
+            return out;
+        }
+        if (v instanceof JSONArray) {
+            JSONArray src = (JSONArray) v;
+            JSONArray out = new JSONArray();
+            for (int i = 0; i < src.length(); i++) {
+                out.put(copyJson(src.opt(i), depth + 1));
+            }
+            return out;
+        }
+        return v;
+    }
+
     private static String conversationPrint(Conversation c) {
         int n = c.messages == null ? 0 : c.messages.length();
         Object last = n > 0 ? c.messages.opt(n - 1) : null;
+        // Cheap copy-stable summary of the tail message. The old
+        // last.toString() serialized the whole tail (a tool image
+        // is megabytes of base64) for EVERY conversation on EVERY
+        // save, on the caller thread. Long strings contribute
+        // length + sampled hash only.
+        String lastText;
+        if (last instanceof JSONObject) {
+            JSONObject o = (JSONObject) last;
+            StringBuilder sb = new StringBuilder();
+            java.util.Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                Object v = o.opt(k);
+                sb.append(k).append('=');
+                if (v instanceof String) {
+                    String s = (String) v;
+                    if (s.length() <= 4096) {
+                        sb.append(s.hashCode());
+                    } else {
+                        sb.append(s.length()).append(':')
+                                .append(s.substring(0, 64).hashCode())
+                                .append(':')
+                                .append(s.substring(s.length() - 64)
+                                        .hashCode());
+                    }
+                } else if (v instanceof JSONArray) {
+                    sb.append('[').append(((JSONArray) v).length());
+                } else if (v instanceof JSONObject) {
+                    sb.append('{').append(((JSONObject) v).length());
+                } else {
+                    sb.append(v);
+                }
+                sb.append(';');
+            }
+            lastText = sb.toString();
+        } else {
+            lastText = last == null ? "" : String.valueOf(last);
+        }
+        // Content-based, copy-stable fingerprint. Identity hash made
+        // every deep-copied snapshot look changed forever, so each
+        // save re-copied and re-wrote every conversation.
         return c.updatedAt + "|" + n + "|"
-                + System.identityHashCode(last) + "|"
-                + (c.title == null ? 0 : c.title.hashCode()) + "|"
-                + (c.model == null ? 0 : c.model.hashCode()) + "|"
-                + (c.assistantId == null ? 0 : c.assistantId.hashCode())
-                + "|" + (c.providerId == null ? 0
-                        : c.providerId.hashCode())
+                + lastText.length() + "|" + lastText.hashCode() + "|"
+                + (c.title == null ? "" : c.title) + "|"
+                + (c.model == null ? "" : c.model) + "|"
+                + (c.assistantId == null ? "" : c.assistantId)
+                + "|" + (c.providerId == null ? "" : c.providerId)
+                + "|" + c.createdAt
                 + "|" + c.titleManual + c.titleAuto;
     }
 
@@ -1454,12 +2672,16 @@ public final class AiStore {
     }
 
     private static void persistConversationsNow() {
+        long gen = convPersistGen;
         List<Conversation> list = convPersistSnapshot;
+        java.util.Set<String> snapshotLive = convPersistLiveIds;
         SharedPreferences target = convPersistSp;
         java.io.File dir = convPersistDir;
         convPersistPending = false;
         if (list == null || dir == null) return;
-        java.util.Set<String> liveIds = new java.util.HashSet<>();
+        java.util.Set<String> liveIds = snapshotLive != null
+                ? new java.util.HashSet<>(snapshotLive)
+                : new java.util.HashSet<>();
         boolean allWritten = true;
         for (Conversation c : list) {
             if (c == null || c.id == null || c.id.isEmpty()) continue;
@@ -1498,6 +2720,12 @@ public final class AiStore {
                 }
             }
         }
+        convPersistDoneGen = Math.max(convPersistDoneGen, gen);
+        // A save landed while we were writing: its debounce may have
+        // been swallowed by convPersistPending, so requeue once.
+        if (convPersistGen != gen) {
+            PERSIST.execute(AiStore::persistConversationsNow);
+        }
         if (allWritten && convLegacyPending && target != null) {
             convLegacyPending = false;
             try {
@@ -1508,7 +2736,19 @@ public final class AiStore {
 
     /** Flush any pending conversation write (call from onPause). */
     public void flushConversations() {
-        if (!convPersistPending && convPersistSnapshot == null) return;
+        synchronized (LOCK) {
+            // Writes recorded before install already queued their
+            // own single-file persists; make sure the parse that
+            // replays + reconciles them is actually running.
+            if (conversationCache == null && !pendingConvOps.isEmpty()) {
+                kickConversationLoadLocked();
+            }
+            // Do not let the debounce window outlive a pause:
+            // enqueue the latest snapshot of every id now (still
+            // async on PERSIST, in record order vs deletes).
+            drainPendingSavePersistsLocked();
+        }
+        if (convPersistGen <= convPersistDoneGen) return;
         PERSIST.execute(AiStore::persistConversationsNow);
     }
 
@@ -1547,42 +2787,46 @@ public final class AiStore {
 
     // ---------- token usage ----------
 
-    public synchronized void addUsage(int prompt, int completion, boolean estimated) {
-        if (prompt <= 0 && completion <= 0) return;
-        try {
-            JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
-            String today = todayKey();
-            JSONObject day = all.optJSONObject(today);
-            if (day == null) day = new JSONObject();
-            day.put("prompt", day.optInt("prompt", 0) + Math.max(0, prompt));
-            day.put("completion", day.optInt("completion", 0) + Math.max(0, completion));
-            day.put("estimated", day.optBoolean("estimated", false) || estimated);
-            all.put(today, day);
-            // Keep roughly the last month; keys are yyyy-MM-dd so they sort.
-            List<String> keys = new ArrayList<>();
-            Iterator<String> it = all.keys();
-            while (it.hasNext()) keys.add(it.next());
-            keys.sort(String::compareTo);
-            while (keys.size() > 31) all.remove(keys.remove(0));
-            sp.edit().putString(K_USAGE, all.toString()).apply();
-        } catch (Exception ignored) {
+    public void addUsage(int prompt, int completion, boolean estimated) {
+        synchronized (LOCK) {
+            if (prompt <= 0 && completion <= 0) return;
+            try {
+                JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
+                String today = todayKey();
+                JSONObject day = all.optJSONObject(today);
+                if (day == null) day = new JSONObject();
+                day.put("prompt", day.optInt("prompt", 0) + Math.max(0, prompt));
+                day.put("completion", day.optInt("completion", 0) + Math.max(0, completion));
+                day.put("estimated", day.optBoolean("estimated", false) || estimated);
+                all.put(today, day);
+                // Keep roughly the last month; keys are yyyy-MM-dd so they sort.
+                List<String> keys = new ArrayList<>();
+                Iterator<String> it = all.keys();
+                while (it.hasNext()) keys.add(it.next());
+                keys.sort(String::compareTo);
+                while (keys.size() > 31) all.remove(keys.remove(0));
+                sp.edit().putString(K_USAGE, all.toString()).apply();
+            } catch (Exception ignored) {
+            }
         }
     }
 
     /** {date, prompt, completion, estimated} for today (local time). */
-    public synchronized JSONObject todayUsage() {
-        String today = todayKey();
-        JSONObject out = new JSONObject();
-        try {
-            JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
-            JSONObject day = all.optJSONObject(today);
-            out.put("date", today);
-            out.put("prompt", day == null ? 0 : day.optInt("prompt", 0));
-            out.put("completion", day == null ? 0 : day.optInt("completion", 0));
-            out.put("estimated", day != null && day.optBoolean("estimated", false));
-        } catch (Exception ignored) {
+    public JSONObject todayUsage() {
+        synchronized (LOCK) {
+            String today = todayKey();
+            JSONObject out = new JSONObject();
+            try {
+                JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
+                JSONObject day = all.optJSONObject(today);
+                out.put("date", today);
+                out.put("prompt", day == null ? 0 : day.optInt("prompt", 0));
+                out.put("completion", day == null ? 0 : day.optInt("completion", 0));
+                out.put("estimated", day != null && day.optBoolean("estimated", false));
+            } catch (Exception ignored) {
+            }
+            return out;
         }
-        return out;
     }
 
     private static String todayKey() {
@@ -1614,6 +2858,7 @@ public final class AiStore {
         if (CAT_PIP.equals(category)) return "Pip";
         if (CAT_SETTINGS.equals(category)) return "设置";
         if (CAT_APP.equals(category)) return "App 动作";
+        if (CAT_SENSITIVE.equals(category)) return "敏感读取";
         return "读取";
     }
 
@@ -1621,6 +2866,56 @@ public final class AiStore {
     public static String resolvePermission(String global, String categoryOverride) {
         if (isPermissionLevel(categoryOverride)) return categoryOverride;
         return normalizePermission(global);
+    }
+
+    /**
+     * True for http:// to a non-local host: keys, auth headers and
+     * chat content would travel unencrypted. LAN/localhost gateways
+     * are a legitimate setup and do not warn.
+     */
+    public static boolean isCleartextNonLocal(String url) {
+        if (url == null) return false;
+        String u = url.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!u.startsWith("http://")) return false;
+        String host = u.substring(7);
+        int cut = host.length();
+        for (char c : new char[]{'/', ':', '?', '#'}) {
+            int i = host.indexOf(c);
+            if (i >= 0 && i < cut) cut = i;
+        }
+        host = host.substring(0, cut);
+        int at = host.lastIndexOf('@');
+        if (at >= 0) host = host.substring(at + 1);
+        if (host.equals("localhost") || host.equals("127.0.0.1")
+                || host.equals("::1") || host.endsWith(".local")) return false;
+        if (host.startsWith("10.") || host.startsWith("192.168.")) return false;
+        if (host.startsWith("172.")) {
+            try {
+                int second = Integer.parseInt(host.split("\\.")[1]);
+                if (second >= 16 && second <= 31) return false;
+            } catch (Exception ignored) {
+            }
+        }
+        return !host.isEmpty();
+    }
+
+    /** User acknowledged cleartext for this host before. */
+    public boolean cleartextAcked(String url) {
+        return sp.getBoolean("ai2_http_ack_" + cleartextHost(url), false);
+    }
+
+    public void ackCleartext(String url) {
+        sp.edit().putBoolean("ai2_http_ack_" + cleartextHost(url), true).apply();
+    }
+
+    private static String cleartextHost(String url) {
+        try {
+            String host = new java.net.URI(url.trim()).getHost();
+            return host == null ? String.valueOf(url.hashCode())
+                    : host.toLowerCase(java.util.Locale.ROOT);
+        } catch (Exception e) {
+            return String.valueOf(url == null ? 0 : url.hashCode());
+        }
     }
 
     /** Global level, default 询问用户 (ask). */
@@ -1961,12 +3256,14 @@ public final class AiStore {
     }
 
     public void toggleFavoriteModel(String providerId, String model) {
+        synchronized (LOCK) {
         java.util.Set<String> favorites = favoriteModels();
         String key = providerId + "\u0001" + model;
         if (favorites.contains(key)) favorites.remove(key);
         else favorites.add(key);
         sp.edit().putString("ai2_favorite_models",
                 new JSONArray(favorites).toString()).apply();
+        }
     }
 
     public boolean notifyOnDone() {
@@ -1986,11 +3283,13 @@ public final class AiStore {
     }
 
     /** Raw per-day usage map {yyyy-MM-dd: {prompt, completion}}. */
-    public synchronized JSONObject usageByDay() {
-        try {
-            return new JSONObject(sp.getString(K_USAGE, "{}"));
-        } catch (Exception e) {
-            return new JSONObject();
+    public JSONObject usageByDay() {
+        synchronized (LOCK) {
+            try {
+                return new JSONObject(sp.getString(K_USAGE, "{}"));
+            } catch (Exception e) {
+                return new JSONObject();
+            }
         }
     }
 
@@ -2014,62 +3313,94 @@ public final class AiStore {
         return "ai2_ext_" + (kind == null ? EXT_QUICK : kind);
     }
 
-    public synchronized List<ExtensionItem> extensions(String kind) {
-        List<ExtensionItem> out = new ArrayList<>();
-        try {
-            JSONArray a = new JSONArray(sp.getString(extKey(kind), "[]"));
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject o = a.optJSONObject(i);
-                if (o == null) continue;
-                ExtensionItem item = new ExtensionItem();
-                item.id = o.optString("id", "");
-                item.name = o.optString("name", "");
-                item.content = o.optString("content", "");
-                item.keywords = o.optString("keywords", "");
-                item.enabled = o.optBoolean("enabled", true);
-                if (!item.content.trim().isEmpty()) out.add(item);
-            }
-        } catch (Exception ignored) {
-        }
-        return out;
+    private static ExtensionItem copyExtension(ExtensionItem item) {
+        ExtensionItem c = new ExtensionItem();
+        c.id = item.id;
+        c.name = item.name;
+        c.content = item.content;
+        c.keywords = item.keywords;
+        c.enabled = item.enabled;
+        return c;
     }
 
-    public synchronized void saveExtension(String kind, ExtensionItem item) {
-        if (item == null || item.content == null
-                || item.content.trim().isEmpty()) return;
-        if (!BuildConfig.DEV_TOOLS && (isSelfCheckText(item.name)
-                || isSelfCheckText(item.content))) return;
-        if (item.id == null || item.id.isEmpty()) {
-            item.id = java.util.UUID.randomUUID().toString();
-        }
-        if (item.name == null || item.name.trim().isEmpty()) {
-            String first = item.content.trim().split("\n")[0].trim();
-            item.name = first.length() > 20
-                    ? first.substring(0, 20) + "…" : first;
-        }
-        List<ExtensionItem> list = extensions(kind);
-        boolean replaced = false;
-        for (int i = 0; i < list.size(); i++) {
-            if (item.id.equals(list.get(i).id)) {
-                list.set(i, item);
-                replaced = true;
-                break;
+    public List<ExtensionItem> extensions(String kind) {
+        synchronized (LOCK) {
+            String key = extKey(kind);
+            List<ExtensionItem> cached = extensionCache.get(key);
+            if (cached == null) {
+                cached = new ArrayList<>();
+                try {
+                    JSONArray a = new JSONArray(sp.getString(key, "[]"));
+                    for (int i = 0; i < a.length(); i++) {
+                        JSONObject o = a.optJSONObject(i);
+                        if (o == null) continue;
+                        ExtensionItem item = new ExtensionItem();
+                        item.id = o.optString("id", "");
+                        item.name = o.optString("name", "");
+                        item.content = o.optString("content", "");
+                        item.keywords = o.optString("keywords", "");
+                        item.enabled = o.optBoolean("enabled", true);
+                        if (!item.content.trim().isEmpty()) cached.add(item);
+                    }
+                } catch (Exception ignored) {
+                }
+                extensionCache.put(key, cached);
             }
+            List<ExtensionItem> out = new ArrayList<>(cached.size());
+            for (ExtensionItem item : cached) {
+                if (!BuildConfig.DEV_TOOLS
+                        && (isSelfCheckText(item.name)
+                                || isSelfCheckText(item.content))) {
+                    continue;
+                }
+                out.add(copyExtension(item));
+            }
+            return out;
         }
-        if (!replaced) list.add(0, item);
-        writeExtensions(kind, list);
     }
 
-    public synchronized void deleteExtension(String kind, String id) {
-        List<ExtensionItem> list = extensions(kind);
-        list.removeIf(item -> id != null && id.equals(item.id));
-        writeExtensions(kind, list);
+    public void saveExtension(String kind, ExtensionItem item) {
+        synchronized (LOCK) {
+            if (item == null || item.content == null
+                    || item.content.trim().isEmpty()) return;
+            if (!BuildConfig.DEV_TOOLS && (isSelfCheckText(item.name)
+                    || isSelfCheckText(item.content))) return;
+            if (item.id == null || item.id.isEmpty()) {
+                item.id = java.util.UUID.randomUUID().toString();
+            }
+            if (item.name == null || item.name.trim().isEmpty()) {
+                String first = item.content.trim().split("\n")[0].trim();
+                item.name = first.length() > 20
+                        ? first.substring(0, 20) + "…" : first;
+            }
+            List<ExtensionItem> list = extensions(kind);
+            boolean replaced = false;
+            for (int i = 0; i < list.size(); i++) {
+                if (item.id.equals(list.get(i).id)) {
+                    list.set(i, item);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) list.add(0, item);
+            writeExtensions(kind, list);
+        }
+    }
+
+    public void deleteExtension(String kind, String id) {
+        synchronized (LOCK) {
+            List<ExtensionItem> list = extensions(kind);
+            list.removeIf(item -> id != null && id.equals(item.id));
+            writeExtensions(kind, list);
+        }
     }
 
     private void writeExtensions(String kind, List<ExtensionItem> list) {
         JSONArray a = new JSONArray();
+        List<ExtensionItem> cached = new ArrayList<>(list.size());
         try {
             for (ExtensionItem item : list) {
+                cached.add(copyExtension(item));
                 JSONObject o = new JSONObject();
                 o.put("id", item.id);
                 o.put("name", item.name);
@@ -2080,6 +3411,7 @@ public final class AiStore {
             }
         } catch (Exception ignored) {
         }
+        extensionCache.put(extKey(kind), cached);
         sp.edit().putString(extKey(kind), a.toString()).apply();
     }
 

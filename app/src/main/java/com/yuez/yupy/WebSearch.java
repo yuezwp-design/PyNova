@@ -106,17 +106,11 @@ public final class WebSearch {
             if (code < 200 || code >= 300) {
                 throw new Exception("搜索请求失败（HTTP " + code + "）");
             }
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(conn.getInputStream(),
-                            StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null
-                        && sb.length() < 600000) {
-                    sb.append(line).append('\n');
-                }
-            }
-            return sb.toString();
+            // Byte-capped read: readLine() let one endless line
+            // blow past the char cap into OOM.
+            byte[] bytes = Io.readUpTo(conn.getInputStream(),
+                    1024L * 1024);
+            return new String(bytes, StandardCharsets.UTF_8);
         } finally {
             conn.disconnect();
         }

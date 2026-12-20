@@ -89,6 +89,9 @@ final class TempFiles {
         if (kids == null) return;
         String rootPath = root.getAbsolutePath();
         for (File kid : kids) {
+            // Never follow a symlink out of the temp area: listing
+            // (and cleanup below) must stay inside cache/临时运行.
+            if (Io.isSymlink(kid)) continue;
             if (kid.isDirectory()) {
                 collectRows(root, kid, rows, depth + 1);
             } else if (kid.isFile()) {
@@ -107,6 +110,9 @@ final class TempFiles {
     /** One-time move of legacy projects/临时运行 into cache. */
     private static void migrateLegacy(Context ctx, File dir) {
         if (legacyMigrated) return;
+        // Mark attempted for this process even on failure (no scan
+        // on every temp write), but only delete the legacy tree
+        // when the copy fully succeeded below.
         legacyMigrated = true;
         try {
             File legacy = new File(new Prefs(ctx).projectsDir(), DIR_NAME);
@@ -124,9 +130,15 @@ final class TempFiles {
         if (kids == null) return true;
         if (!to.exists()) to.mkdirs();
         for (File kid : kids) {
+            if (Io.isSymlink(kid)) continue; // link itself stays legacy-side
             File dest = new File(to, kid.getName());
             if (kid.isDirectory()) {
                 ok &= copyTree(kid, dest);
+            } else if (dest.exists() && dest.length() != kid.length()) {
+                // Same name, different content: keeping both is
+                // impossible here, so fail the migration and keep
+                // the legacy tree instead of deleting the original.
+                ok = false;
             } else if (!dest.exists()) {
                 try (java.io.InputStream in =
                              new java.io.FileInputStream(kid);
@@ -145,6 +157,7 @@ final class TempFiles {
     }
 
     private static void deleteTree(File f) {
+        if (Io.isSymlink(f)) { f.delete(); return; }
         File[] kids = f.listFiles();
         if (kids != null) for (File kid : kids) deleteTree(kid);
         f.delete();
@@ -183,18 +196,23 @@ final class TempFiles {
             prune(py, MAX_PY_FILES, MAX_PY_BYTES, cutoff);
             prune(other, MAX_OTHER_FILES, MAX_OTHER_BYTES, 0L);
             removeEmptyDirs(dir, cutoff, true);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             // Cleanup is best-effort; never block a run on it.
         }
     }
 
     private static void collect(File dir, List<File> py,
                                 List<File> other, int depth) {
-        if (depth > 4) return;
+        // Deep trees (extracted datasets) must still be bounded;
+        // 16 levels covers real nesting without stack risk.
+        if (depth > 16) return;
         File[] kids = dir.listFiles();
         if (kids == null) return;
         for (File kid : kids) {
-            if (kid.isDirectory()) {
+            if (Io.isSymlink(kid)) {
+                // Prune may delete the link itself, never its target.
+                other.add(kid);
+            } else if (kid.isDirectory()) {
                 collect(kid, py, other, depth + 1);
             } else if (kid.isFile()) {
                 if (kid.getName().toLowerCase(Locale.US).endsWith(".py")) {
@@ -215,7 +233,17 @@ final class TempFiles {
         for (int i = 0; i < files.size(); i++) {
             File f = files.get(i);
             boolean aged = cutoff > 0 && f.lastModified() < cutoff;
-            if (aged || i >= maxFiles || keptBytes + f.length() > maxBytes) {
+            // The newest file is never size-pruned: a single run
+            // output over the byte budget (e.g. a big saved figure)
+            // used to vanish at the next cleanup. Bounds resume
+            // from the second-newest file on.
+            // Grace period: a file written in the last 10
+            // minutes may still be running / referenced.
+            boolean fresh = f.lastModified()
+                    > System.currentTimeMillis() - 600_000L;
+            boolean sizePrune = i > 0 && !fresh
+                    && (i >= maxFiles || keptBytes + f.length() > maxBytes);
+            if (aged || sizePrune) {
                 f.delete();
             } else {
                 keptBytes += f.length();
@@ -228,7 +256,9 @@ final class TempFiles {
         File[] kids = dir.listFiles();
         if (kids != null) {
             for (File kid : kids) {
-                if (kid.isDirectory()) removeEmptyDirs(kid, cutoff, false);
+                if (kid.isDirectory() && !Io.isSymlink(kid)) {
+                    removeEmptyDirs(kid, cutoff, false);
+                }
             }
         }
         if (!isRoot && dir.lastModified() < cutoff) {

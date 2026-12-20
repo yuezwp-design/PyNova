@@ -39,12 +39,17 @@ public final class Ui {
     public static boolean dark;
     public static int BG, CARD, BORDER, TEXT, MUTED, FAINT, TRACK;
     public static int BLUE, BLUE_DARK, BLUE_SOFT, YELLOW, RED, RED_SOFT, GREEN;
-    public static final int MENU_DARK_BG = 0xFF1F201D;
+    public static final int MENU_DARK_BG = 0xFF262723;
     public static final int MENU_DARK_FG = 0xFFF2F1EC;
     public static final int MENU_DARK_MUTED = 0xFFA8A9A2;
     // Minimal Studio tokens: one radius/spacing/type scale app-wide.
-    public static final int PAGE_PAD = 20, R_CARD = 14, R_INFO = 16,
-            R_SHEET = 24, R_CTRL = 12, ROW_H = 64, ICON = 22;
+    public static final int PAGE_PAD = 20, ROW_H = 64, ICON = 22;
+    public static int R_CARD = 14, R_INFO = 16, R_SHEET = 24, R_CTRL = 12;
+    public static int SHADOW_LEVEL = 2, BORDER_WIDTH = 1;
+    public static String BUTTON_LAYOUT = "horizontal";
+    public static final String[][] SHAPES = {
+            {"classic", "经典"}, {"rounded", "大圆角"}, {"sharp", "锐利直角"},
+            {"soft", "柔和卡片"}, {"flat", "扁平无影"}, {"outline", "描边窗口"}};
     private static final java.util.Map<Activity, String> appliedSignatures =
             new java.util.WeakHashMap<>();
 
@@ -115,25 +120,164 @@ public final class Ui {
     }
 
 
-    private static void setPalette(boolean d) {
-        dark = d;
-        if (d) {
-            // Minimal Studio dark: charcoal, lifted neutral surfaces,
-            // soft olive-gold only as a small accent.
-            BG = 0xFF171815; CARD = 0xFF1F201D; BORDER = 0xFF2C2D29; TRACK = 0xFF262723;
-            TEXT = 0xFFF2F1EC; MUTED = 0xFFA8A9A2; FAINT = 0xFF777872;
-            BLUE = 0xFFA18B4E; BLUE_DARK = 0xFFC9B37E; BLUE_SOFT = 0xFF262723;
-            YELLOW = 0xFFC9B37E; RED = 0xFFE08A8A; RED_SOFT = 0xFF332222;
-            GREEN = 0xFF5FBF8F;
-        } else {
-            // Minimal Studio light: warm white, ink, graphite,
-            // olive-gold accent; soft fills stay neutral, not cream.
-            BG = 0xFFF7F7F5; CARD = 0xFFFFFFFF; BORDER = 0xFFE9E9E5; TRACK = 0xFFEFEFEC;
-            TEXT = 0xFF191A18; MUTED = 0xFF777872; FAINT = 0xFFA5A69F;
-            BLUE = 0xFF191A18; BLUE_DARK = 0xFFA18B4E; BLUE_SOFT = 0xFFEFEFEC;
-            YELLOW = 0xFFA18B4E; RED = 0xFFC0453E; RED_SOFT = 0xFFF6E9E8;
-            GREEN = 0xFF39966B;
+    public static String style = "studio";
+    public static int customKeyword, customString, customNumber;
+    public static final String[][] STYLES = {
+            {"system", "根据系统"}, {"studio", "简约工作室"}, {"ocean", "海洋蓝"}, {"forest", "森林绿"},
+            {"sunset", "落日橙"}, {"violet", "紫罗兰"}, {"rose", "玫瑰粉"},
+            {"mono", "黑白极简"}, {"mint", "薄荷青"}};
+    private static int systemAccent = 0;
+    private static int accent(boolean d, String st) {
+        if ("system".equals(st) && systemAccent != 0) return systemAccent;
+        switch (st) {
+            case "ocean": return d ? 0xFF6CB8E8 : 0xFF1565A6;
+            case "forest": return d ? 0xFF7BC47F : 0xFF2E7D32;
+            case "sunset": return d ? 0xFFFFAB7A : 0xFFD3542E;
+            case "violet": return d ? 0xFFB39DDB : 0xFF6A4C9C;
+            case "rose": return d ? 0xFFF2A7BB : 0xFFC2185B;
+            case "mono": return d ? 0xFFF2F2F2 : 0xFF111111;
+            case "mint": return d ? 0xFF7ED3C6 : 0xFF0E7C6B;
+            default: return d ? 0xFFC9B37E : 0xFFA18B4E;
         }
+    }
+    private static void setPalette(boolean d) { setPalette(d, style, null); }
+    private static void setPalette(boolean d, String st, org.json.JSONObject custom) {
+        dark = d; style = st == null ? "studio" : st;
+        int acc = accent(d, style);
+        if (d) {
+            BG = 0xFF1E1F1C; CARD = 0xFF262723; BORDER = 0xFF3D3E37; TRACK = 0xFF2E2F2A;
+            TEXT = 0xFFF2F1EC; MUTED = 0xFFA8A9A2; FAINT = 0xFF8A8B84;
+            BLUE = acc; BLUE_DARK = acc; BLUE_SOFT = TRACK;
+            YELLOW = acc; RED = 0xFFE08A8A; RED_SOFT = 0xFF332222; GREEN = 0xFF5FBF8F;
+            if ("ocean".equals(style)) { BG=0xFF0E1720; CARD=0xFF16222E; TRACK=0xFF1C2C3A; BORDER=0xFF2A3D4F; }
+            if ("forest".equals(style)) { BG=0xFF101A12; CARD=0xFF18241A; TRACK=0xFF1F2E21; BORDER=0xFF2E4231; }
+            if ("sunset".equals(style)) { BG=0xFF1E1410; CARD=0xFF2A1D16; TRACK=0xFF36261C; BORDER=0xFF4A3427; }
+            if ("violet".equals(style)) { BG=0xFF171221; CARD=0xFF211A30; TRACK=0xFF2A213D; BORDER=0xFF3B2F54; }
+            if ("rose".equals(style)) { BG=0xFF1E1216; CARD=0xFF2A1A20; TRACK=0xFF36222A; BORDER=0xFF4A2F3A; }
+            if ("mono".equals(style)) { BG=0xFF111111; CARD=0xFF1B1B1B; TRACK=0xFF262626; BORDER=0xFF333333; }
+            if ("mint".equals(style)) { BG=0xFF0F1B19; CARD=0xFF172622; TRACK=0xFF1E302C; BORDER=0xFF2B423D; }
+        } else {
+            BG = 0xFFF7F7F5; CARD = 0xFFFFFFFF; BORDER = 0xFFE0E0DA; TRACK = 0xFFEFEFEC;
+            TEXT = 0xFF191A18; MUTED = 0xFF6E6F6A; FAINT = 0xFF6B6C66;
+            BLUE = "studio".equals(style) ? 0xFF191A18 : acc; BLUE_DARK = acc; BLUE_SOFT = TRACK;
+            YELLOW = acc; RED = 0xFFC0453E; RED_SOFT = 0xFFF6E9E8; GREEN = 0xFF2E7D52;
+            if ("ocean".equals(style)) { BG=0xFFF2F7FB; TRACK=0xFFE3EEF6; BORDER=0xFFCFE0EE; }
+            if ("forest".equals(style)) { BG=0xFFF3F8F3; TRACK=0xFFE4F0E4; BORDER=0xFFCFE3CF; }
+            if ("sunset".equals(style)) { BG=0xFFFFF6F0; TRACK=0xFFFBE8DA; BORDER=0xFFF3D5BE; }
+            if ("violet".equals(style)) { BG=0xFFF6F3FB; TRACK=0xFFEBE4F6; BORDER=0xFFDCD0EF; }
+            if ("rose".equals(style)) { BG=0xFFFFF4F7; TRACK=0xFFFBE4EC; BORDER=0xFFF4CFDC; }
+            if ("mono".equals(style)) { BG=0xFFFAFAFA; TRACK=0xFFEEEEEE; BORDER=0xFFDDDDDD; }
+            if ("mint".equals(style)) { BG=0xFFF0FAF7; TRACK=0xFFDFF3EC; BORDER=0xFFC7E7DB; }
+        }
+        BLUE_SOFT = TRACK;
+        if (custom != null) {
+            // Custom themes are user/imported data: force opaque and
+            // repair unreadable combinations instead of trusting hex
+            // values (white-on-white imports used to blank the app,
+            // and a dark custom bg under a light shell inverted the
+            // editor bars). Derived tokens stay distinct so tracks,
+            // borders and muted text never collapse into the card.
+            BG = opaque(parseColor(custom.optString("bg"), BG));
+            CARD = opaque(parseColor(custom.optString("card"), CARD));
+            TEXT = ensureContrastBoth(opaque(parseColor(
+                    custom.optString("text"), TEXT)), BG, CARD, 4.5);
+            int a = ensureContrastBoth(opaque(parseColor(
+                    custom.optString("accent"), acc)), BG, CARD, 3.0);
+            BLUE = a; BLUE_DARK = a; YELLOW = a;
+            TRACK = blend(CARD, TEXT, luminance(CARD) < 0.5 ? 0.14f : 0.08f);
+            BLUE_SOFT = blend(CARD, a, 0.16f);
+            BORDER = blend(CARD, TEXT, 0.28f);
+            MUTED = ensureContrastBoth(blend(TEXT, BG, 0.32f), BG, CARD, 3.5);
+            FAINT = ensureContrastBoth(blend(TEXT, BG, 0.48f), BG, CARD, 3.0);
+            RED = ensureContrastBoth(RED, BG, CARD, 3.0);
+            GREEN = ensureContrastBoth(GREEN, BG, CARD, 3.0);
+            RED_SOFT = blend(CARD, RED, 0.14f);
+            int editorBg = luminance(BG) < 0.18 ? BG : CARD;
+            customKeyword = ensureContrast(opaque(parseColor(
+                    custom.optString("keyword"), a)), editorBg, 3.0);
+            customString = ensureContrast(opaque(parseColor(
+                    custom.optString("string"), a)), editorBg, 3.0);
+            customNumber = ensureContrast(opaque(parseColor(
+                    custom.optString("number"), a)), editorBg, 3.0);
+            dark = luminance(BG) < 0.18;
+        } else { customKeyword = customString = customNumber = 0; }
+    }
+
+    public static int opaque(int color) { return color | 0xFF000000; }
+    public static double luminance(int color) {
+        double r = channel(Color.red(color));
+        double g = channel(Color.green(color));
+        double b = channel(Color.blue(color));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    private static double channel(int v) {
+        double c = v / 255.0;
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+    public static double contrast(int a, int b) {
+        double x = luminance(a) + 0.05, y = luminance(b) + 0.05;
+        return Math.max(x, y) / Math.min(x, y);
+    }
+    /** Black or white, whichever reads better on this fill. */
+    public static int contrastText(int bg) {
+        return contrast(0xFF000000, bg) >= contrast(0xFFFFFFFF, bg)
+                ? 0xFF191A18 : 0xFFFFFFFF;
+    }
+    public static int blend(int color, int other, float t) {
+        t = Math.max(0f, Math.min(1f, t));
+        int r = Math.round(Color.red(color) * (1 - t) + Color.red(other) * t);
+        int g = Math.round(Color.green(color) * (1 - t) + Color.green(other) * t);
+        int b = Math.round(Color.blue(color) * (1 - t) + Color.blue(other) * t);
+        return Color.rgb(r, g, b);
+    }
+    /** Move fg toward black/white (whichever contrasts bg) until readable. */
+    public static int ensureContrast(int fg, int bg, double min) {
+        fg = opaque(fg); bg = opaque(bg);
+        if (contrast(fg, bg) >= min) return fg;
+        int target = contrast(0xFF000000, bg) >= contrast(0xFFFFFFFF, bg)
+                ? 0xFF000000 : 0xFFFFFFFF;
+        for (float t = 0.1f; t <= 1.001f; t += 0.1f) {
+            int c = blend(fg, target, Math.min(1f, t));
+            if (contrast(c, bg) >= min) return c;
+        }
+        return target;
+    }
+    /** Search black/white/grey ramp for a color readable on both
+     *  surfaces; alternating single-surface repair oscillates when
+     *  BG and CARD have opposite polarity. Falls back to the best
+     *  worst-case contrast found. */
+    public static int ensureContrastBoth(int fg, int bg, int card, double min) {
+        fg = opaque(fg);
+        if (contrast(fg, bg) >= min && contrast(fg, card) >= min) return fg;
+        int best = fg; double bestScore = Math.min(contrast(fg, bg), contrast(fg, card));
+        for (int target : new int[]{0xFF000000, 0xFFFFFFFF}) {
+            for (float t = 0.05f; t <= 1.001f; t += 0.05f) {
+                int c = blend(fg, target, Math.min(1f, t));
+                double score = Math.min(contrast(c, bg), contrast(c, card));
+                if (score > bestScore) { bestScore = score; best = c; }
+                if (score >= min) return c;
+            }
+        }
+        return best;
+    }
+    public static int parseColor(String hex, int fallback) {
+        try {
+            if (hex == null || hex.isEmpty()) return fallback;
+            String h = hex.trim(); if (!h.startsWith("#")) h = "#" + h;
+            return Color.parseColor(h);
+        } catch (Exception e) { return fallback; }
+    }
+    public static org.json.JSONObject activeCustom(Prefs prefs) {
+        try {
+            String name = prefs.activeCustomTheme();
+            if (name == null || name.isEmpty()) return null;
+            org.json.JSONArray arr = new org.json.JSONArray(prefs.customThemes());
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.optJSONObject(i);
+                if (o != null && name.equals(o.optString("name"))) return o;
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     /**
@@ -142,7 +286,18 @@ public final class Ui {
      */
     public static void applyTheme(Activity a) {
         Prefs prefs = new Prefs(a);
-        setPalette(prefs.shellDark());
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            try { systemAccent = a.getColor(prefs.shellDark()
+                    ? android.R.color.system_accent1_200
+                    : android.R.color.system_accent1_600); }
+            catch (Exception ignored) { systemAccent = 0; }
+        }
+        R_CARD = prefs.cardRadius(); R_INFO = Math.min(32, R_CARD + 2);
+        R_SHEET = prefs.windowRadius(); R_CTRL = prefs.iconCorner();
+        SHADOW_LEVEL = 0; // shadows removed app-wide (user order)
+        BORDER_WIDTH = prefs.borderWidth();
+        BUTTON_LAYOUT = prefs.buttonLayout();
+        setPalette(prefs.shellDark(), prefs.styleTheme(), activeCustom(prefs));
         appliedSignatures.put(a, prefs.themeSignature());
         Window w = a.getWindow();
         if (w != null) {
@@ -228,9 +383,86 @@ public final class Ui {
         hs.setClipToPadding(false);
     }
 
+    private static float cachedDensity;
+    /** Split layout gate: the landscape-version switch must actually
+     *  control the split (phone landscape ~800dp wide previously got
+     *  no split with the switch ON, tablet portrait got one with it
+     *  OFF). Switch on + >=600dp wide = split; real tablets
+     *  (smallest width >=600dp) split at >=720dp regardless. */
+    public static boolean isWide(Context c) {
+        android.content.res.Configuration cfg =
+                c.getResources().getConfiguration();
+        if (cfg.screenWidthDp < 600) return false;
+        if (new Prefs(c).landscapeVersion()) return true;
+        return cfg.smallestScreenWidthDp >= 600 && cfg.screenWidthDp >= 720;
+    }
+    /** Narrow breakpoint: top bars drop decoration below this. */
+    public static boolean isNarrow(Context c) {
+        return c.getResources().getConfiguration().screenWidthDp < 360;
+    }
+    /** Narrow screen OR large system font: text rows that fit at
+     *  360dp/1.0x squeeze to zero width at fontScale 1.3. */
+    public static boolean isTightText(Context c) {
+        android.content.res.Configuration cfg =
+                c.getResources().getConfiguration();
+        return cfg.screenWidthDp < 360 || cfg.fontScale >= 1.25f
+                || (cfg.screenWidthDp < 400
+                        && !"zh".equals(I18n.resolved(c)));
+    }
+    public static boolean isLandscape(Context c) {
+        return c.getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+    }
+    /** Short-height (phone landscape) compact tier. */
+    public static boolean isCompactHeight(Context c) {
+        return c.getResources().getConfiguration().screenHeightDp < 500;
+    }
+    /** Palette preview without mutating global tokens:
+     *  {bg, card, accent, text, track} for a style id. */
+    public static int[] previewColors(String st, boolean d) {
+        int acc = accent(d, st);
+        int bg, card, text, track;
+        if (d) {
+            bg = 0xFF1E1F1C; card = 0xFF262723; text = 0xFFF2F1EC; track = 0xFF2E2F2A;
+            switch (st) {
+                case "ocean": bg=0xFF0E1720; card=0xFF16222E; track=0xFF1C2C3A; break;
+                case "forest": bg=0xFF101A12; card=0xFF18241A; track=0xFF1F2E21; break;
+                case "sunset": bg=0xFF1E1410; card=0xFF2A1D16; track=0xFF36261C; break;
+                case "violet": bg=0xFF171221; card=0xFF211A30; track=0xFF2A213D; break;
+                case "rose": bg=0xFF1E1216; card=0xFF2A1A20; track=0xFF36222A; break;
+                case "mono": bg=0xFF111111; card=0xFF1B1B1B; track=0xFF262626; break;
+                case "mint": bg=0xFF0F1B19; card=0xFF172622; track=0xFF1E302C; break;
+                default: break;
+            }
+        } else {
+            bg = 0xFFF7F7F5; card = 0xFFFFFFFF; text = 0xFF191A18; track = 0xFFEFEFEC;
+            switch (st) {
+                case "ocean": bg=0xFFF2F7FB; track=0xFFE3EEF6; break;
+                case "forest": bg=0xFFF3F8F3; track=0xFFE4F0E4; break;
+                case "sunset": bg=0xFFFFF6F0; track=0xFFFBE8DA; break;
+                case "violet": bg=0xFFF6F3FB; track=0xFFEBE4F6; break;
+                case "rose": bg=0xFFFFF4F7; track=0xFFFBE4EC; break;
+                case "mono": bg=0xFFFAFAFA; track=0xFFEEEEEE; break;
+                case "mint": bg=0xFFF0FAF7; track=0xFFDFF3EC; break;
+                default: break;
+            }
+        }
+        return new int[]{bg, card, acc, text, track};
+    }
+    public static java.util.concurrent.ExecutorService safeExec() {
+        java.util.concurrent.ThreadPoolExecutor e =
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(),
+                r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
+        e.setRejectedExecutionHandler(
+            new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+        return e;
+    }
     public static int dp(Context c, float v) {
-        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                c.getResources().getDisplayMetrics()));
+        float d = c.getResources().getDisplayMetrics().density;
+        if (d != cachedDensity) cachedDensity = d;
+        return Math.round(v * cachedDensity);
     }
 
     /** Material emphasized-decelerate curve: fast start, soft landing,
@@ -250,8 +482,29 @@ public final class Ui {
 
     public static GradientDrawable bgStroke(int color, int stroke, float radiusDp, Context c) {
         GradientDrawable d = bg(color, radiusDp, c);
-        d.setStroke(Math.max(1, dp(c, 1)), stroke);
+        d.setStroke(Math.max(0, dp(c, Math.max(0, BORDER_WIDTH))), stroke);
         return d;
+    }
+
+    public static GradientDrawable bgStrokeWidth(int color, int stroke,
+            float radiusDp, float widthDp, Context c) {
+        GradientDrawable d = bg(color, radiusDp, c);
+        d.setStroke(Math.max(1, dp(c, widthDp)), stroke);
+        return d;
+    }
+
+    /** Floating layer surface (menu/dialog/sheet): tinted away from
+     *  the page/editor white plus a clearly visible border, since
+     *  shadows are removed app-wide (Yue: 菜单编辑器悬浮球都是白色
+     *  分不清层级). */
+    public static int panelColor() {
+        return blend(CARD, TEXT, dark ? 0.10f : 0.055f);
+    }
+    public static int panelBorder() {
+        return blend(BORDER, TEXT, dark ? 0.45f : 0.38f);
+    }
+    public static GradientDrawable panelBg(float radiusDp, Context c) {
+        return bgStrokeWidth(panelColor(), panelBorder(), radiusDp, 1.5f, c);
     }
 
     /**
@@ -291,12 +544,17 @@ public final class Ui {
      *  vertically inset so a 44dp touch target never reads as a
      *  circle/pill. Never 999/half-height here. */
     public static Drawable selectionBg(Context c) {
-        return new android.graphics.drawable.InsetDrawable(
-                bg(BLUE_SOFT, R_SELECT, c), 0, dp(c, 4), 0, dp(c, 4));
+        return selectionBg(c, BLUE_SOFT);
     }
     public static Drawable selectionBg(Context c, int color) {
-        return new android.graphics.drawable.InsetDrawable(
-                bg(color, R_SELECT, c), 0, dp(c, 4), 0, dp(c, 4));
+        // LayerDrawable inset, not InsetDrawable: InsetDrawable
+        // reports padding and setBackground then overwrote the
+        // view's own padding (tablet settings nav selected item
+        // text stuck to the left edge).
+        LayerDrawable layers = new LayerDrawable(
+                new Drawable[]{bg(color, R_SELECT, c)});
+        layers.setLayerInset(0, 0, dp(c, 4), 0, dp(c, 4));
+        return layers;
     }
     public static Drawable tabUnderline(Context c) {
         return selectionBg(c);
@@ -307,16 +565,121 @@ public final class Ui {
         // Grouped block card: soft surface + hairline + one radius
         // token, no shadow. List rows keep flatBg hairlines; only
         // genuinely grouped content (search/entries/code) is a card.
-        return bgStroke(CARD, BORDER, R_CARD, c);
+        return flatBg(c);
     }
 
+    /**
+     * Soft rounded shadow: elevation alone casts a RECTANGULAR
+     * shadow (default outline is the view bounds), which showed as
+     * grey blocks spilling past dialog/menu rounded corners
+     * (Yue, real device). Pin the outline to the same corner
+     * radius as the background and clip to it; callers must leave
+     * transparent margin around the view (window/popup padding)
+     * or the window edge still clips the shadow flat.
+     */
+    public static void roundedShadow(View v, float radiusDp,
+                                     float elevationDp) {
+        final float r = dp(v.getContext(), radiusDp);
+        v.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view,
+                                   android.graphics.Outline outline) {
+                float rad = Math.min(r, Math.min(view.getWidth(),
+                        view.getHeight()) / 2f);
+                outline.setRoundRect(0, 0, view.getWidth(),
+                        view.getHeight(), rad);
+            }
+        });
+        v.setClipToOutline(true);
+        v.setElevation(0); // no shadows app-wide
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            v.setOutlineAmbientShadowColor(0x33000000);
+            v.setOutlineSpotShadowColor(0x26000000);
+        }
+    }
+
+    private static final java.util.Map<String, Typeface> fontCache = new java.util.HashMap<>();
+    public static final String[][] FONTS = {
+            {"system", "系统默认"}, {"monospace", "系统等宽"}, {"sans", "系统无衬线"},
+            {"serif", "系统衬线"}, {"dejavu-mono", "DejaVu Mono"},
+            {"liberation-mono", "Liberation Mono"}, {"noto-mono", "Noto Sans Mono"},
+            {"dejavu-sans", "DejaVu Sans"}, {"liberation-serif", "Liberation Serif"},
+            {"dejavu-serif-cond", "DejaVu Serif Condensed"},
+            {"noto-sans-sc", "思源黑体 SC"}, {"noto-serif-sc", "思源宋体 SC"},
+            {"noto-mono-sc", "思源等宽 SC"}, {"custom", "导入的字体"}};
+    public static Typeface typeface(Context c, boolean code, boolean bold) {
+        Prefs prefs = new Prefs(c);
+        String key = code ? prefs.codeFont() : prefs.uiFont();
+        int weight = prefs.fontWeight();
+        String ck = key + "|" + weight + "|" + bold + ("custom".equals(key) ? "|" + new java.io.File(prefs.customFontPath()).length() + "|" + new java.io.File(prefs.customFontPath()).lastModified() : "");
+        Typeface hit = fontCache.get(ck);
+        if (hit != null) return hit;
+        Typeface base;
+        try {
+            if ("custom".equals(key) && !prefs.customFontPath().isEmpty()) {
+                base = Typeface.createFromFile(prefs.customFontPath());
+            } else if (key.contains("-")) {
+                try { base = Typeface.createFromAsset(c.getAssets(), "fonts/" + key + ".ttf"); }
+                catch (Exception e2) { base = Typeface.createFromAsset(c.getAssets(), "fonts/" + key + ".otf"); }
+            } else if ("serif".equals(key)) base = Typeface.SERIF;
+            else if ("sans".equals(key)) base = Typeface.SANS_SERIF;
+            else if ("monospace".equals(key)) base = Typeface.MONOSPACE;
+            else base = Typeface.DEFAULT;
+        } catch (Exception e) { base = code ? Typeface.MONOSPACE : Typeface.DEFAULT; }
+        Typeface out;
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            out = Typeface.create(base, bold ? Math.max(weight, 700) : weight, false);
+        } else {
+            out = Typeface.create(base, bold || weight >= 600 ? Typeface.BOLD : Typeface.NORMAL);
+        }
+        if (fontCache.size() >= 16) fontCache.clear();
+        fontCache.put(ck, out);
+        return out;
+    }
+    /** Typeface for an arbitrary font key (font-page previews). */
+    public static Typeface typefaceFor(Context c, String key, boolean bold) {
+        try {
+            Typeface base;
+            if ("custom".equals(key)) {
+                String path = new Prefs(c).customFontPath();
+                base = path.isEmpty() ? Typeface.DEFAULT
+                        : Typeface.createFromFile(path);
+            } else if (key.contains("-")) {
+                try { base = Typeface.createFromAsset(c.getAssets(), "fonts/" + key + ".ttf"); }
+                catch (Exception e2) { base = Typeface.createFromAsset(c.getAssets(), "fonts/" + key + ".otf"); }
+            } else if ("serif".equals(key)) base = Typeface.SERIF;
+            else if ("sans".equals(key)) base = Typeface.SANS_SERIF;
+            else if ("monospace".equals(key)) base = Typeface.MONOSPACE;
+            else base = Typeface.DEFAULT;
+            return Typeface.create(base, bold ? Typeface.BOLD : Typeface.NORMAL);
+        } catch (Exception e) {
+            return bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT;
+        }
+    }
     public static TextView text(Context c, String s, float sp, int color, boolean bold) {
         TextView t = new TextView(c);
-        t.setText(s);
+        t.setTypeface(typeface(c, false, bold));
+        t.setLineSpacing(0, new Prefs(c).lineHeight());
+        t.setText(I18n.t(c, s));
         t.setTextSize(sp);
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
-        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    /** User content (code, file/package names, AI text): never
+     *  translated, and tagged so the whole-tree I18n scan on
+     *  resume leaves it alone too. */
+    public static TextView rawText(Context c, String s, float sp,
+                                   int color, boolean bold) {
+        TextView t = new TextView(c);
+        t.setTypeface(typeface(c, false, bold));
+        t.setLineSpacing(0, new Prefs(c).lineHeight());
+        t.setText(s == null ? "" : s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        t.setIncludeFontPadding(false);
+        t.setTag(I18n.TAG_NO_I18N, Boolean.TRUE);
         return t;
     }
 
@@ -343,6 +706,22 @@ public final class Ui {
         LinearLayout l = new LinearLayout(c);
         l.setOrientation(LinearLayout.VERTICAL);
         return l;
+    }
+
+    /** Wrap scroll content in a centered column capped at maxDp
+     *  (tablet rows stretched edge-to-edge read as empty). Phone
+     *  widths are below the cap, so this is a no-op there. */
+    public static android.widget.FrameLayout centered(Context c,
+            View content, int maxDp) {
+        android.widget.FrameLayout wrap = new android.widget.FrameLayout(c);
+        int screenDp = c.getResources().getConfiguration().screenWidthDp;
+        int w = Math.min(screenDp, maxDp);
+        android.widget.FrameLayout.LayoutParams lp =
+                new android.widget.FrameLayout.LayoutParams(
+                        dp(c, w), ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        wrap.addView(content, lp);
+        return wrap;
     }
 
     /**
@@ -406,7 +785,7 @@ public final class Ui {
      * always keeps the remaining space.
      */
     public static final class BoundedCol extends LinearLayout {
-        private final int maxHeightPx;
+        private int maxHeightPx;
 
         public BoundedCol(Context c, int maxHeightPx) {
             super(c);
@@ -416,6 +795,13 @@ public final class Ui {
 
         public int maxHeightPx() {
             return maxHeightPx;
+        }
+
+        public void setMaxHeightPx(int px) {
+            if (px > 0 && px != maxHeightPx) {
+                maxHeightPx = px;
+                requestLayout();
+            }
         }
 
         @Override
@@ -494,7 +880,12 @@ public final class Ui {
     }
 
     public static android.graphics.drawable.Drawable ripple(Context c, float radiusDp) {
-        int color = dark ? 0x33FFFFFF : 0x14191A18;
+        return ripple(c, radiusDp, dark);
+    }
+
+    public static android.graphics.drawable.Drawable ripple(Context c, float radiusDp,
+                                                              boolean darkSurface) {
+        int color = darkSurface ? 0x40FFFFFF : 0x1F191A18;
         GradientDrawable mask = bg(0xFFFFFFFF, radiusDp, c);
         return new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(color), null, mask);
@@ -503,6 +894,19 @@ public final class Ui {
     /** Foreground ripple for views that already carry a solid background. */
     public static void addRipple(View v, float radiusDp) {
         v.setForeground(ripple(v.getContext(), radiusDp));
+        // Clip ripple (and content) to the control's own rounded
+        // shape: mask alone still bloomed past chip/tag corners.
+        final float r = dp(v.getContext(), radiusDp);
+        v.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View view,
+                    android.graphics.Outline outline) {
+                float rad = Math.min(r, Math.min(view.getWidth(),
+                        view.getHeight()) / 2f);
+                outline.setRoundRect(0, 0, view.getWidth(),
+                        view.getHeight(), rad);
+            }
+        });
+        v.setClipToOutline(true);
     }
 
     /** Subtle press shrink; harmless when system animations are off. */
@@ -549,7 +953,23 @@ public final class Ui {
                 .withEndAction(() -> { v.setAlpha(1f); v.setTranslationY(0f); }).start();
     }
     /** Fade + rise entrance for a view (list rows, cards, bars). */
+    private static Boolean lowPerfCache;
+    /** 32-bit process (armeabi-v7a build on old devices, or the
+     *  32-bit APK on a 64-bit phone): trim entrance animations so
+     *  lists/pages stay smooth; arm64 keeps full motion. */
+    public static boolean lowPerf() {
+        if (lowPerfCache == null) {
+            lowPerfCache = !android.os.Process.is64Bit();
+        }
+        return lowPerfCache;
+    }
+
     public static void enter(View v, int delayMs) {
+        if (lowPerf()) {
+            v.setAlpha(1f);
+            v.setTranslationY(0f);
+            return;
+        }
         v.setAlpha(0f);
         v.setTranslationY(dp(v.getContext(), 6));
         v.animate().alpha(1f).translationY(0f).setStartDelay(delayMs)
@@ -566,7 +986,8 @@ public final class Ui {
     }
 
     public static void enterChildren(ViewGroup parent, int maxAnimated) {
-        int n = Math.min(parent.getChildCount(), maxAnimated);
+        int n = Math.min(parent.getChildCount(),
+                lowPerf() ? Math.min(maxAnimated, 4) : maxAnimated);
         for (int i = 0; i < n; i++) enter(parent.getChildAt(i), i * 22);
     }
 
@@ -588,7 +1009,7 @@ public final class Ui {
     public static LinearLayout topBar(Activity a, String title, String subtitle, boolean back) {
         LinearLayout bar = row(a);
         bar.setBackgroundColor(BG);
-        bar.setPadding(dp(a, 8), dp(a, 2), dp(a, 12), dp(a, 2));
+        bar.setPadding(dp(a, 8), dp(a, 2), dp(a, 16), dp(a, 2));
         bar.setMinimumHeight(dp(a, 56));
         if (back) {
             ImageView iv = iconBtn(a, R.drawable.ic_back, "返回");
@@ -607,7 +1028,7 @@ public final class Ui {
         titles.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView s = text(a, subtitle, 12, MUTED, false);
-            s.setMaxLines(2);
+            s.setSingleLine(true);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
             s.setContentDescription(subtitle);
             fullTextOnTap(a, s, "完整信息");
@@ -637,8 +1058,8 @@ public final class Ui {
     public static ImageView iconBtn(Context c, int res, String desc) {
         ImageView iv = new ImageView(c);
         iv.setImageResource(res);
-        iv.setContentDescription(desc);
-        int pad = dp(c, 11);
+        iv.setContentDescription(I18n.t(c, desc));
+        int pad = dp(c, (44 - ICON) / 2f);
         iv.setPadding(pad, pad, pad, pad);
         iv.setLayoutParams(lp(dp(c, 44), dp(c, 44)));
         iv.setColorFilter(TEXT);
@@ -655,8 +1076,8 @@ public final class Ui {
     public static void styleSwitch(android.widget.Switch sw) {
         sw.setShowText(false);
         Context c = sw.getContext();
-        int onTrack = dark ? 0xFFA18B4E : 0xFF191A18;
-        int offTrack = dark ? 0xFF2C2D29 : 0xFFD9D9D4;
+        int onTrack = BLUE_DARK;
+        int offTrack = blend(TRACK, TEXT, dark ? 0.22f : 0.20f);
         android.graphics.drawable.StateListDrawable track =
                 new android.graphics.drawable.StateListDrawable();
         track.addState(new int[]{android.R.attr.state_checked},
@@ -668,9 +1089,10 @@ public final class Ui {
         thumb.addState(new int[]{android.R.attr.state_checked},
                 switchThumb(c, Color.WHITE, onTrack));
         thumb.addState(new int[]{},
-                switchThumb(c, dark ? 0xFFA8A9A2 : Color.WHITE, dark ? 0xFF45463F : offTrack));
+                switchThumb(c, dark ? 0xFFA8A9A2 : Color.WHITE,
+                        blend(offTrack, TEXT, 0.45f)));
         sw.setThumbDrawable(thumb);
-        sw.setSwitchMinWidth(dp(c, 48));
+        sw.setSwitchMinWidth(dp(c, 40));
         sw.setMinimumHeight(dp(c, 44));
     }
 
@@ -678,9 +1100,9 @@ public final class Ui {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
         d.setColor(color);
-        if (dark) d.setStroke(Math.max(1, dp(c, 1)), 0xFF45463F);
+        d.setStroke(Math.max(1, dp(c, 1.5f)), panelBorder());
         d.setCornerRadius(dp(c, 999));
-        d.setSize(dp(c, 48), dp(c, 28));
+        d.setSize(dp(c, 40), dp(c, 22));
         return d;
     }
 
@@ -689,7 +1111,7 @@ public final class Ui {
         d.setShape(GradientDrawable.OVAL);
         d.setColor(fill);
         d.setStroke(Math.max(1, dp(c, 1)), ring);
-        d.setSize(dp(c, 22), dp(c, 22));
+        d.setSize(dp(c, 18), dp(c, 18));
         return d;
     }
 
@@ -710,10 +1132,9 @@ public final class Ui {
     public static void styleSlider(android.widget.SeekBar bar) {
         Context c = bar.getContext();
         bar.setProgressTintList(android.content.res.ColorStateList.valueOf(
-                dark ? YELLOW : TEXT));
+                BLUE_DARK));
         bar.setProgressBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(
-                        dark ? 0xFF34352F : 0xFFE3E3DE));
+                android.content.res.ColorStateList.valueOf(TRACK));
         bar.setThumb(sliderThumb(c));
         bar.setSplitTrack(false);
         bar.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
@@ -728,22 +1149,30 @@ public final class Ui {
         b.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
         b.setMinimumWidth(dp(c, 56));
         b.setMinimumHeight(dp(c, 44));
-        b.setBackground(ripple(c, 10));
+        b.setBackground(null);
+        LinearLayout.LayoutParams bp = lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.leftMargin = dp(c, 8);
+        b.setLayoutParams(bp);
+        addRipple(b, 8);
         b.setClickable(true);
         pressable(b);
         return b;
     }
 
     public static TextView button(Context c, String s, boolean primary) {
-        TextView b = text(c, s, 14, primary ? (dark ? 0xFF191A18 : Color.WHITE) : TEXT, true);
+        TextView b = text(c, s, 14, primary ? (contrast(0xFF000000, BLUE) >= contrast(0xFFFFFFFF, BLUE) ? 0xFF000000 : Color.WHITE) : TEXT, true);
         b.setGravity(Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        b.setMinimumHeight(dp(c, 48));
+        b.setMinimumHeight(dp(c, 44));
         b.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
         // Primary ink (olive-gold in dark), secondary neutral track.
-        b.setBackground(primary ? bg(BLUE, R_CTRL, c) : bg(TRACK, R_CTRL, c));
-        addRipple(b, R_CTRL);
+        int btnR = Math.min(R_CTRL, 8);
+        b.setBackground(primary ? bgStrokeWidth(BLUE, panelBorder(), btnR, 1.5f, c)
+                : bgStrokeWidth(Color.TRANSPARENT, BORDER, btnR, 1f, c));
+        addRipple(b, btnR);
         b.setClickable(true);
         pressable(b);
         return b;
@@ -755,11 +1184,14 @@ public final class Ui {
      *  so tapping a chip does not flash a harsh colour change. */
     public static void styleChip(Context c, TextView b, boolean active) {
         b.setTextColor(active ? TEXT : MUTED);
-        b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        b.setTypeface(typeface(c, false, active));
         b.setBackground(active ? selectionBg(c) : null);
-        int px = Math.max(b.getPaddingLeft(), dp(c, 16));
-        int py = Math.max(b.getPaddingTop(), dp(c, 6));
-        b.setPadding(px, py, px, py);
+        // Padding belongs to the creator: bumping it to 16dp here
+        // made compact segmented chips truncate after first tap.
+        if (b.getContentDescription() == null
+                && b.getText() != null) {
+            b.setContentDescription(b.getText());
+        }
     }
 
     public static TextView chip(Context c, String s, boolean active) {
@@ -769,11 +1201,16 @@ public final class Ui {
         // (not a big pill); 44dp height keeps the touch floor.
         TextView b = text(c, s, 12, active ? TEXT : MUTED, active);
         b.setGravity(Gravity.CENTER);
-        b.setSingleLine(true);
+        // Segmented rows give each chip equal weight: long English /
+        // large-font labels used to ellipsize to unreadable. Allow
+        // two lines (wrap-content rows stay one line), full text in
+        // content description.
+        b.setMaxLines(2);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        b.setContentDescription(s);
         b.setMinimumHeight(dp(c, 44));
         b.setMinimumWidth(dp(c, 56));
-        b.setPadding(dp(c, 16), dp(c, 6), dp(c, 16), dp(c, 6));
+        b.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
         b.setBackground(active ? selectionBg(c) : null);
         addRipple(b, R_SELECT);
         b.setClickable(true);
@@ -796,22 +1233,22 @@ public final class Ui {
 
     public static EditText input(Context c, String hint, String initial) {
         EditText e = new EditText(c);
-        e.setHint(hint);
+        e.setHint(I18n.t(c, hint));
         if (initial != null) e.setText(initial);
         e.setSingleLine(true);
         e.setTextSize(14);
         e.setTextColor(TEXT);
         e.setHintTextColor(FAINT);
-        e.setBackground(bgStroke(CARD, BORDER, R_CTRL, c));
-        e.setMinimumHeight(dp(c, 48));
+        e.setBackground(bgStrokeWidth(TRACK, panelBorder(), Math.min(R_CTRL, 10), 1.5f, c));
+        e.setMinimumHeight(dp(c, 44));
         e.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
         e.setHighlightColor(dark ? 0x59C9B37E : 0x4DA18B4E);
         // Focus ring in olive-gold, animated via background swap;
         // unfocused returns to the hairline border.
         e.setOnFocusChangeListener((v, hasFocus) -> {
-            e.setBackground(bgStroke(CARD,
-                    hasFocus ? (dark ? YELLOW : BLUE_DARK) : BORDER,
-                    R_CTRL, c));
+            e.setBackground(bgStrokeWidth(TRACK,
+                    hasFocus ? (dark ? YELLOW : BLUE_DARK) : panelBorder(),
+                    Math.min(R_CTRL, 10), 1.5f, c));
             if (hasFocus) {
                 e.setAlpha(0.92f);
                 e.animate().alpha(1f).setDuration(140)
@@ -842,10 +1279,10 @@ public final class Ui {
                                 Runnable click, Runnable longClick, boolean chevron) {
         LinearLayout row = row(c);
         row.setBackground(flatBg(c));
-        addRipple(row, 12);
+        if (click != null || longClick != null) addRipple(row, 12);
         row.setPadding(0, dp(c, 10), 0, dp(c, 10));
         row.setMinimumHeight(dp(c, ROW_H));
-        row.setClickable(true);
+        row.setClickable(click != null);
         if (iconRes != 0) {
             FrameLayout tile = new FrameLayout(c);
             // Bare icon, no tile card behind it.
@@ -875,7 +1312,7 @@ public final class Ui {
             texts.addView(sub, sp);
         }
         row.addView(texts, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (chevron) {
+        if (chevron && click != null) {
             ImageView chev = new ImageView(c);
             chev.setImageResource(R.drawable.ic_chevron);
             chev.setColorFilter(FAINT);
@@ -965,13 +1402,13 @@ public final class Ui {
             pill.setPadding(dp(activity, 16), dp(activity, 10),
                     dp(activity, 16), dp(activity, 10));
             pill.setBackground(bg(MENU_DARK_BG, R_SELECT, activity));
-            pill.setElevation(dp(activity, 8));
+            roundedShadow(pill, R_SELECT, 6);
             FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             p.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            p.leftMargin = dp(activity, 24);
-            p.rightMargin = dp(activity, 24);
+            p.setMarginStart(dp(activity, 24));
+            p.setMarginEnd(dp(activity, 24));
             p.bottomMargin = dp(activity, 76);
             pill.setOnClickListener(v -> decor.removeView(pill));
             decor.addView(pill, p);
@@ -1048,6 +1485,8 @@ public final class Ui {
      */
     public static void showMenu(Activity a, View anchor, String title,
                                 List<MenuItem> items, boolean dark) {
+        if (a == null || a.isFinishing() || a.isDestroyed()
+                || items == null || items.isEmpty()) return;
         if (anchor == null || !anchor.isAttachedToWindow()
                 || anchor.getWidth() <= 0 || anchor.getHeight() <= 0) {
             showBottomMenu(a, title, items, dark);
@@ -1060,13 +1499,14 @@ public final class Ui {
         int fg = menuDark ? MENU_DARK_FG : TEXT;
         int muted = menuDark ? MENU_DARK_MUTED : MUTED;
         LinearLayout panel = col(a);
-        panel.setBackground(bgStroke(menuDark ? MENU_DARK_BG : CARD,
-                menuDark ? 0xFF34352F : BORDER, 16, a));
-        panel.setElevation(dp(a, 8));
-        panel.setPadding(dp(a, 8), dp(a, 8), dp(a, 8), dp(a, 8));
+        panel.setBackground(menuDark
+                ? bgStrokeWidth(MENU_DARK_BG, 0xFF55564E, 12, 1.5f, a)
+                : panelBg(12, a));
+        roundedShadow(panel, 12, 8);
+        panel.setPadding(dp(a, 6), dp(a, 6), dp(a, 6), dp(a, 6));
         if (title != null && !title.isEmpty()) {
             TextView t = text(a, title, 13, muted, true);
-            t.setSingleLine(true);
+            t.setMaxLines(2);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             t.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 8));
             t.setContentDescription(title);
@@ -1077,7 +1517,7 @@ public final class Ui {
         LinearLayout list = col(a);
         scroll.addView(list);
         panel.addView(scroll, lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+                0, 1));
 
         int screenW = a.getResources().getDisplayMetrics().widthPixels;
         // Fit content, capped at 220dp: a fixed 248dp panel looked
@@ -1085,7 +1525,7 @@ public final class Ui {
         // label/sub/title and size the panel to it.
         android.graphics.Paint paint = new android.graphics.Paint();
         float density = a.getResources().getDisplayMetrics().scaledDensity;
-        int contentW = dp(a, 132);
+        int contentW = dp(a, anchor.getWidth() > dp(a, 200) ? 208 : 132);
         if (title != null && !title.isEmpty()) {
             paint.setTextSize(13 * density);
             paint.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1098,18 +1538,26 @@ public final class Ui {
             // (复制全部代码 -> 复制全部代...). Panel padding 16 +
             // row padding 12 + slack.
             paint.setTextSize(15 * density);
-            paint.setTypeface(Typeface.DEFAULT);
-            int w = (int) paint.measureText(item.label);
+            paint.setTypeface(typeface(a, false, false));
+            int w = (int) paint.measureText(I18n.t(a, item.label));
             w += dp(a, 36);
             if (item.iconRes != 0) w += dp(a, 40);
             if (item.submenu != null) w += dp(a, 26);
+            if (item.sub != null && (item.sub.contains("当前") || item.sub.contains("Current"))) w += dp(a, 28);
             contentW = Math.max(contentW, w);
         }
         int width = Math.min(Math.min(dp(a, 320), screenW - dp(a, 24)), contentW);
-        PopupWindow popup = new PopupWindow(panel, width,
+        // Transparent margin so the rounded shadow is not clipped
+        // flat by the popup window edge.
+        final int shadowPad = dp(a, 8);
+        FrameLayout menuWrap = new FrameLayout(a);
+        menuWrap.setPadding(shadowPad, shadowPad, shadowPad, shadowPad);
+        menuWrap.addView(panel, new FrameLayout.LayoutParams(width,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        PopupWindow popup = new PopupWindow(menuWrap, width + shadowPad * 2,
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        popup.setElevation(dp(a, 10));
+        popup.setElevation(0);
         popup.setOutsideTouchable(true);
 
         for (int idx = 0; idx < items.size(); idx++) {
@@ -1118,7 +1566,12 @@ public final class Ui {
             list.addView(menuRow(a, item, fg, muted, menuDark, () -> {
                 if (item.submenu != null) {
                     popup.dismiss();
-                    showMenu(a, anchor, item.label, item.submenu, menuDark);
+                    List<MenuItem> subItems = new java.util.ArrayList<>();
+                    subItems.add(new MenuItem(R.drawable.ic_back,
+                            "返回上一级", () ->
+                            showMenu(a, anchor, title, items, menuDark)));
+                    subItems.addAll(item.submenu);
+                    showMenu(a, anchor, item.label, subItems, menuDark);
                 } else if (item.enabled) {
                     popup.dismiss();
                     // A failing menu entry must surface, not crash
@@ -1134,41 +1587,86 @@ public final class Ui {
         int maxH = (int) (a.getResources().getDisplayMetrics().heightPixels * 0.72f);
         panel.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int panelH = Math.min(panel.getMeasuredHeight(), maxH);
+        int panelH = Math.min(panel.getMeasuredHeight(), maxH)
+                + shadowPad * 2;
 
         panel.setAlpha(0f);
         panel.setScaleX(0.96f);
         panel.setScaleY(0.96f);
-        panel.setPivotX(width);
+        panel.setPivotX(I18n.rtl(a) ? 0 : width);
         panel.setPivotY(0);
         {
             // Native dropdown anchoring: right edge aligned with the
             // trigger button, directly below it. Manual screen
             // coordinates drifted (status bar / window offsets) and
             // menus landed mid-screen.
-            int xOff = anchor.getWidth() - width;
+            boolean rowAnchor = anchor.getWidth() > dp(a, 200);
+            int xOff = rowAnchor ? anchor.getWidth() - width - dp(a, 12) - shadowPad
+                    : I18n.rtl(a) ? -shadowPad
+                    : anchor.getWidth() - width - shadowPad;
             int[] loc = new int[2];
             anchor.getLocationOnScreen(loc);
-            if (loc[0] + xOff < dp(a, 12)) xOff = dp(a, 12) - loc[0];
+            // Anchor near the screen edge (editor more-menu):
+            // panel hugs the edge with a uniform 8dp margin
+            // instead of floating 20dp+ inside it.
+            if (!rowAnchor && !I18n.rtl(a) && loc[0] + anchor.getWidth()
+                    > screenW - dp(a, 64)) {
+                xOff = screenW - dp(a, 8) - loc[0] - width - shadowPad;
+            }
+            if (I18n.rtl(a) && loc[0] < dp(a, 64)) {
+                xOff = dp(a, 8) - shadowPad - loc[0];
+            }
+            if (loc[0] + xOff + shadowPad < dp(a, 8)) {
+                xOff = dp(a, 8) - shadowPad - loc[0];
+            }
+            if (loc[0] + xOff + shadowPad + width > screenW - dp(a, 8)) {
+                xOff = screenW - dp(a, 8) - loc[0] - width - shadowPad;
+            }
             // Bottom anchors (assistant/model chips): flip the menu
             // upward and cap its height to the space on that side,
             // so it is never clipped by the screen bottom.
             int screenH = a.getResources().getDisplayMetrics().heightPixels;
-            int spaceBelow = screenH - (loc[1] + anchor.getHeight()) - dp(a, 12);
+            int spaceBelow = screenH - (loc[1] + anchor.getHeight()) - dp(a, 28);
             int spaceAbove = loc[1] - dp(a, 12);
-            if (panelH + dp(a, 4) > spaceBelow && spaceAbove > spaceBelow) {
-                int h = Math.min(panelH, Math.max(dp(a, 120), spaceAbove - dp(a, 4)));
+            // Long menus open below the anchor, capped and
+            // scrollable, instead of flipping up over the rows
+            // above (language menu flipped over the theme section
+            // with ~195dp free below). Only flip when below cannot
+            // show the title plus about two rows (bottom chips),
+            // and never let the panel top cover the status/top
+            // bar area.
+            if (panelH + dp(a, 4) > spaceBelow && spaceBelow < dp(a, 132)
+                    && spaceAbove > spaceBelow) {
+                int h = Math.min(panelH, Math.max(dp(a, 120),
+                        loc[1] - dp(a, 104)));
                 popup.setHeight(h);
+                panel.setLayoutParams(new FrameLayout.LayoutParams(width,
+                        Math.max(dp(a, 96), h - shadowPad * 2)));
                 panel.setPivotY(h);
-                popup.showAsDropDown(anchor, xOff,
-                        -(anchor.getHeight() + h + dp(a, 4)));
+                try {
+                    popup.showAsDropDown(anchor, xOff,
+                            -(anchor.getHeight() + h + dp(a, 4)));
+                } catch (Exception e) {
+                    showBottomMenu(a, title, items, menuDark);
+                    return;
+                }
             } else {
                 if (panelH > spaceBelow) {
-                    popup.setHeight(Math.max(dp(a, 120), spaceBelow - dp(a, 4)));
+                    int h = Math.max(dp(a, 120), spaceBelow - dp(a, 4));
+                    popup.setHeight(h);
+                    panel.setLayoutParams(new FrameLayout.LayoutParams(width,
+                            Math.max(dp(a, 96), h - shadowPad * 2)));
                 } else if (panelH < panel.getMeasuredHeight()) {
                     popup.setHeight(panelH);
+                    panel.setLayoutParams(new FrameLayout.LayoutParams(width,
+                            Math.max(dp(a, 96), panelH - shadowPad * 2)));
                 }
-                popup.showAsDropDown(anchor, xOff, dp(a, 4));
+                try {
+                    popup.showAsDropDown(anchor, xOff, dp(a, 4));
+                } catch (Exception e) {
+                    showBottomMenu(a, title, items, menuDark);
+                    return;
+                }
             }
         }
         registerOverlay(panel, "menu", popup::dismiss);
@@ -1198,11 +1696,28 @@ public final class Ui {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = col(a);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(menuDark ? MENU_DARK_BG : CARD);
-        float r = dp(a, R_SHEET);
+        bg.setColor(menuDark ? MENU_DARK_BG : panelColor());
+        bg.setStroke(Math.max(1, dp(a, 1.5f)),
+                menuDark ? 0xFF55564E : panelBorder());
+        float r = dp(a, Math.min(R_SHEET, 16));
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         panel.setBackground(bg);
-        panel.setElevation(dp(a, 8));
+        // Top-rounded outline (rect extends past the bottom edge so
+        // bottom corners stay square against the screen edge).
+        panel.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view,
+                                   android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(),
+                        view.getHeight() + (int) r, r);
+            }
+        });
+        panel.setClipToOutline(true);
+        panel.setElevation(0);
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            panel.setOutlineAmbientShadowColor(0x33000000);
+            panel.setOutlineSpotShadowColor(0x26000000);
+        }
         panel.setPadding(dp(a, PAGE_PAD), dp(a, 10), dp(a, PAGE_PAD), dp(a, 16));
         safeBottom(panel);
         View handle = new View(a);
@@ -1243,7 +1758,12 @@ public final class Ui {
             list.addView(menuRow(a, item, fg, muted, menuDark, () -> {
                 if (item.submenu != null) {
                     dialog.dismiss();
-                    showBottomMenu(a, item.label, item.submenu, menuDark);
+                    List<MenuItem> subItems = new java.util.ArrayList<>();
+                    subItems.add(new MenuItem(R.drawable.ic_back,
+                            "返回上一级", () ->
+                            showBottomMenu(a, title, items, menuDark)));
+                    subItems.addAll(item.submenu);
+                    showBottomMenu(a, item.label, subItems, menuDark);
                 } else if (item.enabled) {
                     dialog.dismiss();
                     try {
@@ -1258,10 +1778,15 @@ public final class Ui {
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            w.setGravity(Gravity.BOTTOM);
+            // Sheet width capped on tablet/landscape (phone
+            // narrower than the cap is unchanged full width).
+            int sheetW = Math.min(
+                    a.getResources().getDisplayMetrics().widthPixels,
+                    dp(a, 560));
+            w.setLayout(sheetW, ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
             w.setDimAmount(0.32f);
+            w.setElevation(0);
             w.setNavigationBarColor(menuDark ? MENU_DARK_BG : CARD);
             if (android.os.Build.VERSION.SDK_INT >= 28) {
                 w.setNavigationBarDividerColor(menuDark ? MENU_DARK_BG : CARD);
@@ -1290,7 +1815,7 @@ public final class Ui {
         v.setBackgroundColor(dark ? 0xFF34352F : BORDER);
         LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 Math.max(1, dp(c, 1)));
-        p.leftMargin = dp(c, 44);
+        p.setMarginStart(dp(c, 44));
         v.setLayoutParams(p);
         return v;
     }
@@ -1298,9 +1823,9 @@ public final class Ui {
     private static View menuRow(Context c, MenuItem item, int fg, int muted,
                                 boolean dark, Runnable onClick) {
         LinearLayout row = row(c);
-        row.setPadding(dp(c, 6), dp(c, 6), dp(c, 6), dp(c, 6));
-        row.setMinimumHeight(dp(c, 48));
-        row.setBackground(ripple(c, R_CTRL));
+        row.setPadding(dp(c, 6), dp(c, 4), dp(c, 6), dp(c, 4));
+        row.setMinimumHeight(dp(c, 40));
+        row.setBackground(ripple(c, Math.min(R_CTRL, 10), dark));
         row.setClickable(item.enabled);
         int labelColor = item.danger ? (dark ? 0xFFE08A8A : RED) : fg;
         if (item.iconRes != 0) {
@@ -1310,7 +1835,7 @@ public final class Ui {
             iv.setColorFilter(item.danger ? (dark ? 0xFFE08A8A : RED) : fg);
             int pad = dp(c, 5);
             iv.setPadding(pad, pad, pad, pad);
-            row.addView(iv, lp(dp(c, 32), dp(c, 32)));
+            row.addView(iv, lp(dp(c, 30), dp(c, 30)));
             row.addView(spacer(c, 8, 1));
         }
         LinearLayout texts = col(c);
@@ -1325,6 +1850,15 @@ public final class Ui {
             label.setContentDescription(item.label + "，" + item.sub);
         }
         row.addView(texts, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (item.sub != null && (item.sub.contains("当前")
+                || item.sub.contains("Current"))) {
+            ImageView check = new ImageView(c);
+            check.setImageResource(R.drawable.ic_check);
+            check.setColorFilter(fg);
+            int cp2 = dp(c, 6);
+            check.setPadding(cp2, cp2, cp2, cp2);
+            row.addView(check, lp(dp(c, 28), dp(c, 28)));
+        }
         if (item.submenu != null) {
             ImageView chev = new ImageView(c);
             chev.setImageResource(R.drawable.ic_chevron);
@@ -1373,15 +1907,36 @@ public final class Ui {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = col(a);
         // MD3 dialog: 28dp corners, 24dp padding, soft elevation.
-        panel.setBackground(bgStroke(CARD, BORDER, 28, a));
-        panel.setElevation(dp(a, 6));
-        panel.setPadding(dp(a, 24), dp(a, 24), dp(a, 24), dp(a, 20));
+        panel.setBackground(panelBg(Math.min(R_SHEET, 10), a));
+        // Flat dialog, no elevation shadow: the shadow kept
+        // showing as a grey strip under the panel on real
+        // devices (Yue screenshot, still visible in 107).
+        panel.setElevation(0);
+        panel.setPadding(dp(a, 20), dp(a, 18), dp(a, 20), dp(a, 16));
         if (title != null && !title.isEmpty()) {
-            TextView t = text(a, title, 18, TEXT, true);
+            LinearLayout titleRow = row(a);
+            boolean dangerTitle = danger != null
+                    && java.util.stream.IntStream.range(0, danger.length)
+                            .anyMatch(i -> danger[i]);
+            ImageView statusIcon = new ImageView(a);
+            statusIcon.setImageResource(dangerTitle
+                    ? R.drawable.ic_warning
+                    : (title.contains("成功") || title.contains("完成")
+                            ? R.drawable.ic_check : R.drawable.ic_info));
+            statusIcon.setColorFilter(dangerTitle ? RED
+                    : (title.contains("成功") || title.contains("完成")
+                            ? GREEN : BLUE_DARK));
+            int ip = dp(a, 4);
+            statusIcon.setPadding(ip, ip, ip, ip);
+            titleRow.addView(statusIcon, lp(dp(a, 28), dp(a, 28)));
+            titleRow.addView(spacer(a, 8, 1));
+            TextView t = text(a, title, 17, TEXT, true);
             t.setMaxLines(2);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             t.setContentDescription(title);
-            panel.addView(t);
+            titleRow.addView(t, lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            panel.addView(titleRow);
         }
         LinearLayout dialogBody = col(a);
         if (message != null && !message.isEmpty()) {
@@ -1408,8 +1963,12 @@ public final class Ui {
             bodyScroll.setVerticalFadingEdgeEnabled(true);
             bodyScroll.setFadingEdgeLength(dp(a, 28));
             bodyScroll.addView(dialogBody);
-            int maxBodyH = (int) (a.getResources()
-                    .getDisplayMetrics().heightPixels * 0.58f);
+            int screenH = a.getResources()
+                    .getDisplayMetrics().heightPixels;
+            // Total-height budget: title + buttons + padding live
+            // outside the body, so a flat 58% overflowed landscape.
+            int maxBodyH = Math.max(dp(a, 96), Math.min(
+                    (int) (screenH * 0.58f), screenH - dp(a, 210)));
             panel.addView(bodyScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             Runnable capBody = () -> {
@@ -1430,11 +1989,16 @@ public final class Ui {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             gp.topMargin = dp(a, 16);
             int longest = 0;
-            for (String lb : labels) longest = Math.max(longest, lb.length());
-            int perRow = longest > 10 ? 1 : longest > 6 ? Math.min(2, labels.length)
+            for (String lb : labels) longest = Math.max(longest, I18n.t(a, lb).length());
+            int perRow = "vertical".equals(BUTTON_LAYOUT) ? 1
+                    : longest > 10 ? 1 : longest > 6 ? Math.min(2, labels.length)
+                    // Narrow: 3 across squeezed button text to
+                    // invisibility (320dp shot); wrap 2+1 instead.
+                    : isNarrow(a) && labels.length >= 3 ? 2
                     : labels.length <= 3 ? labels.length : 3;
             for (int r = 0; r < labels.length; r += perRow) {
                 LinearLayout row = row(a);
+                row.setGravity(Gravity.END);
                 if (r > 0) {
                     LinearLayout.LayoutParams rp2 = lp(
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1457,24 +2021,25 @@ public final class Ui {
                     b.setGravity(Gravity.CENTER);
                     b.setSingleLine(true);
                     b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                    b.setMinimumHeight(dp(a, 48));
-                    b.setPadding(dp(a, 8), dp(a, 10), dp(a, 8), dp(a, 10));
+                    b.setMinimumHeight(dp(a, 40));
+                    int bPad = dp(a, isNarrow(a) ? 2 : 8);
+                    b.setPadding(bPad, dp(a, 8), bPad, dp(a, 8));
                     // Primary filled, others flat text: clear
                     // hierarchy without card-like button stacks.
                     if (primary && isDanger) {
                         // MD tonal danger: soft red fill + red text,
                         // clear but not a bright red block.
-                        b.setBackground(bg(RED_SOFT, 999, a));
+                        b.setBackground(bg(RED_SOFT, 8, a));
                         b.setTextColor(RED);
-                        addRipple(b, 999);
+                        addRipple(b, 8);
                     } else if (primary) {
-                        b.setBackground(bg(BLUE, 999, a));
-                        b.setTextColor(dark ? 0xFF191A18 : Color.WHITE);
-                        addRipple(b, 999);
+                        b.setBackground(bg(BLUE, 8, a));
+                        b.setTextColor(contrastText(BLUE));
+                        addRipple(b, 8);
                     } else {
-                        b.setBackground(bg(TRACK, 999, a));
-                        b.setTextColor(isDanger ? RED : TEXT);
-                        addRipple(b, 999);
+                        b.setBackground(null);
+                        b.setTextColor(isDanger ? RED : MUTED);
+                        addRipple(b, 8);
                     }
                     b.setClickable(true);
                     pressable(b);
@@ -1485,21 +2050,34 @@ public final class Ui {
                             actions[index].onClick();
                         }
                     });
-                    if (i > r) row.addView(spacer(a, 8, 1));
-                    row.addView(b, lp(0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                    if (i > r) row.addView(spacer(a, 12, 1));
+                    b.setMinWidth(dp(a, 64));
+                    row.addView(b, lp(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
                 }
             }
             panel.addView(grid, gp);
         }
-        dialog.setContentView(panel);
+        // Transparent shadow margin inside the window: without it
+        // the window edge clips the elevation shadow into grey
+        // rectangles at the bottom corners (Yue screenshot).
+        FrameLayout dialogWrap = new FrameLayout(a);
+        int shadowPad = dp(a, 18);
+        dialogWrap.setPadding(shadowPad, shadowPad, shadowPad, shadowPad);
+        dialogWrap.addView(panel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        dialog.setContentView(dialogWrap);
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             int screenW = a.getResources().getDisplayMetrics().widthPixels;
-            w.setLayout(Math.min(dp(a, 360), screenW - dp(a, 40)),
+            w.setLayout(Math.min(dp(a, 360) + shadowPad * 2,
+                            screenW - dp(a, 16)),
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             w.setDimAmount(0.32f);
+            w.setElevation(0);
         }
         try {
             dialog.show();
@@ -1567,22 +2145,38 @@ public final class Ui {
         public final int bg, fg, gutterBg, gutterFg, keyword, string, comment, number,
                 builtin, decorator, barBg, barFg, selLine, inputFg, chipBg;
 
-        EditorTheme(boolean dark) {
-            this.dark = dark;
-            if (dark) {
-                // Mature terminal palette: soft slate, no pure black/white.
-                bg = 0xFF171815; fg = 0xFFF2F1EC; gutterBg = 0xFF1F201D; gutterFg = 0xFF777872;
-                keyword = 0xFFC9B37E; string = 0xFFB7C49A; comment = 0xFF777872;
-                number = 0xFFD9A679; builtin = 0xFF9DB8A6; decorator = 0xFFC7B299;
-                barBg = 0xFF1F201D; barFg = 0xFFD8D9D2; selLine = 0xFF262723;
-                inputFg = 0xFFC9B37E; chipBg = 0xFF262723;
-            } else {
-                bg = 0xFFFFFFFF; fg = 0xFF191A18; gutterBg = 0xFFF7F7F5; gutterFg = 0xFFA5A69F;
-                keyword = 0xFF8A7440; string = 0xFF5F6F3E; comment = 0xFFA5A69F;
-                number = 0xFFA65A2E; builtin = 0xFF4F7263; decorator = 0xFF7A6A53;
-                barBg = 0xFFF7F7F5; barFg = 0xFF3A3B37; selLine = 0xFFEFEFEC;
-                inputFg = 0xFF8A7440; chipBg = 0xFFFFFFFF;
-            }
+        EditorTheme(boolean requestedDark) {
+            // Effective darkness follows the actual palette, not the
+            // requested flag: a dark custom theme under a light shell
+            // (or vice versa) must not pair a dark editor with light
+            // hardcoded bars/gutter (the "inverted editor" audit hit).
+            int shellBg = requestedDark ? BG : CARD;
+            boolean shellMatches = (luminance(shellBg) < 0.18) == requestedDark;
+            int baseBg = shellMatches ? shellBg
+                    : (requestedDark ? 0xFF171815 : 0xFFFFFFFF);
+            boolean darkBg = luminance(baseBg) < 0.18;
+            this.dark = darkBg;
+            bg = baseBg;
+            fg = ensureContrast(TEXT, bg, 4.5);
+            gutterBg = shellMatches ? (requestedDark ? CARD : BG) : blend(baseBg, requestedDark ? 0xFFFFFFFF : 0xFF000000, 0.06f);
+            gutterFg = ensureContrast(MUTED, gutterBg, 3.0);
+            // Distinct hues per token class (Yue: 代码颜色太分不清):
+            // keyword violet, string green, number orange,
+            // builtin blue, decorator pink, comment neutral grey.
+            keyword = ensureContrast(customKeyword != 0 ? customKeyword
+                    : (darkBg ? 0xFFC4B5FD : 0xFF6D28D9), bg, 4.5);
+            string = ensureContrast(customString != 0 ? customString
+                    : (darkBg ? 0xFF86EFAC : 0xFF15803D), bg, 4.5);
+            comment = ensureContrast(darkBg ? 0xFF9CA3AF : 0xFF6B7280, bg, 3.5);
+            number = ensureContrast(customNumber != 0 ? customNumber
+                    : (darkBg ? 0xFFFDBA74 : 0xFFC2410C), bg, 4.5);
+            builtin = ensureContrast(darkBg ? 0xFF7DD3FC : 0xFF0369A1, bg, 4.5);
+            decorator = ensureContrast(darkBg ? 0xFFF9A8D4 : 0xFFBE185D, bg, 4.5);
+            barBg = blend(bg, fg, darkBg ? 0.08f : 0.04f);
+            barFg = ensureContrast(fg, barBg, 4.5);
+            selLine = blend(bg, fg, darkBg ? 0.10f : 0.06f);
+            inputFg = ensureContrast(YELLOW, bg, 3.0);
+            chipBg = blend(bg, fg, darkBg ? 0.12f : 0.05f);
         }
 
         public static EditorTheme of(boolean dark) { return new EditorTheme(dark); }

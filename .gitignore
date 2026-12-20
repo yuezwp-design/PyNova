@@ -3,8 +3,8 @@
 build/
 app/build/
 local.properties
-*.keystore
-*.jks
 *.apk
 *.aab
+*.jks
+*.keystore
 __pycache__/

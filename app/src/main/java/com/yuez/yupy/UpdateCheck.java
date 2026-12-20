@@ -41,13 +41,17 @@ final class UpdateCheck {
                     if (conn.getResponseCode() != 200) {
                         throw new IllegalStateException("GitHub " + conn.getResponseCode());
                     }
-                    String body = new String(Io.readAll(conn.getInputStream()),
+                    String body = new String(Io.readAll(conn.getInputStream(), 2L * 1024 * 1024),
                             StandardCharsets.UTF_8);
                     JSONObject o = new JSONObject(body);
                     String tag = o.optString("tag_name", "");
                     latest = tag.startsWith("v") ? tag.substring(1) : tag;
                     String html = o.optString("html_url", "");
-                    if (!html.isEmpty()) url = html;
+                    if (html.startsWith(
+                            "https://github.com/yuezwp-design/PyNova/")) {
+                        url = html;
+                    }
+                    if (latest.length() > 32) latest = latest.substring(0, 32);
                     if (latest.isEmpty()) failed = true;
                 } finally {
                     conn.disconnect();

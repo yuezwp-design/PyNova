@@ -78,8 +78,13 @@ public final class IdeTools {
         default void onFormatted(String code) {}
         /** Insert a jedi completion (complete = text still to type). */
         default void onInsertCompletion(String name, String complete) {}
-        /** Open path at line (1-based) / col (0-based). */
+        /** Open path at line (1-based) / col (0-based code points). */
         default void onOpenFile(String path, int line, int col) {}
+        /** Same, with the definition name for selection length. */
+        default void onOpenFile(String path, int line, int col,
+                                String name) {
+            onOpenFile(path, line, col);
+        }
         /** Files on disk changed (replace/template/rollback/...). */
         default void onProjectChanged() {}
         default void onMessage(String message) {}
@@ -90,12 +95,27 @@ public final class IdeTools {
     private static final String MARKER = "__YUPY_IDE_RESULT__";
     private static final int CAPTURE_CAP = 2 * 1024 * 1024;
     private static final ExecutorService EXEC =
-            Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "yupy-ide");
-                t.setDaemon(true);
-                return t;
-            });
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(32),
+                    r -> {
+                        Thread t = new Thread(r, "yupy-ide");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor
+                            .AbortPolicy());
+
+    private static void submitIde(Runnable task, Callback cb) {
+        try {
+            EXEC.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            deliver(cb, errorJson("busy", "IDE 任务排队已满，请稍后再试"));
+        }
+    }
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final java.util.concurrent.atomic.AtomicLong
+            COMPLETION_GEN = new java.util.concurrent.atomic.AtomicLong();
 
     /** Packages preinstalled at build time (build.gradle chaquopy pip)
      *  that PipCore.BUILTIN does not know about yet. */
@@ -145,7 +165,28 @@ public final class IdeTools {
         put(args, "line", Math.max(1, line));
         put(args, "col", Math.max(0, col));
         put(args, "path", path == null ? "" : path);
-        runIde(ctx, "completions", args, parentOf(path), 60, cb);
+        // Latest-only + short timeout: the UI waits ~1.2s, so a
+        // queued stale completion must be skipped, not executed
+        // for up to 60s blocking format/goto behind it.
+        final long gen = COMPLETION_GEN.incrementAndGet();
+        final Context app = ctx.getApplicationContext();
+        final File work = parentOf(path);
+        submitIde(() -> {
+            if (gen != COMPLETION_GEN.get()) {
+                deliver(cb, errorJson("stale", "补全已过期"));
+                return;
+            }
+            String json;
+            try {
+                json = runIdeBlocking(app, "completions", args, work, 8);
+            } catch (Exception e) {
+                json = errorJson("ide_failed",
+                        e.getMessage() == null
+                                ? e.getClass().getSimpleName()
+                                : e.getMessage());
+            }
+            deliver(cb, json);
+        }, cb);
     }
 
     /** line 1-based, col 0-based. path may be null/empty. */
@@ -209,6 +250,12 @@ public final class IdeTools {
         put(args, "replacement", replacement == null ? "" : replacement);
         put(args, "regex", regex);
         put(args, "apply", apply);
+        if (apply) {
+            java.io.File backup = new java.io.File(
+                    new java.io.File(ctx.getFilesDir(), "ai_backups"),
+                    "search-replace-" + System.currentTimeMillis());
+            put(args, "backup_root", backup.getAbsolutePath());
+        }
         runIde(ctx, "search_replace", args, root, 120, cb);
     }
 
@@ -224,14 +271,15 @@ public final class IdeTools {
 
     /**
      * Install every line of projectDir/requirements.txt via PipCore
-     * (pure-Python wheels only, source from settings). == pins are
-     * honoured; other specifiers install the latest pure wheel.
+     * (pure-Python wheels only, source from settings). The whole
+     * line goes to PipCore: version specifiers (>=,<,~=,!=,==x.*),
+     * extras and environment markers are all honoured there.
      * Result: {ok, installed[], failed[{line,error}], notes[]}.
      */
     public static void requirementsInstall(Context ctx, File projectDir,
                                            Callback cb) {
         final Context app = ctx.getApplicationContext();
-        EXEC.execute(() -> {
+        submitIde(() -> {
             JSONObject out = new JSONObject();
             JSONArray installed = new JSONArray();
             JSONArray failed = new JSONArray();
@@ -253,32 +301,26 @@ public final class IdeTools {
                         notes.put("跳过不支持的行：" + line);
                         continue;
                     }
-                    // name[extra]==1.2.3 / name>=1.0 / name~=1.0 / name
+                    // Whole line to PipCore (spec/extras/marker);
+                    // only the bare name is needed for the preset
+                    // short-circuit, and only when nothing else is
+                    // requested (flask>=2 must not skip as preset).
                     String name = line;
-                    String version = null;
-                    int eq = line.indexOf("==");
-                    if (eq > 0) {
-                        name = line.substring(0, eq).trim();
-                        version = line.substring(eq + 2).trim();
-                        int semi = version.indexOf(';');
-                        if (semi > 0) version = version.substring(0, semi).trim();
-                    } else {
-                        int cut = line.length();
-                        for (char c : new char[]{'<', '>', '~', '!', ';', ' '}) {
-                            int at = line.indexOf(c);
-                            if (at > 0) cut = Math.min(cut, at);
-                        }
-                        name = line.substring(0, cut).trim();
+                    int cut = line.length();
+                    for (char c : new char[]{'<', '>', '~', '!', ';', ' ', '[', '='}) {
+                        int at = line.indexOf(c);
+                        if (at > 0) cut = Math.min(cut, at);
                     }
-                    if (PRESET.contains(PipCore.normalize(name))) {
+                    name = line.substring(0, cut).trim();
+                    boolean plain = name.equals(line);
+                    if (plain && PRESET.contains(PipCore.normalize(name))) {
                         notes.put(name + " 已随 App 预置，可直接 import");
                         continue;
                     }
                     try {
-                        List<String> log = pip.install(name, version,
+                        List<String> log = pip.install(line, null,
                                 msg -> { /* aggregated below */ });
-                        installed.put(name
-                                + (version == null ? "" : "==" + version));
+                        installed.put(line);
                         for (String n : log) notes.put(n);
                     } catch (Exception e) {
                         JSONObject f = new JSONObject();
@@ -300,7 +342,7 @@ public final class IdeTools {
                 deliver(cb, errorJson("requirements_install",
                         PipCore.friendlyError(e)));
             }
-        });
+        }, cb);
     }
 
     /**
@@ -311,7 +353,7 @@ public final class IdeTools {
     public static void requirementsExport(Context ctx, File projectDir,
                                           Callback cb) {
         final Context app = ctx.getApplicationContext();
-        EXEC.execute(() -> {
+        submitIde(() -> {
             try {
                 if (projectDir == null) {
                     deliver(cb, errorJson("bad_args", "项目目录为空"));
@@ -354,7 +396,7 @@ public final class IdeTools {
                 deliver(cb, errorJson("requirements_export",
                         String.valueOf(e.getMessage())));
             }
-        });
+        }, cb);
     }
 
     // ------------------------------------------------------------------
@@ -396,7 +438,7 @@ public final class IdeTools {
                                File workDir, int timeoutSeconds,
                                Callback cb) {
         final Context app = ctx.getApplicationContext();
-        EXEC.execute(() -> {
+        submitIde(() -> {
             String json;
             try {
                 json = runIdeBlocking(app, function, args, workDir,
@@ -408,7 +450,7 @@ public final class IdeTools {
                                 : e.getMessage());
             }
             deliver(cb, json);
-        });
+        }, cb);
     }
 
     /** Runs on the EXEC thread; blocks until the :run process exits. */
@@ -421,6 +463,7 @@ public final class IdeTools {
         String stamp = String.valueOf(System.nanoTime());
         File helper = new File(dir, "ide_helper_" + stamp + ".py");
         File argsFile = new File(dir, "ide_args_" + stamp + ".json");
+        File resultFile = new File(dir, "ide_result_" + stamp + ".json");
         // Drop the working directory from sys.path before importing
         // ide, so a user file named ide.py in the project cannot
         // shadow the bundled module. ide.py functions take absolute
@@ -433,15 +476,32 @@ public final class IdeTools {
                 + "import ide\n"
                 + "with open(sys.argv[1], encoding='utf-8') as _f:\n"
                 + "    _args = _f.read()\n"
-                + "print('" + MARKER + "' + ide.dispatch(sys.argv[2], _args))\n"
+                + "_result = ide.dispatch(sys.argv[2], _args)\n"
+                + "with open(sys.argv[3], 'w', encoding='utf-8') as _o:\n"
+                + "    _o.write(_result)\n"
+                + "print('" + MARKER + "file')\n"
                 + "sys.stdout.flush()\n");
         Io.write(argsFile, args.toString());
         try {
             String output = runHeadless(app, helper,
                     workDir != null && workDir.isDirectory()
                             ? workDir : dir,
-                    Arrays.asList(argsFile.getAbsolutePath(), function),
+                    Arrays.asList(argsFile.getAbsolutePath(), function,
+                            resultFile.getAbsolutePath()),
                     timeoutSeconds);
+            // Result file first: capture cap can drop the marker
+            // printed last, which used to misreport success as
+            // no_result even though the JSON was written.
+            if (resultFile.isFile()) {
+                String fileJson = Io.read(resultFile).trim();
+                if (!fileJson.isEmpty()) {
+                    try {
+                        new JSONObject(fileJson);
+                        return fileJson;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
             int at = output.lastIndexOf(MARKER);
             if (at < 0) {
                 String tail = output.length() > 1500
@@ -450,9 +510,12 @@ public final class IdeTools {
                         "IDE 功能没有返回结果（可能超时或解释器错误）：\n"
                                 + tail.trim());
             }
-            String json = output.substring(at + MARKER.length()).trim();
-            int nl = json.indexOf('\n');
-            if (nl >= 0) json = json.substring(0, nl).trim();
+            String json = resultFile.isFile() ? Io.read(resultFile).trim() : "";
+            if (json.isEmpty()) {
+                json = output.substring(at + MARKER.length()).trim();
+                int nl = json.indexOf('\n');
+                if (nl >= 0) json = json.substring(0, nl).trim();
+            }
             // Validate; ide.py contract is one JSON object per line.
             new JSONObject(json);
             return json;
@@ -461,6 +524,8 @@ public final class IdeTools {
             helper.delete();
             //noinspection ResultOfMethodCallIgnored
             argsFile.delete();
+            //noinspection ResultOfMethodCallIgnored
+            resultFile.delete();
         }
     }
 
@@ -583,7 +648,7 @@ public final class IdeTools {
                 new Ui.MenuItem(R.drawable.ic_save, "提交全部改动",
                         "add -A 后 commit",
                         () -> promptGitCommit(a, project, h)),
-                new Ui.MenuItem(R.drawable.ic_edit, "查看差异",
+                new Ui.MenuItem(R.drawable.ic_layers, "查看差异",
                         "HEAD 与工作区的 diff",
                         () -> showGitDiff(a, project)),
                 new Ui.MenuItem(R.drawable.ic_history, "提交历史",
@@ -611,18 +676,14 @@ public final class IdeTools {
                 new Ui.MenuItem(R.drawable.ic_save,
                         "导出已装包", "写到项目 requirements.txt",
                         () -> confirmRequirementsExport(a, project, h)));
+        // Dedup (Yue): 格式化 in editor bottom bar, 代码补全 while
+        // typing, 跳转到定义 in name/selection menu — IDE tools
+        // keep only entries that live nowhere else.
         List<Ui.MenuItem> items = Arrays.asList(
-                new Ui.MenuItem(R.drawable.ic_code, "格式化代码",
-                        "black", () -> doFormat(a, currentFile, h)),
-                new Ui.MenuItem(R.drawable.ic_bulb, "代码补全",
-                        "jedi，按光标位置",
-                        () -> doCompletions(a, currentFile, h)),
-                new Ui.MenuItem(R.drawable.ic_edit, "跳转到定义",
-                        "jedi", () -> doGoto(a, currentFile, h)),
                 new Ui.MenuItem(R.drawable.ic_play, "运行测试",
                         "unittest + doctest",
                         () -> doRunTests(a, project)),
-                Ui.MenuItem.sub(R.drawable.ic_history, "Git", git),
+                Ui.MenuItem.sub(R.drawable.ic_fork, "Git", git),
                 new Ui.MenuItem(R.drawable.ic_search, "项目搜索替换",
                         "先预览再应用",
                         () -> promptSearchReplace(a, project, h)),
@@ -722,8 +783,12 @@ public final class IdeTools {
         completions(a, code, h.cursorLine(), h.cursorCol(),
                 currentFile == null ? "" : currentFile.getAbsolutePath(),
                 json -> {
+                    if (a.isFinishing() || a.isDestroyed()) return;
                     JSONObject o = parse(json);
                     if (!o.optBoolean("ok")) {
+                        // A newer completion superseded this one:
+                        // not a failure, stay silent.
+                        if ("stale".equals(o.optString("error"))) return;
                         showError(a, "补全失败", o);
                         return;
                     }
@@ -758,6 +823,7 @@ public final class IdeTools {
         gotoDefinition(a, code, h.cursorLine(), h.cursorCol(),
                 currentFile == null ? "" : currentFile.getAbsolutePath(),
                 json -> {
+                    if (a.isFinishing() || a.isDestroyed()) return;
                     JSONObject o = parse(json);
                     if (!o.optBoolean("ok")) {
                         showError(a, "跳转失败", o);
@@ -803,7 +869,8 @@ public final class IdeTools {
             return;
         }
         h.onOpenFile(path, Math.max(1, d.optInt("line", 1)),
-                Math.max(0, d.optInt("col", 0)));
+                Math.max(0, d.optInt("col", 0)),
+                d.optString("name", ""));
     }
 
     private static void doRunTests(Activity a, File project) {
@@ -818,7 +885,8 @@ public final class IdeTools {
                 showError(a, "测试运行失败", o);
                 return;
             }
-            String title = o.optBoolean("success") ? "测试全部通过"
+            String title = o.optInt("total") == 0 ? "没有发现测试"
+                    : o.optBoolean("success") ? "测试全部通过"
                     : "测试未全部通过";
             String summary = "通过 " + o.optInt("passed")
                     + " · 失败 " + o.optInt("failed")
@@ -841,6 +909,12 @@ public final class IdeTools {
             JSONObject o = parse(json);
             if (!o.optBoolean("ok")) {
                 showError(a, "Git 状态失败", o);
+                return;
+            }
+            if (o.optBoolean("no_repo")) {
+                Ui.showInfoDialog(a, "Git 状态",
+                        "还没有 Git 仓库。查看状态不会自动建仓；"
+                                + "点「提交全部改动」时才会初始化。");
                 return;
             }
             StringBuilder sb = new StringBuilder();

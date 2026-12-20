@@ -131,10 +131,13 @@ public final class LinkParse {
                 return null;
             }
         }
-        String rest = s.substring(i, Math.min(s.length(), i + 8))
-                .toLowerCase(java.util.Locale.ROOT);
-        if (rest.startsWith("http://") || rest.startsWith("https://")
-                || rest.startsWith("www.")) {
+        // Char gate first: appendInline calls this per character,
+        // and substring+toLowerCase per word boundary was a real
+        // allocation hotspot in Markdown rendering.
+        if (c != 'h' && c != 'H' && c != 'w' && c != 'W') return null;
+        if (s.regionMatches(true, i, "http://", 0, 7)
+                || s.regionMatches(true, i, "https://", 0, 8)
+                || s.regionMatches(true, i, "www.", 0, 4)) {
             int end = i;
             while (end < s.length() && isUrlChar(s.charAt(end))) end++;
             String raw = trimUrl(s.substring(i, end));

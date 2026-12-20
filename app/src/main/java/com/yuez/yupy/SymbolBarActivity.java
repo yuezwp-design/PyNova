@@ -95,11 +95,14 @@ public class SymbolBarActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(Ui.dp(this, 56));
         row.setTag(idx);
-        TextView handle = Ui.text(this, "≡", 18, Ui.FAINT, false);
-        handle.setGravity(Gravity.CENTER);
-        handle.setMinWidth(Ui.dp(this, 44));
-        handle.setMinHeight(Ui.dp(this, 56));
-        row.addView(handle);
+        android.widget.ImageView handle =
+                new android.widget.ImageView(this);
+        handle.setImageResource(R.drawable.ic_drag);
+        handle.setColorFilter(Ui.FAINT);
+        handle.setContentDescription("拖动排序");
+        int hp = Ui.dp(this, 10);
+        handle.setPadding(hp, hp, hp, hp);
+        row.addView(handle, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 56)));
         LinearLayout texts = Ui.col(this);
         TextView title = Ui.text(this, k.optString("title", ""), 15,
                 Ui.TEXT, true);
@@ -152,7 +155,7 @@ public class SymbolBarActivity extends Activity {
                         // No bringToFront(): it remove/adds the child
                         // mid-gesture and crashed dispatchDraw (NPE
                         // on a null child). Elevation lifts it instead.
-                        row.setElevation(Ui.dp(SymbolBarActivity.this, 6));
+                        row.setElevation(0);
                         if (row.getParent() != null) {
                             row.getParent()
                                     .requestDisallowInterceptTouchEvent(true);

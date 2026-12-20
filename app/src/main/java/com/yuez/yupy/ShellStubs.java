@@ -152,10 +152,12 @@ final class ShellStubs {
                 } catch (Exception ignored) {
                 }
                 if (!same) Io.write(f, w[1]);
-                if (!f.canExecute()) {
-                    f.setReadable(true, false);
-                    f.setExecutable(true, false);
-                }
+                // Private app dir: owner-only, and tighten files
+                // created by older builds on every refresh.
+                f.setReadable(false, false);
+                f.setExecutable(false, false);
+                f.setReadable(true, true);
+                f.setExecutable(true, true);
             }
         } catch (Exception ignored) {
             // Stubs are a courtesy; a write failure must not break

@@ -66,7 +66,13 @@ import java.lang.ref.WeakReference;
  */
 public class AiActivity extends Activity {
 
-    private static final int MAX_CONTEXT_CHARS = 60000;
+    /** Model context default when a config carries no usable
+     *  length (0 / missing): 1M, matching AiStore's default.
+     *  Compression keep-count defaults to unlimited (0); the
+     *  char budget below is only the model-window safety cap
+     *  derived from the CURRENT model's contextLength, so
+     *  switching models re-binds the budget immediately. */
+    private static final int DEFAULT_CONTEXT_TOKENS = 1000000;
     private static final java.util.regex.Pattern LINE_REF_PATTERN =
             java.util.regex.Pattern.compile(
                     "第\\s*(\\d+)\\s*行|line\\s+(\\d+)");
@@ -112,6 +118,11 @@ public class AiActivity extends Activity {
     // never returned to the chat.
     private static final ExecutorService GEN_EXEC =
             Executors.newCachedThreadPool();
+    // One generation body at a time: stop clears busy at once, but
+    // a builtin tool may still be running on the old turn's thread;
+    // without this the next turn's tools ran concurrently with it.
+    private static final java.util.concurrent.Semaphore GEN_PERMIT =
+            new java.util.concurrent.Semaphore(1);
     private static volatile int activeSendGen;
     private static volatile boolean generationBusy;
     private static volatile boolean generationNavigatedAway;
@@ -226,9 +237,18 @@ public class AiActivity extends Activity {
     private final java.util.Map<String, List<String[]>> attachmentDrafts =
             new java.util.HashMap<>();
     private final java.util.Map<String, String> textDrafts =
-            new java.util.HashMap<>();
+            new java.util.LinkedHashMap<>();
     private final java.util.Map<String, String> quoteDrafts =
-            new java.util.HashMap<>();
+            new java.util.LinkedHashMap<>();
+    // Draft entries that could not be loaded (over the count cap):
+    // kept raw and merged back on persist, so loading a big draft
+    // file never silently deletes the overflow on the next save.
+    private org.json.JSONObject overflowDrafts;
+    // Load failed/oversize: persist must back up the old JSON
+    // before overwriting and must not GC attachment bodies it
+    // never saw referenced.
+    private volatile boolean draftsLoadFailed;
+    private boolean draftsBackedUp;
     private String pendingSearchContext = "";
     private String modelSheetProviderFilter = "";
     private static final int MODEL_SHEET_PAGE_SIZE = 30;
@@ -237,10 +257,12 @@ public class AiActivity extends Activity {
     private Runnable pendingModelSearch;
     private static final int REQ_CAMERA = 41;
     private static final int REQ_PHOTO = 42;
-    private static final int MAX_ATTACHMENTS = 10;
+    private static final int MAX_ATTACHMENTS = 20;
     private static final int REQ_UPLOAD = 43;
     private View scrim;
     private LinearLayout drawer;
+    private LinearLayout aiTopBar;
+    private LinearLayout aiBottomBar;
     private boolean drawerOpen;
     private EditText searchInput;
     private final Runnable drawerSearchTask = this::refreshDrawerList;
@@ -313,6 +335,18 @@ public class AiActivity extends Activity {
     // never sent back to the provider as-is.
     private JSONObject partialStreamMsg;
     private long lastPartialSaveAt;
+    // Per-turn tool-result budget (model-visible chars, image
+    // base64 excluded): bound in doSend from the sending
+    // model's context, enforced in executeTool so one round of
+    // parallel calls (or 96 rounds) cannot flood the window.
+    private int toolTurnBudgetChars;
+    private int toolPerResultCapChars;
+    private int toolTurnCharsUsed;
+    private final Object toolBudgetLock = new Object();
+    /** Invalidates an in-flight pre-send web search on switch/stop. */
+    private int webSearchSeq;
+    private String pendingSearchQuery = "";
+    private List<String[]> pendingSearchAttachments;
 
     private static final class ToolCard {
         String name;
@@ -341,10 +375,136 @@ public class AiActivity extends Activity {
         boolean placeholder;
         /** Text content, or table rows joined for change checks. */
         String key = "";
-        /** What the view currently shows (key + cursor flag). */
+        /** Key the view currently shows; cursor tracked apart so
+         *  change checks never concatenate a copy of the block. */
         String shownKey;
+        boolean shownCursor;
+        /** Snapshot offsets of this block within its segment:
+         *  [startOffset, endOffset) is the region a later paint
+         *  may seal (see renderStreamBlocksLive). */
+        int startOffset;
+        int endOffset;
         List<String[]> rows;
         View view;
+        /** Rendered grid state for in-place table updates. */
+        TableState tableState;
+        /** Parsed column count (header + widest data row seen). */
+        int tableCols;
+        // Row-level incremental parse cache for a streaming
+        // table: rows[0..tableStableRows) came from
+        // newline-terminated lines and cannot change while the
+        // segment only appends, so the next paint reuses those
+        // parsed rows and rescans only from tableResumeOffset
+        // (absolute segment offset of the first unfinished line:
+        // the partial last row, or the line after the table).
+        // tableAbsStart + tableHeaderLine identify the table;
+        // any mismatch falls back to a full row parse.
+        int tableAbsStart = -1;
+        int tableResumeOffset = -1;
+        int tableStableRows;
+        String tableHeaderLine;
+        /** Turn-wide table ordinal for expand-state keying;
+         *  assigned on first view creation, kept across the
+         *  rebuild fallback so the same table keeps its key. */
+        int tableTurnOcc = -1;
+    }
+
+    /** Header + data rows rendered at once; longer tables fold
+     *  the middle behind a tappable hint and render the tail
+     *  (the newest rows while streaming). View-only cap: the
+     *  message content behind copy/export is never truncated. */
+    private static final int TABLE_RENDER_LIMIT = 200;
+    private static final int TABLE_COL_MIN_DP = 64;
+    private static final int TABLE_COL_MAX_DP = 168;
+    /** Expanded long tables build rows in frame-sized batches
+     *  instead of one synchronous pass: building an extreme
+     *  table (tens of thousands of rows) in fillTableGrid froze
+     *  the UI on the expand tap and again on the terminal
+     *  re-render that restores the expanded state. Each batch
+     *  is row-capped and time-boxed; the hint shows progress
+     *  and tapping it collapses/cancels mid-build. */
+    private static final int TABLE_BATCH_FIRST_ROWS = 120;
+    private static final int TABLE_BATCH_MAX_ROWS = 240;
+    private static final int TABLE_BATCH_MIN_ROWS = 24;
+    private static final long TABLE_BATCH_BUDGET_NS = 8_000_000L;
+    private static final long TABLE_BATCH_DELAY_MS = 16L;
+
+    /**
+     * Long-table expanded state surviving view rebuilds — above
+     * all the terminal renderMessages() that replaces the live
+     * streaming grid with a fresh history grid (which used to
+     * silently re-fold a table the user had expanded while it
+     * streamed). Three keys per table (see tableExpandKeys):
+     * message index + occurrence + header/first-row hash
+     * (exact, history re-renders), turn user index + turn table
+     * ordinal + hash (streaming -> terminal), and turn + hash
+     * alone as fallback when the render window cuts the turn
+     * and ordinals shift — that one is claimed/consumed on the
+     * first history hit so an identical sibling table in the
+     * same turn does not inherit the state. Process-wide like
+     * the stream buffers so an instance swap mid-turn keeps it;
+     * deliberately not persisted across process death.
+     * UI-thread only (grid creation + hint taps).
+     */
+    private static final Map<String, Boolean> TABLE_EXPANDED =
+            new java.util.LinkedHashMap<String, Boolean>(
+                    32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(
+                        Map.Entry<String, Boolean> eldest) {
+                    return size() > 192;
+                }
+            };
+    // Streaming turn identity for expand keys: index of the
+    // user message starting the turn + next table ordinal in
+    // the turn. Static like the buffers: a swapped-in instance
+    // continues the same turn instead of renumbering tables.
+    private static int streamTurnUserIndex = -1;
+    private static int streamTableSeq;
+    // History-render scope for expand keys, set by
+    // renderMessages around each assistant message (and by the
+    // bounded-preview tail closure); msg index -1 outside it.
+    private int renderTableMsgIndex = -1;
+    private int renderTableTurnUserIndex = -1;
+    private int renderTableMsgOcc;
+    private int renderTableTurnOcc;
+
+    /** One rendered Markdown table grid (history or streaming). */
+    private static final class TableState {
+        /** Latest full row set, including folded-away rows. */
+        List<String[]> rows;
+        int cols;
+        /** Measured column widths in px, capped per column. */
+        int[] widths;
+        boolean expanded;
+        LinearLayout grid;
+        TextView hint;
+        /** Rendered row views: header first, then data rows
+         *  from renderedFrom in order — complete unless a
+         *  batched expanded build is still running
+         *  (pendingFrom is the next row to build). */
+        final List<LinearLayout> rowViews = new ArrayList<>();
+        /** First rendered data row index (1 = nothing folded). */
+        int renderedFrom = 1;
+        /** Expand-state registry scope captured at creation:
+         *  history grids carry message + occurrence, streaming
+         *  grids carry turn + ordinal (message index unknown
+         *  until the terminal render assigns one). */
+        String expandConvId = "";
+        int expandMsgIndex = -1;
+        int expandTurnUserIndex = -1;
+        int expandOccInMsg = -1;
+        int expandTurnOcc = -1;
+        /** Registry consulted (or user toggled) for this grid.
+         *  Streaming grids resolve only once past the fold
+         *  limit, when header + first row are final. */
+        boolean expandResolved;
+        /** Batched expanded build: next data row to build, or
+         *  -1 when complete / not building. Generation token +
+         *  runnable cancel stale batches on collapse/rebuild. */
+        int pendingFrom = -1;
+        int buildGen;
+        Runnable pendingBatch;
     }
 
     // ------------------------------------------------------------------
@@ -356,6 +516,9 @@ public class AiActivity extends Activity {
         super.onCreate(savedInstanceState);
         Ui.applyTheme(this);
         store = new AiStore(this);
+        // Parse full history in background so drawer first open
+        // does not parse every conversation file on the UI thread.
+        store.preloadConversations(null);
         loadComposerDrafts();
         buildUi();
 
@@ -427,7 +590,8 @@ public class AiActivity extends Activity {
      *  creating (and remembering) it on first use. Returns true
      *  when a brand-new conversation was created. */
     private boolean openFileConversation(String fileKey, String fileName) {
-        if (fileKey == null || fileKey.isEmpty() || busy) return false;
+        if (fileKey == null || fileKey.isEmpty()
+                || busy || generationBusy) return false;
         // Bind by the file's specific key, never by its name:
         // same-named files get different keys, renames keep theirs.
         String specificKey = store.specificFileKey(fileKey);
@@ -472,7 +636,7 @@ public class AiActivity extends Activity {
                                       String fileKey, String fileName) {
         if (text == null || text.trim().isEmpty()) return;
         text = text.trim();
-        if (busy) {
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，先停止或等它完成");
             input.setText(text);
             return;
@@ -552,7 +716,7 @@ public class AiActivity extends Activity {
 
     /** Drawer entry: always the one main conversation. */
     private void openMainConversation() {
-        if (busy) return;
+        if (busy || generationBusy) return;
         AiStore.Conversation main = mainConversation();
         if (conv == null || !main.id.equals(conv.id)) {
             saveComposerDraft();
@@ -793,6 +957,9 @@ public class AiActivity extends Activity {
         WeakReference<AiActivity> live = liveAiActivity;
         if (live != null && live.get() == this) liveAiActivity = null;
         if (pendingEditLatch != null) pendingEditLatch.countDown();
+        // Tickers must not retain a destroyed Activity/view tree
+        // (generation itself continues process-wide, see above).
+        streamHandler.removeCallbacks(streamBlink);
         if (tts != null) {
             tts.stop();
             tts.shutdown();
@@ -866,14 +1033,18 @@ public class AiActivity extends Activity {
 
         // Top bar: back | assistant + model | history | new | menu
         LinearLayout bar = Ui.row(this);
+        aiTopBar = bar;
         bar.setBackgroundColor(Ui.BG);
-        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 2), Ui.dp(this, 4), Ui.dp(this, 2));
+        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 2), Ui.dp(this, 8), Ui.dp(this, 2));
         ImageView backBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回编辑器");
         backBtn.setOnClickListener(v -> onBackPressed());
         bar.addView(backBtn);
         headerAvatar = Ui.initialAvatar(this, "AI 助手", 15);
         LinearLayout.LayoutParams avatarP = Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36));
-        avatarP.setMargins(Ui.dp(this, 2), 0, Ui.dp(this, 10), 0);
+        avatarP.setMargins(0, 0, 0, 0);
+        avatarP.setMarginStart(Ui.dp(this, 2));
+        avatarP.setMarginEnd(Ui.dp(this, 10));
+        if (Ui.isNarrow(this)) headerAvatar.setVisibility(View.GONE);
         bar.addView(headerAvatar, avatarP);
         LinearLayout titles = Ui.col(this);
         titleView = Ui.text(this, "AI 助手", 17, Ui.TEXT, true);
@@ -1002,7 +1173,7 @@ public class AiActivity extends Activity {
                 fabPad + Ui.dp(this, 4));
         fabIcon.setBackground(insetCircle(
                 Ui.bgStroke(Ui.CARD, Ui.BORDER, 999, this)));
-        fabIcon.setElevation(Ui.dp(this, 6));
+        Ui.roundedShadow(fabIcon, 999, 6);
         fabIcon.setContentDescription("回到底部");
         fabIcon.setClickable(true);
         Ui.addRipple(fabIcon, 999);
@@ -1016,7 +1187,7 @@ public class AiActivity extends Activity {
         // 44dp touch target, 36dp visual circle (inset bg).
         FrameLayout.LayoutParams fabP = new FrameLayout.LayoutParams(
                 Ui.dp(this, 44), Ui.dp(this, 44), Gravity.BOTTOM | Gravity.END);
-        fabP.rightMargin = Ui.dp(this, 14);
+        fabP.setMarginEnd(Ui.dp(this, 14));
         fabP.bottomMargin = Ui.dp(this, 14);
         scrollWrap.setClipChildren(true);
         scrollWrap.setClipToPadding(true);
@@ -1032,6 +1203,7 @@ public class AiActivity extends Activity {
         LinearLayout bottom = Ui.boundedCol(this, Math.max(180,
                 (int) (getResources().getDisplayMetrics().heightPixels
                         / getResources().getDisplayMetrics().density * 0.46f)));
+        aiBottomBar = bottom;
         bottom.setBackgroundColor(Ui.BG);
         bottom.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         bottom.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -1061,7 +1233,7 @@ public class AiActivity extends Activity {
         attachmentBar.setGravity(Gravity.CENTER_VERTICAL);
         attachmentBar.setVisibility(View.GONE);
         attachmentCount = Ui.text(this, "", 12, Ui.MUTED, true);
-        attachmentCount.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 2), 0);
+        attachmentCount.setPaddingRelative(Ui.dp(this, 8), 0, Ui.dp(this, 2), 0);
         attachmentBar.addView(attachmentCount);
         attachmentClear = Ui.text(this, "清空", 12, Ui.MUTED, true);
         attachmentClear.setGravity(Gravity.CENTER);
@@ -1086,7 +1258,7 @@ public class AiActivity extends Activity {
         // removable, sent as context with the next message.
         quoteRow = Ui.row(this);
         quoteRow.setBackground(Ui.flatTint(this, Ui.BLUE_SOFT));
-        quoteRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 4),
+        quoteRow.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         quoteRow.setVisibility(View.GONE);
         View quoteBar = new View(this);
@@ -1126,7 +1298,7 @@ public class AiActivity extends Activity {
         input.setMaxHeight(Ui.dp(this, 96));
         input.setVerticalScrollBarEnabled(true);
         input.setGravity(Gravity.TOP | Gravity.START);
-        input.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 2));
+        input.setPaddingRelative(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 2));
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -1180,7 +1352,7 @@ public class AiActivity extends Activity {
         modelChip = Ui.chip(this, "选择模型", false);
         modelChip.setSingleLine(true);
         modelChip.setEllipsize(TextUtils.TruncateAt.END);
-        modelChip.setMinWidth(0);
+        modelChip.setMinWidth(Ui.dp(this, 56));
         modelChip.setTextSize(12.5f);
         modelChip.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         modelChip.setOnClickListener(this::showModelMenu);
@@ -1194,6 +1366,8 @@ public class AiActivity extends Activity {
         controls.addView(Ui.spacer(this, 2, 1));
         thinkingChip = Ui.chip(this, "思考·中", false);
         thinkingChip.setSingleLine(true);
+        thinkingChip.setEllipsize(TextUtils.TruncateAt.END);
+        thinkingChip.setMaxWidth(Ui.dp(this, Ui.isNarrow(this) ? 84 : 128));
         thinkingChip.setTextSize(12.5f);
         thinkingChip.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         thinkingChip.setOnClickListener(v -> showThinkingSheet());
@@ -1202,6 +1376,8 @@ public class AiActivity extends Activity {
         controls.addView(Ui.spacer(this, 2, 1));
         webChip = Ui.chip(this, "联网", false);
         webChip.setSingleLine(true);
+        webChip.setEllipsize(TextUtils.TruncateAt.END);
+        webChip.setMaxWidth(Ui.dp(this, Ui.isNarrow(this) ? 72 : 112));
         webChip.setTextSize(12.5f);
         webChip.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         webChip.setOnClickListener(v -> {
@@ -1226,6 +1402,9 @@ public class AiActivity extends Activity {
         expandBtn.setClickable(true);
         Ui.pressable(expandBtn);
         expandBtn.setOnClickListener(v -> showFullscreenEditor());
+        // 320dp: model chip was squeezed to ~33dp (1 visible
+        // char). Fullscreen edit stays reachable via + panel.
+        if (Ui.isNarrow(this)) expandBtn.setVisibility(View.GONE);
         controls.addView(expandBtn, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 4, 1));
         sendBtn = new ImageView(this);
@@ -1259,7 +1438,74 @@ public class AiActivity extends Activity {
 
         buildDrawer(root);
         setContentView(root);
+        applyAiWideLayout();
         updateSendButton();
+    }
+
+    /** Landscape/tablet: centre the conversation column at a
+     *  readable measure instead of stretching bubbles and the
+     *  composer across the full width. configChanges is handled
+     *  in-place (no recreate), so rotation must re-apply this and
+     *  resize the drawer instead of keeping portrait geometry. */
+    private void applyAiWideLayout() {
+        int widthDp = getResources().getConfiguration().screenWidthDp;
+        int sideDp = Math.max(14, (widthDp - 760) / 2);
+        int side = Ui.dp(this, sideDp);
+        if (messagesView != null) {
+            messagesView.setPadding(side, Ui.dp(this, 6), side,
+                    Ui.dp(this, 60));
+        }
+        if (aiBottomBar instanceof Ui.BoundedCol) {
+            int heightDp = getResources().getConfiguration().screenHeightDp;
+            ((Ui.BoundedCol) aiBottomBar).setMaxHeightPx(Ui.dp(this,
+                    Math.max(180, (int) (heightDp * 0.46f))));
+        }
+        if (aiBottomBar != null) {
+            aiBottomBar.setPadding(Math.max(Ui.dp(this, 10), side - Ui.dp(this, 4)),
+                    aiBottomBar.getPaddingTop(),
+                    Math.max(Ui.dp(this, 10), side - Ui.dp(this, 4)),
+                    aiBottomBar.getPaddingBottom());
+        }
+        if (aiTopBar != null) {
+            int barSide = Math.max(Ui.dp(this, 4), side - Ui.dp(this, 10));
+            aiTopBar.setPadding(barSide, Ui.dp(this, 2), barSide,
+                    Ui.dp(this, 2));
+        }
+        if (banner != null && banner.getLayoutParams()
+                instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams bp =
+                    (LinearLayout.LayoutParams) banner.getLayoutParams();
+            int m = Math.max(Ui.dp(this, 12), side - Ui.dp(this, 2));
+            bp.setMarginStart(m);
+            bp.setMarginEnd(m);
+            banner.setLayoutParams(bp);
+        }
+        if (drawer != null) {
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int width = Math.min(Ui.dp(this, 320), (int) (screenW * 0.86f));
+            ViewGroup.LayoutParams dp = drawer.getLayoutParams();
+            if (dp != null && dp.width != width) {
+                dp.width = width;
+                drawer.setLayoutParams(dp);
+                if (!drawerOpen) {
+                    drawer.setTranslationX(I18n.rtl(this) ? width : -width);
+                }
+            }
+        }
+        if (fab != null && fab.getLayoutParams()
+                instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams fp =
+                    (FrameLayout.LayoutParams) fab.getLayoutParams();
+            fp.setMarginEnd(side);
+            fab.setLayoutParams(fp);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyAiWideLayout();
     }
 
     private void buildDrawer(FrameLayout root) {
@@ -1273,11 +1519,11 @@ public class AiActivity extends Activity {
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int width = Math.min(Ui.dp(this, 320), (int) (screenW * 0.86f));
         drawer = Ui.col(this);
-        drawer.setBackgroundColor(Ui.CARD);
-        drawer.setElevation(Ui.dp(this, 16));
+        drawer.setBackgroundColor(Ui.panelColor());
+        drawer.setElevation(0);
         drawer.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
         drawer.setVisibility(View.GONE);
-        drawer.setTranslationX(-width);
+        drawer.setTranslationX(I18n.rtl(this) ? width : -width);
         drawer.setOnApplyWindowInsetsListener((v, insets) -> {
             int inset = android.os.Build.VERSION.SDK_INT >= 30
                     ? insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
@@ -1327,7 +1573,7 @@ public class AiActivity extends Activity {
         TextView clearAllBtn = Ui.text(this, "清空所有对话（主对话除外）",
                 13, Ui.RED, true);
         clearAllBtn.setGravity(Gravity.CENTER);
-        clearAllBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+        clearAllBtn.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 10), Ui.dp(this, 9));
         clearAllBtn.setBackground(Ui.flatTint(this, Ui.TRACK));
         Ui.addRipple(clearAllBtn, 0);
@@ -1407,6 +1653,146 @@ public class AiActivity extends Activity {
         return d == null ? "" : d.trim();
     }
 
+    /** Context tokens of one model config; unusable = 1M default. */
+    private static int modelContextTokens(AiStore.Provider provider,
+                                          String model) {
+        try {
+            if (provider != null) {
+                int tokens = provider.configFor(model).contextLength;
+                if (tokens > 0) return tokens;
+            }
+        } catch (Exception ignored) {
+        }
+        return DEFAULT_CONTEXT_TOKENS;
+    }
+
+    private int currentContextTokens() {
+        return modelContextTokens(currentProvider(), currentModel());
+    }
+
+    static String contextLabelText(int tokens) {
+        int t = tokens > 0 ? tokens : DEFAULT_CONTEXT_TOKENS;
+        if (t >= 1000000) {
+            return t % 1000000 == 0 ? (t / 1000000) + "M"
+                    : String.format(Locale.US, "%.1fM", t / 1000000.0);
+        }
+        if (t >= 1000) return (t / 1000) + "K";
+        return String.valueOf(t);
+    }
+
+    /**
+     * Char budget for sent history, bound to the model's own
+     * contextLength (never a fixed 60k): reserve 1/8 of the
+     * window (8k..64k) for the system prompt, tool schemas and
+     * the reply, then convert tokens to chars at the CJK worst
+     * case (~0.75 token/char, AiStore.estimateTokens). Applies
+     * even when compression keep-count is unlimited (0): that
+     * setting removes the count cap, not the model window.
+     * A 128k model gets ~149k chars, a 32k model ~32k (the old
+     * fixed 60k overflowed it), a 1M model ~1.25M.
+     */
+    private static int contextCharBudget(AiStore.Provider provider,
+                                         String model) {
+        long tokens = modelContextTokens(provider, model);
+        long reserve = Math.max(8192L,
+                Math.min(65536L, tokens / 8));
+        long usable = Math.max(4096L, tokens - reserve);
+        long chars = usable * 4 / 3;
+        return (int) Math.max(8192L, Math.min(48000000L, chars));
+    }
+
+    private int currentContextCharBudget() {
+        return contextCharBudget(currentProvider(), currentModel());
+    }
+
+    /**
+     * History refs exactly as buildPayload will trim them:
+     * system notes excluded, empty recovered partials dropped,
+     * image payloads of all but the newest image message
+     * stripped BEFORE sizing (their base64 is never resent, so
+     * it must not evict older text from the budget), then
+     * AiStore.trimContext under the current model's budget +
+     * the compression keep-count. Shared by buildPayload and
+     * the drawer usage count so both report the same send set.
+     */
+    private JSONArray trimmedHistoryRefs() {
+        JSONArray history = new JSONArray();
+        if (conv == null || conv.messages == null) return history;
+        for (int i = 0; i < conv.messages.length(); i++) {
+            JSONObject msg = conv.messages.optJSONObject(i);
+            if (msg == null) continue;
+            String role = msg.optString("role", "");
+            if ("system".equals(role)
+                    && contentStartsWith(msg, NOTE_PREFIX)) continue;
+            // A recovered partial with no text (killed before the
+            // first token / during a tool) is display-only: an
+            // empty assistant turn can be rejected upstream.
+            if (msg.optBoolean("_partial", false)
+                    && contentText(msg).trim().isEmpty()) continue;
+            history.put(msg);
+        }
+        int lastImageMsg = -1;
+        for (int i = history.length() - 1; i >= 0; i--) {
+            JSONObject m = history.optJSONObject(i);
+            JSONArray parts = m == null ? null
+                    : m.optJSONArray("content");
+            if (parts == null) continue;
+            for (int j = 0; j < parts.length(); j++) {
+                JSONObject part = parts.optJSONObject(j);
+                if (part != null && "image_url".equals(
+                        part.optString("type", ""))) {
+                    lastImageMsg = i;
+                    break;
+                }
+            }
+            if (lastImageMsg >= 0) break;
+        }
+        if (lastImageMsg > 0) {
+            JSONArray stripped = new JSONArray();
+            for (int i = 0; i < history.length(); i++) {
+                JSONObject msg = history.optJSONObject(i);
+                JSONArray parts = msg == null || i >= lastImageMsg
+                        ? null : msg.optJSONArray("content");
+                if (parts == null) {
+                    stripped.put(history.opt(i));
+                    continue;
+                }
+                JSONArray kept = new JSONArray();
+                int dropped = 0;
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject part = parts.optJSONObject(j);
+                    if (part != null && "image_url".equals(
+                            part.optString("type", ""))) {
+                        dropped++;
+                    } else if (part != null) {
+                        kept.put(part);
+                    }
+                }
+                if (dropped == 0) {
+                    stripped.put(msg);
+                    continue;
+                }
+                JSONObject note = new JSONObject();
+                try {
+                    note.put("type", "text");
+                    note.put("text", "（此前 " + dropped
+                            + " 张图片附件已省略回传，如需再看请重新发送）");
+                } catch (Exception ignored) {
+                }
+                kept.put(note);
+                JSONObject copy = AiStore.shallowCopy(msg);
+                try {
+                    copy.put("content", kept);
+                } catch (Exception ignored) {
+                }
+                stripped.put(copy);
+            }
+            history = stripped;
+        }
+        return AiStore.trimContext(history, currentContextCharBudget(),
+                store.contextKeepRecent());
+    }
+
     private void ensureConvDefaults() {
         if (conv == null) return;
         if (conv.messages == null) conv.messages = new JSONArray();
@@ -1454,6 +1840,9 @@ public class AiActivity extends Activity {
         if (p == null) return "还没有配置 AI 供应商";
         if (!p.enabled) return "当前供应商「" + safe(p.name) + "」已停用";
         if (currentModel().isEmpty()) return "还没有选择模型";
+        if (!p.configFor(currentModel()).capChat) {
+            return "当前模型不是聊天模型（能力里聊天已关），换个模型";
+        }
         String key = store.apiKey(p);
         if (key == null || key.trim().isEmpty()) return "还没有填写 API Key";
         if (!new AiClient(store, p, currentModel()).configured()) {
@@ -1707,19 +2096,19 @@ public class AiActivity extends Activity {
         if (BuildConfig.DEV_TOOLS) {
             items.add(new Ui.MenuItem(R.drawable.ic_check, "AI 自检",
                     "一键检测缺陷/环境/功能/错误", this::startSelfCheck));
-            items.add(new Ui.MenuItem(R.drawable.ic_download, "导出自检报告",
+            items.add(new Ui.MenuItem(R.drawable.ic_share, "导出自检报告",
                     "复制或分享 Markdown，发给开发者做修改", this::showSelfCheckExport));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_gear, "AI 设置", "供应商、模型、助手与 MCP",
                 this::openAiSettings));
         items.add(new Ui.MenuItem(R.drawable.ic_star, "收藏消息", this::showStarredSheet));
-        items.add(new Ui.MenuItem(R.drawable.ic_download, "导出对话",
+        items.add(new Ui.MenuItem(R.drawable.ic_share, "导出对话",
                 "保存或分享为 Markdown", this::showExportSheet));
         items.add(new Ui.MenuItem(R.drawable.ic_undo, "撤销 AI 修改", () -> {
             String result = BuiltinTools.undoLastEdit(this);
             Ui.toast(this, result == null || result.isEmpty() ? "已撤销 AI 的上次修改" : result);
         }));
-        items.add(new Ui.MenuItem(R.drawable.ic_close, "清空当前会话", this::clearCurrent));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "清空当前会话", this::clearCurrent));
         if (!isMainConversation(conv)) {
             items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除会话", true,
                     () -> deleteConversation(conv)));
@@ -1868,7 +2257,7 @@ public class AiActivity extends Activity {
         // Upload tiles: dismiss the panel first, then run guarded.
         LinearLayout grid = Ui.row(this);
         grid.setBackground(Ui.cardBg(this));
-        grid.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
+        grid.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
                 Ui.dp(this, 6), Ui.dp(this, 6));
         grid.addView(plusTile(R.drawable.ic_camera, "拍照", () -> {
             dismissSafely(dialogRef[0]);
@@ -1924,7 +2313,7 @@ public class AiActivity extends Activity {
         // Web search card.
         LinearLayout searchCard = Ui.col(this);
         searchCard.setBackground(Ui.cardBg(this));
-        searchCard.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+        searchCard.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8),
                 Ui.dp(this, 14), Ui.dp(this, 12));
         LinearLayout.LayoutParams scp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1964,7 +2353,7 @@ public class AiActivity extends Activity {
             providerViews[i] = chip;
             LinearLayout.LayoutParams chipP = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) chipP.leftMargin = Ui.dp(this, 8);
+            if (i > 0) chipP.setMarginStart(Ui.dp(this, 8));
             providerRow.addView(chip, chipP);
         }
         searchCard.addView(providerRow);
@@ -1973,13 +2362,13 @@ public class AiActivity extends Activity {
         // Entries card: one grouped card, chevron rows, all guarded.
         LinearLayout entries = Ui.col(this);
         entries.setBackground(Ui.cardBg(this));
-        entries.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
+        entries.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
                 Ui.dp(this, 6), Ui.dp(this, 6));
         LinearLayout.LayoutParams ep = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         ep.topMargin = Ui.dp(this, 12);
         entries.setLayoutParams(ep);
-        entries.addView(sheetItem(null, R.drawable.ic_terminal, "MCP 服务器",
+        entries.addView(sheetItem(null, R.drawable.ic_server, "MCP 服务器",
                 "内置与外部工具开关", false, () -> {
                     dismissSafely(dialogRef[0]);
                     runSafely("MCP 服务器", this::showMcpPanel);
@@ -2003,8 +2392,8 @@ public class AiActivity extends Activity {
         divider.setBackgroundColor(Ui.BORDER);
         LinearLayout.LayoutParams dp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, 1);
-        dp.leftMargin = Ui.dp(this, 56);
-        dp.rightMargin = Ui.dp(this, 8);
+        dp.setMarginStart(Ui.dp(this, 56));
+        dp.setMarginEnd(Ui.dp(this, 8));
         divider.setLayoutParams(dp);
         return divider;
     }
@@ -2070,7 +2459,7 @@ public class AiActivity extends Activity {
             capsuleViews[i] = capsule;
             LinearLayout.LayoutParams cp = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) cp.leftMargin = Ui.dp(this, 8);
+            if (i > 0) cp.setMarginStart(Ui.dp(this, 8));
             capsules.addView(capsule, cp);
         }
         content.addView(capsules, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2101,7 +2490,7 @@ public class AiActivity extends Activity {
                 break;
         }
         TextView hintView = Ui.text(this, hint, 12, Ui.MUTED, false);
-        hintView.setPadding(Ui.dp(this, 4), Ui.dp(this, 8),
+        hintView.setPaddingRelative(Ui.dp(this, 4), Ui.dp(this, 8),
                 Ui.dp(this, 2), Ui.dp(this, 4));
         body.addView(hintView);
         if (items.isEmpty()) {
@@ -2152,7 +2541,7 @@ public class AiActivity extends Activity {
                               AiStore.ExtensionItem item) {
         LinearLayout row = Ui.row(this);
         row.setBackground(Ui.cardBg(this));
-        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
+        row.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 12),
                 Ui.dp(this, 10), Ui.dp(this, 12));
         LinearLayout.LayoutParams rp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2346,7 +2735,9 @@ public class AiActivity extends Activity {
                 ? 0 : conv.messages.length();
         TextView info = Ui.text(this,
                 "附加说明：保留条数同时决定首屏渲染条数（不限时渲染最近 30 条，可加载更早），完整记录仍保存在本机。"
-                        + "保留条数越少，发送越快、越省 token；不限则发送全部历史。"
+                        + "保留条数越少，发送越快、越省 token；不限条数时仍按当前模型 "
+                        + contextLabelText(currentContextTokens())
+                        + " 上下文长度封顶，避免超限报错，切换模型后自动跟随新模型。"
                         + "当前对话共 " + total + " 条。",
                 13, Ui.MUTED, false);
         info.setLineSpacing(0, 1.45f);
@@ -2448,7 +2839,7 @@ public class AiActivity extends Activity {
             String[] att = pendingAttachments.get(i);
             LinearLayout chipCard = Ui.row(this);
             chipCard.setBackground(null);
-            chipCard.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
+            chipCard.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
                     Ui.dp(this, 4), Ui.dp(this, 6));
             if ("1".equals(att[3])) {
                 try {
@@ -2501,7 +2892,7 @@ public class AiActivity extends Activity {
             LinearLayout.LayoutParams cp = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) cp.leftMargin = Ui.dp(this, 8);
+            if (i > 0) cp.setMarginStart(Ui.dp(this, 8));
             cp.bottomMargin = Ui.dp(this, 8);
             attachmentRow.addView(chipCard, cp);
         }
@@ -2533,6 +2924,43 @@ public class AiActivity extends Activity {
         return bitmap;
     }
 
+    /** Apply JPEG EXIF orientation; re-encoding later strips metadata. */
+    private static android.graphics.Bitmap applyExifOrientation(
+            byte[] bytes, android.graphics.Bitmap bitmap) {
+        try {
+            android.media.ExifInterface exif = new android.media.ExifInterface(
+                    new java.io.ByteArrayInputStream(bytes));
+            int orientation = exif.getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL);
+            android.graphics.Matrix matrix = new android.graphics.Matrix();
+            switch (orientation) {
+                case android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                    matrix.postScale(-1, 1); break;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_180:
+                    matrix.postRotate(180); break;
+                case android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                    matrix.postScale(1, -1); break;
+                case android.media.ExifInterface.ORIENTATION_TRANSPOSE:
+                    matrix.postRotate(90); matrix.postScale(-1, 1); break;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_90:
+                    matrix.postRotate(90); break;
+                case android.media.ExifInterface.ORIENTATION_TRANSVERSE:
+                    matrix.postRotate(270); matrix.postScale(-1, 1); break;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_270:
+                    matrix.postRotate(270); break;
+                default: return bitmap;
+            }
+            android.graphics.Bitmap rotated = android.graphics.Bitmap
+                    .createBitmap(bitmap, 0, 0, bitmap.getWidth(),
+                            bitmap.getHeight(), matrix, true);
+            if (rotated != bitmap) bitmap.recycle();
+            return rotated;
+        } catch (Exception ignored) {
+            return bitmap;
+        }
+    }
+
     private void addImageAttachment(String name, android.graphics.Bitmap bitmap) {
         addImageAttachment(name, bitmap, false);
     }
@@ -2553,16 +2981,8 @@ public class AiActivity extends Activity {
         return false;
     }
 
-    private boolean addImageAttachment(String name, android.graphics.Bitmap bitmap,
-                                    boolean quiet) {
-        if (pendingAttachments.size() >= MAX_ATTACHMENTS) {
-            if (!quiet) attachmentsFull();
-            return false;
-        }
-        if (bitmap == null) {
-            Ui.toast(this, "没有读到图片");
-            return false;
-        }
+    /** Scale+JPEG+base64; call OFF the UI thread for large photos. */
+    private static String encodeImageBase64(android.graphics.Bitmap bitmap) {
         android.graphics.Bitmap scaled = bitmap;
         int maxSide = 1280;
         if (bitmap.getWidth() > maxSide || bitmap.getHeight() > maxSide) {
@@ -2577,6 +2997,43 @@ public class AiActivity extends Activity {
         String base64 = android.util.Base64.encodeToString(
                 out.toByteArray(), android.util.Base64.NO_WRAP);
         if (scaled != bitmap) bitmap.recycle();
+        return base64;
+    }
+
+    private boolean addImageAttachment(String name, android.graphics.Bitmap bitmap,
+                                    boolean quiet) {
+        if (pendingAttachments.size() >= MAX_ATTACHMENTS) {
+            if (!quiet) attachmentsFull();
+            return false;
+        }
+        if (bitmap == null) {
+            Ui.toast(this, "没有读到图片");
+            return false;
+        }
+        // Camera/sketch bitmaps are small but JPEG+base64 still
+        // janked the UI thread; encode in background, add on UI.
+        // Return true = accepted for encoding (capacity prechecked).
+        final String convId = conv == null ? "" : conv.id;
+        new Thread(() -> {
+            String base64 = encodeImageBase64(bitmap);
+            runOnUiThread(() -> {
+                if (!convId.equals(conv == null ? "" : conv.id)) return;
+                addEncodedImageAttachment(name, base64, quiet);
+            });
+        }, "pynova-img-encode").start();
+        return true;
+    }
+
+    private boolean addEncodedImageAttachment(String name, String base64,
+                                              boolean quiet) {
+        if (pendingAttachments.size() >= MAX_ATTACHMENTS) {
+            if (!quiet) attachmentsFull();
+            return false;
+        }
+        if (pendingAttachmentChars() + base64.length() > 16_000_000) {
+            if (!quiet) Ui.toast(this, "附件总大小已达上限，先移除再添加");
+            return false;
+        }
         if (duplicateAttachment(name, base64)) {
             if (!quiet) Ui.toast(this, "这个附件已经添加过了");
             return false;
@@ -2591,6 +3048,88 @@ public class AiActivity extends Activity {
             Ui.toast(this, "已添加图片");
         }
         return true;
+    }
+
+    private int pendingAttachmentChars() {
+        int total = 0;
+        for (String[] att : pendingAttachments) total += att[2].length();
+        return total;
+    }
+
+    /** Magic-byte image sniffing: provider MIME/extension can lie. */
+    private static boolean sniffImage(byte[] b) {
+        if (b.length >= 3 && (b[0] & 0xff) == 0xff
+                && (b[1] & 0xff) == 0xd8 && (b[2] & 0xff) == 0xff) return true;
+        if (b.length >= 8 && (b[0] & 0xff) == 0x89 && b[1] == 'P'
+                && b[2] == 'N' && b[3] == 'G') return true;
+        if (b.length >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F'
+                && b[3] == '8' && (b[4] == '7' || b[4] == '9')
+                && b[5] == 'a') return true;
+        if (b.length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F'
+                && b[3] == 'F' && b[8] == 'W' && b[9] == 'E'
+                && b[10] == 'B' && b[11] == 'P') return true;
+        if (b.length >= 14 && b[0] == 'B' && b[1] == 'M'
+                && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0) return true;
+        if (b.length >= 12 && b[4] == 'f' && b[5] == 't'
+                && b[6] == 'y' && b[7] == 'p') {
+            String brand = new String(b, 8, 4,
+                    java.nio.charset.StandardCharsets.US_ASCII);
+            return brand.startsWith("heic") || brand.startsWith("heif")
+                    || brand.startsWith("avif") || brand.equals("mif1")
+                    || brand.equals("msf1") || brand.equals("heim")
+                    || brand.equals("heis") || brand.equals("avci");
+        }
+        // TIFF little/big endian.
+        return b.length >= 4 && ((b[0] == 'I' && b[1] == 'I'
+                && b[2] == 42 && b[3] == 0)
+                || (b[0] == 'M' && b[1] == 'M'
+                && b[2] == 0 && b[3] == 42));
+    }
+
+    /** Reject binary disguised as text (zip/exe/pdf/NUL/invalid UTF-8). */
+    private static boolean looksBinary(byte[] b) {
+        if (b.length == 0) return true;
+        // UTF-16 BOM text is text despite NUL bytes.
+        if (b.length >= 2 && (((b[0] & 0xff) == 0xff && (b[1] & 0xff) == 0xfe)
+                || ((b[0] & 0xff) == 0xfe && (b[1] & 0xff) == 0xff))) {
+            return false;
+        }
+        // Known binary containers win over permissive GBK decoding.
+        if (b.length >= 4 && b[0] == 'P' && b[1] == 'K') return true;
+        if (b.length >= 4 && b[0] == '%' && b[1] == 'P'
+                && b[2] == 'D' && b[3] == 'F') return true;
+        if (b.length >= 4 && (b[0] & 0xff) == 0x7f && b[1] == 'E'
+                && b[2] == 'L' && b[3] == 'F') return true;
+        if (b.length >= 2 && b[0] == 'M' && b[1] == 'Z') return true;
+        if (b.length >= 4 && (b[0] & 0xff) == 0xca
+                && (b[1] & 0xff) == 0xfe && (b[2] & 0xff) == 0xba
+                && (b[3] & 0xff) == 0xbe) return true;
+        int n = Math.min(b.length, 8192);
+        int control = 0;
+        for (int i = 0; i < n; i++) {
+            int c = b[i] & 0xff;
+            if (c == 0) return true;
+            if (c < 9 || (c > 13 && c < 32)) control++;
+        }
+        if (n > 0 && control * 20 > n) return true;
+        try {
+            java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(b));
+            return false;
+        } catch (Exception e) {
+            // GBK text is common; only reject when it is not
+            // decodable as GBK either (true binary).
+            try {
+                java.nio.charset.Charset.forName("GBK").newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(b));
+                return false;
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
     }
 
     private void addFileAttachment(android.net.Uri uri) {
@@ -2619,6 +3158,7 @@ public class AiActivity extends Activity {
         }
         final int truncatedCount = truncated;
         final java.util.List<android.net.Uri> batch = unique;
+        final String batchConvId = conv == null ? "" : conv.id;
         exec.execute(() -> {
           int added = 0;
           int duplicates = 0;
@@ -2644,7 +3184,12 @@ public class AiActivity extends Activity {
                     }
                     bytes = out.toByteArray();
                 }
-                if (mime.startsWith("image/")) {
+                boolean imageMagic = sniffImage(bytes);
+                if (mime.startsWith("image/") && !imageMagic
+                        && !mime.contains("svg")) {
+                    throw new Exception("文件不是有效图片（类型嗅探未通过）");
+                }
+                if (imageMagic) {
                     // Decode near the 1280px send size directly:
                     // a 3000x2000 photo otherwise pins a ~24MB
                     // bitmap before scaling, ten times in a batch.
@@ -2653,6 +3198,11 @@ public class AiActivity extends Activity {
                     bounds.inJustDecodeBounds = true;
                     android.graphics.BitmapFactory.decodeByteArray(
                             bytes, 0, bytes.length, bounds);
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+                            || (long) bounds.outWidth * bounds.outHeight
+                            > 120_000_000L) {
+                        throw new Exception("图片尺寸异常或过大");
+                    }
                     int sample = 1;
                     while (Math.max(bounds.outWidth, bounds.outHeight)
                             / (sample * 2) >= 1280) {
@@ -2664,43 +3214,81 @@ public class AiActivity extends Activity {
                     android.graphics.Bitmap bitmap = android.graphics.BitmapFactory
                             .decodeByteArray(bytes, 0, bytes.length, opts);
                     if (bitmap == null) throw new Exception("图片无法解码");
+                    final android.graphics.Bitmap orientedBitmap = applyExifOrientation(bytes, bitmap);
+                    final String encodedImage = encodeImageBase64(orientedBitmap);
                     final String imageName = name;
                     // Count only what the UI thread actually accepted;
                     // duplicates/full used to be reported as added.
-                    final boolean[] accepted = {false};
+                    final int[] state = {0}; // 0 pending 1 ok 2 dup 3 cancel
                     final java.util.concurrent.CountDownLatch latch =
                             new java.util.concurrent.CountDownLatch(1);
                     runOnUiThread(() -> {
-                        accepted[0] = addImageAttachment(
-                                imageName, bitmap, true);
+                        if (state[0] == 3) { latch.countDown(); return; }
+                        boolean sameConv = batchConvId.equals(
+                                conv == null ? "" : conv.id);
+                        state[0] = sameConv && addEncodedImageAttachment(
+                                imageName, encodedImage, true) ? 1 : 2;
                         latch.countDown();
                     });
-                    latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
-                    if (accepted[0]) added++; else duplicates++;
+                    if (!latch.await(5,
+                            java.util.concurrent.TimeUnit.SECONDS)) {
+                        state[0] = 3;
+                        failed.add("添加超时，已取消");
+                    } else if (state[0] == 1) added++;
+                    else duplicates++;
                     continue;
                 }
-                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (looksBinary(bytes)) {
+                    throw new Exception("不支持二进制附件，请发文本或图片文件");
+                }
+                String text;
+                if (bytes.length >= 2
+                        && (((bytes[0] & 0xff) == 0xff
+                                && (bytes[1] & 0xff) == 0xfe)
+                        || ((bytes[0] & 0xff) == 0xfe
+                                && (bytes[1] & 0xff) == 0xff))) {
+                    text = new String(bytes,
+                            java.nio.charset.StandardCharsets.UTF_16);
+                } else try {
+                    text = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                            .onMalformedInput(
+                                    java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+                } catch (Exception notUtf8) {
+                    text = new String(bytes,
+                            java.nio.charset.Charset.forName("GBK"));
+                }
                 if (text.length() > 60000) {
                     text = text.substring(0, 60000) + "\n…（已截断）";
                 }
                 final String body = text;
                 final String fileName = name;
                 final String fileMime = mime;
-                final boolean[] accepted = {false};
+                final int[] state = {0};
                 final java.util.concurrent.CountDownLatch latch =
                         new java.util.concurrent.CountDownLatch(1);
                 runOnUiThread(() -> {
-                    if (pendingAttachments.size() < MAX_ATTACHMENTS
+                    if (state[0] == 3) { latch.countDown(); return; }
+                    boolean sameConv = batchConvId.equals(
+                            conv == null ? "" : conv.id);
+                    if (sameConv
+                            && pendingAttachments.size() < MAX_ATTACHMENTS
+                            && pendingAttachmentChars() + body.length()
+                            <= 16_000_000
                             && !duplicateAttachment(fileName, body)) {
                         pendingAttachments.add(
                                 new String[]{fileName, fileMime, body, "0"});
-                        accepted[0] = true;
-                    }
+                        state[0] = 1;
+                    } else state[0] = 2;
                     renderPendingAttachments();
                     latch.countDown();
                 });
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
-                if (accepted[0]) added++; else duplicates++;
+                if (!latch.await(5,
+                        java.util.concurrent.TimeUnit.SECONDS)) {
+                    state[0] = 3;
+                    failed.add("添加超时，已取消");
+                } else if (state[0] == 1) added++;
+                else duplicates++;
             } catch (Exception e) {
                 failed.add(e.getMessage() == null ? "读取失败" : e.getMessage());
             }
@@ -2835,6 +3423,8 @@ public class AiActivity extends Activity {
             if (current != null) canvas.drawPath(current, paint);
         }
 
+        @Override public boolean performClick() { return super.performClick(); }
+
         @Override
         public boolean onTouchEvent(android.view.MotionEvent event) {
             switch (event.getActionMasked()) {
@@ -2847,6 +3437,7 @@ public class AiActivity extends Activity {
                     if (current != null) current.lineTo(event.getX(), event.getY());
                     break;
                 case android.view.MotionEvent.ACTION_UP:
+                    performClick();
                 case android.view.MotionEvent.ACTION_CANCEL:
                     if (current != null) paths.add(current);
                     current = null;
@@ -3049,7 +3640,7 @@ public class AiActivity extends Activity {
             modelSheetGen++;
         });
         EditText search = Ui.input(this, "搜索模型或供应商", "");
-        search.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
+        search.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 12),
                 Ui.dp(this, 14), Ui.dp(this, 10));
         content.addView(search);
         LinearLayout capsuleHolder = Ui.col(this);
@@ -3269,7 +3860,7 @@ public class AiActivity extends Activity {
                             ? Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1)
                             : Ui.lp(Ui.dp(this, 96),
                                     ViewGroup.LayoutParams.WRAP_CONTENT);
-                    if (i > 0) capsuleP.leftMargin = Ui.dp(this, 8);
+                    if (i > 0) capsuleP.setMarginStart(Ui.dp(this, 8));
                     capsules.addView(capsule, capsuleP);
                 }
                 if (capsuleViews.length <= 4) {
@@ -3407,7 +3998,7 @@ public class AiActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_sparkle);
         icon.setColorFilter(selectable ? Ui.BLUE_DARK : Ui.MUTED);
-        row.addView(icon, Ui.lp(Ui.dp(this, 18), Ui.dp(this, 18)));
+        row.addView(icon, Ui.lp(Ui.dp(this, 22), Ui.dp(this, 22)));
         row.addView(Ui.spacer(this, 8, 1));
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this, model, 15,
@@ -3439,14 +4030,13 @@ public class AiActivity extends Activity {
         }
         if (!firstTag) tagRow.addView(Ui.spacer(this, 5, 1));
         TextView ctxTag = Ui.text(this,
-                cfg.contextLength >= 1000000
-                        ? (cfg.contextLength / 1000000) + "M"
-                        : (cfg.contextLength / 1000) + "K",
+                contextLabelText(cfg.contextLength),
                 11, Ui.MUTED, true);
         ctxTag.setSingleLine(true);
         ctxTag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
                 Ui.dp(this, 8), Ui.dp(this, 4));
-        ctxTag.setContentDescription("上下文 " + cfg.contextLength);
+        ctxTag.setContentDescription("上下文 "
+                + modelContextTokens(provider, model));
         ctxTag.setBackground(Ui.bg(Ui.BG, Ui.R_SELECT, this));
         tagRow.addView(ctxTag);
         // Short tags fit one line; a horizontal scroller clipped
@@ -3493,11 +4083,20 @@ public class AiActivity extends Activity {
                         + "，先去 AI 设置处理");
                 return;
             }
+            if (generationBusy) {
+                // The running turn is bound to its sending model
+                // (client, tool budget, usage limit); switching
+                // now would relabel its reply and budget.
+                Ui.toast(this, "正在生成，先停止再切换模型");
+                return;
+            }
             conv.providerId = provider.id;
             conv.model = model;
             store.setDefault(provider.id, model);
             if (convPersisted) saveConv();
             refreshHeader();
+            // Budget/compression now follow the new model.
+            refreshUsage();
             dismissSafely(dialog);
         });
         LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3531,7 +4130,7 @@ public class AiActivity extends Activity {
     /** 一键 AI 自检: switch to 自检助手 and send the fixed prompt. */
     private void startSelfCheck() {
         if (!BuildConfig.DEV_TOOLS) return;
-        if (busy) {
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，先停止或等它完成");
             return;
         }
@@ -3584,9 +4183,9 @@ public class AiActivity extends Activity {
         }
         String md = "# PyNova AI 自检报告\n\n" + report + "\n";
         List<Ui.MenuItem> items = new ArrayList<>();
-        items.add(new Ui.MenuItem(R.drawable.ic_save, "复制自检报告",
+        items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制自检报告",
                 "粘贴发给开发者做修改", () -> copyText(md, "自检报告已复制")));
-        items.add(new Ui.MenuItem(R.drawable.ic_download, "分享自检报告",
+        items.add(new Ui.MenuItem(R.drawable.ic_share, "分享自检报告",
                 "Markdown 文本分享到其他应用", () -> {
                     Intent intent = new Intent(Intent.ACTION_SEND);
                     intent.setType("text/plain");
@@ -3594,7 +4193,7 @@ public class AiActivity extends Activity {
                     intent.putExtra(Intent.EXTRA_TEXT, md);
                     startActivity(Intent.createChooser(intent, "分享自检报告"));
                 }));
-        items.add(new Ui.MenuItem(R.drawable.ic_download, "保存为 Markdown 文件",
+        items.add(new Ui.MenuItem(R.drawable.ic_save, "保存为 Markdown 文件",
                 "保存到下载/PyNova 文件夹", () -> saveSelfCheckMarkdown(md)));
         Ui.showMenu(this, null, "自检报告", items, false);
     }
@@ -3656,6 +4255,10 @@ public class AiActivity extends Activity {
                 boolean isCurrent = current != null && a.id != null && a.id.equals(current.id);
                 items.add(new Ui.MenuItem(isCurrent ? R.drawable.ic_check : R.drawable.ic_sparkle,
                         safe(a.name), a.builtin ? "内置助手" : "自定义助手", () -> {
+                            if (generationBusy) {
+                                Ui.toast(this, "正在生成，先停止再切换助手");
+                                return;
+                            }
                             conv.assistantId = a.id;
                             store.setCurrentAssistantId(a.id);
                             if (convPersisted) saveConv();
@@ -3665,7 +4268,7 @@ public class AiActivity extends Activity {
             }
         }
         if (items.isEmpty()) {
-            items.add(Ui.MenuItem.disabled(R.drawable.ic_info, "还没有助手", "去 AI 设置里添加"));
+            items.add(Ui.MenuItem.disabled(R.drawable.ic_sparkle, "还没有助手", "去 AI 设置里添加"));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_gear, "管理助手", this::openAiSettings));
         Ui.showMenu(this, anchor, "选择助手", items, false);
@@ -3761,11 +4364,59 @@ public class AiActivity extends Activity {
         convPersisted = true;
     }
 
+    /**
+     * Terminal/stop paths must land in the conversation the turn
+     * belongs to, even if this instance's conv pointer moved
+     * (swap/recreate/switch races): rebind to the shared stored
+     * object for activeConvId before clear/adopt/save.
+     */
+    private void ensureActiveConv() {
+        if (activeConvId == null || activeConvId.isEmpty()) return;
+        if (conv != null && activeConvId.equals(conv.id)) return;
+        AiStore.Conversation active = store.conversation(activeConvId);
+        if (active != null) {
+            conv = active;
+            convPersisted = true;
+            partialStreamMsg = null;
+        }
+    }
+
+    /**
+     * AiStore persists off-thread with a fingerprint that is
+     * recomputed AFTER the file write: a mutation landing
+     * mid-write (or an in-place edit inside the same millisecond
+     * as the previous save) can be masked as already-written
+     * and lost on process kill. One delayed re-save bumps
+     * updatedAt, changing the fingerprint and forcing a clean
+     * rewrite of the settled conversation.
+     */
+    private void scheduleTerminalResave(String convId) {
+        if (convId == null || convId.isEmpty()) return;
+        streamHandler.postDelayed(() -> {
+            try {
+                if (generationBusy && convId.equals(activeConvId)) return;
+                AiStore.Conversation target = store.conversation(convId);
+                if (target != null) store.saveConversation(target);
+            } catch (Exception ignored) {
+            }
+        }, 450);
+    }
+
     /** Persist the streaming reply so far (throttled unless forced). */
     private void savePartialStream(boolean force) {
         if (conv == null || !generationBusy) return;
+        // The shared stream buffers belong to activeConvId only:
+        // writing them into whatever conversation this instance
+        // currently shows would corrupt that history.
+        if (activeConvId != null && !activeConvId.isEmpty()
+                && !activeConvId.equals(conv.id)) return;
         long now = System.currentTimeMillis();
-        if (!force && now - lastPartialSaveAt < 2000) return;
+        // Each partial save rewrites the whole conversation file;
+        // long histories save less often (force/onPause unchanged).
+        int msgCount = conv.messages == null ? 0 : conv.messages.length();
+        long interval = msgCount > 500 ? 10_000
+                : msgCount > 200 ? 6_000 : 2_000;
+        if (!force && now - lastPartialSaveAt < interval) return;
         String text;
         synchronized (streamBuf) { text = streamBuf.toString(); }
         String reasoning;
@@ -3811,8 +4462,9 @@ public class AiActivity extends Activity {
             return;
         }
         lastPartialSaveAt = now;
+        // saveConversation already schedules the persist; the old
+        // extra flush only queued a second fingerprint pass.
         saveConv();
-        if (store != null) store.flushConversations();
     }
 
     /** Drop the partial placeholder before the real tail lands. */
@@ -3854,13 +4506,32 @@ public class AiActivity extends Activity {
 
     private String externalizeDraftBody(String body,
                                         java.util.Set<String> referenced) {
+        if (body != null && body.startsWith("@draftfile:")) {
+            String name = body.substring(11);
+            if (name.matches("[0-9a-f]{64}\\.txt")
+                    && new File(draftAttachmentDir(), name).isFile()) {
+                referenced.add(name);
+                return body;
+            }
+            // A user literally typing that prefix is draft text,
+            // not a reference: escape it so load can tell it apart
+            // from a real ref whose file was deleted.
+            if (name.matches("[0-9a-f]{64}\\.txt")) {
+                return "@drafttext:" + body;
+            }
+        }
         if (body == null || body.length() <= 8192) {
             return body == null ? "" : body;
         }
         String cachedName = draftBodyFiles.get(body);
         if (cachedName != null) {
-            referenced.add(cachedName);
-            return "@draftfile:" + cachedName;
+            File cached = new File(draftAttachmentDir(), cachedName);
+            if (cached.isFile() && cached.length() > 0) {
+                cached.setLastModified(System.currentTimeMillis());
+                referenced.add(cachedName);
+                return "@draftfile:" + cachedName;
+            }
+            draftBodyFiles.remove(body);
         }
         try {
             byte[] digest = java.security.MessageDigest
@@ -3875,7 +4546,13 @@ public class AiActivity extends Activity {
             if (!f.isFile() || f.length() != body.getBytes(
                     java.nio.charset.StandardCharsets.UTF_8).length) {
                 Io.write(f, body);
+            } else {
+                // Grace period counts from last reference, not
+                // first write, or a just-unreferenced old body
+                // is deleted with no grace at all.
+                f.setLastModified(System.currentTimeMillis());
             }
+            if (draftBodyFiles.size() > 32) draftBodyFiles.clear();
             draftBodyFiles.put(body, name);
             referenced.add(name);
             return "@draftfile:" + name;
@@ -3884,16 +4561,86 @@ public class AiActivity extends Activity {
         }
     }
 
+    private void keepOverflowDraft(String id, JSONObject d) {
+        try {
+            if (overflowDrafts == null) overflowDrafts = new JSONObject();
+            overflowDrafts.put(id, d);
+        } catch (Exception ignored) {}
+    }
+
+    private void collectDraftRefs(JSONObject d,
+                                  java.util.Set<String> referenced) {
+        for (String k : new String[]{"text", "quote"}) {
+            String v = d.optString(k, "");
+            if (v.startsWith("@draftfile:")) {
+                String n = v.substring(11);
+                if (n.matches("[0-9a-f]{64}\\.txt")) referenced.add(n);
+            }
+        }
+        JSONArray atts = d.optJSONArray("attachments");
+        if (atts == null) return;
+        for (int i = 0; i < atts.length(); i++) {
+            JSONArray a = atts.optJSONArray(i);
+            if (a == null) continue;
+            String v = a.optString(2, "");
+            if (v.startsWith("@draftfile:")) {
+                String n = v.substring(11);
+                if (n.matches("[0-9a-f]{64}\\.txt")) referenced.add(n);
+            }
+        }
+    }
+
+    /** Resolve a possibly-externalized draft text/quote. A ref
+     *  whose file is gone reads as empty, never as the raw
+     *  "@draftfile:..." string leaking into the composer. */
+    private String materializeDraftText(String v) {
+        if (v == null) return "";
+        if (v.startsWith("@drafttext:")) return v.substring(11);
+        if (!v.startsWith("@draftfile:")) return v;
+        String name = v.substring(11);
+        if (!name.matches("[0-9a-f]{64}\\.txt")) return v;
+        try {
+            File bf = new File(draftAttachmentDir(), name);
+            if (!bf.isFile()) return "";
+            if (bf.length() > 8L * 1024 * 1024) return "";
+            return Io.read(bf);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private void loadComposerDrafts() {
         try {
             File f = composerDraftFile();
             if (!f.isFile()) return;
+            if (f.length() > 16L * 1024 * 1024) {
+                draftsLoadFailed = true;
+                return;
+            }
             JSONObject root = new JSONObject(Io.read(f));
             java.util.Iterator<String> keys = root.keys();
+            int draftCount = 0;
+            long attachmentBytes = 0;
             while (keys.hasNext()) {
                 String id = keys.next();
                 JSONObject d = root.optJSONObject(id);
-                if (d == null) continue;
+                if (id.length() > 128 || d == null) {
+                    if (d != null) keepOverflowDraft(id, d);
+                    continue;
+                }
+                if (draftCount >= 64) {
+                    // Over cap: preserve raw instead of dropping;
+                    // the next persist used to overwrite the file
+                    // and GC-delete these drafts' attachments.
+                    keepOverflowDraft(id, d);
+                    continue;
+                }
+                draftCount++;
+                // Text/quote may be @draftfile refs (kept lazy,
+                // materialized on restore) or inline. Inline is
+                // kept whole up to the JSON cap — the old 1M-char
+                // substring silently truncated long drafts and the
+                // next persist made the truncation permanent.
                 String text = d.optString("text", "");
                 if (!text.isEmpty()) textDrafts.put(id, text);
                 String quote = d.optString("quote", "");
@@ -3907,13 +4654,30 @@ public class AiActivity extends Activity {
                     if (a != null && a.length() >= 4) {
                         String body = a.optString(2);
                         if (body.startsWith("@draftfile:")) {
-                            try {
-                                body = Io.read(new File(draftAttachmentDir(),
-                                        body.substring(11)));
-                            } catch (Exception e) {
-                                continue;
-                            }
+                            String name = body.substring(11);
+                            // Draft JSON is data, not a path oracle:
+                            // only our own hash-named files, capped.
+                            if (!name.matches("[0-9a-f]{64}\\.txt")) continue;
+                            // Lazy: keep the reference, stat only.
+                            // Bodies materialize in
+                            // restoreComposerDraft for the opened
+                            // conversation; cold start used to read
+                            // up to 48MB of base64 for drafts the
+                            // user may never reopen.
+                            File bf = new File(draftAttachmentDir(), name);
+                            if (!bf.isFile()) continue;
+                            // Keep over-cap refs: dropping here
+                            // made the next persist GC-delete the
+                            // file. Materialize reports failure.
+                            attachmentBytes += Math.min(bf.length(),
+                                    24L * 1024 * 1024);
+                            list.add(new String[]{a.optString(0),
+                                    a.optString(1), body, a.optString(3)});
+                            continue;
                         }
+                        if (body.length() > 24 * 1024 * 1024) continue;
+                        attachmentBytes += body.length();
+                        if (attachmentBytes > 48L * 1024 * 1024) continue;
                         list.add(new String[]{a.optString(0), a.optString(1),
                                 body, a.optString(3)});
                     }
@@ -3928,18 +4692,139 @@ public class AiActivity extends Activity {
             draftIds.addAll(quoteDrafts.keySet());
             draftIds.addAll(attachmentDrafts.keySet());
             for (String id : draftIds) {
-                if (store != null && store.conversation(id) == null
+                if (store != null && !store.conversationExists(id)
                         && !id.equals(store.mainConversationId())) {
                     AiStore.Conversation c = freshConversation();
                     c.id = id;
                     store.saveConversation(c);
                 }
             }
-        } catch (Exception ignored) {
+            sweepDraftOrphans();
+        } catch (Exception e) {
+            draftsLoadFailed = true;
         }
     }
 
+    /** Startup orphan sweep: GC previously ran only on draft
+     *  persist, so bodies orphaned by a killed process (or a
+     *  stale-generation externalize) lived forever if the user
+     *  never typed another draft. Referenced set is collected
+     *  from the just-loaded drafts + preserved overflow; the
+     *  1-hour grace protects bodies a concurrent snapshot may
+     *  still reference. Also trims load-failure backups (kept
+     *  newest 2) and enforces a total-size ceiling by deleting
+     *  oldest unreferenced bodies first. */
+    private void sweepDraftOrphans() {
+        if (draftsLoadFailed) return;
+        final java.util.Set<String> referenced = new java.util.HashSet<>();
+        for (String v : textDrafts.values()) collectRefValue(v, referenced);
+        for (String v : quoteDrafts.values()) collectRefValue(v, referenced);
+        for (List<String[]> atts : attachmentDrafts.values()) {
+            if (atts == null) continue;
+            for (String[] a : atts) {
+                if (a != null && a.length > 2) {
+                    collectRefValue(a[2], referenced);
+                }
+            }
+        }
+        if (overflowDrafts != null) {
+            java.util.Iterator<String> ok = overflowDrafts.keys();
+            while (ok.hasNext()) {
+                JSONObject d = overflowDrafts.optJSONObject(ok.next());
+                if (d != null) collectDraftRefs(d, referenced);
+            }
+        }
+        DRAFT_IO.execute(() -> {
+            try {
+                File[] stored = draftAttachmentDir().listFiles();
+                if (stored != null) {
+                    long grace = System.currentTimeMillis() - 3600_000L;
+                    java.util.List<File> orphans = new java.util.ArrayList<>();
+                    long total = 0;
+                    for (File f : stored) {
+                        total += f.length();
+                        if (!referenced.contains(f.getName())
+                                && f.getName().matches(
+                                        "[0-9a-f]{64}\\.txt(\\.tmp-.+)?")) {
+                            orphans.add(f);
+                        }
+                    }
+                    orphans.sort((a, b) -> Long.compare(
+                            a.lastModified(), b.lastModified()));
+                    for (File f : orphans) {
+                        if (f.lastModified() < grace
+                                || total > 256L * 1024 * 1024) {
+                            total -= f.length();
+                            f.delete();
+                        }
+                    }
+                }
+                File[] baks = getFilesDir().listFiles((d, n) ->
+                        n.startsWith("ai_composer_drafts.bak-"));
+                if (baks != null && baks.length > 2) {
+                    java.util.Arrays.sort(baks, (a, b) -> Long.compare(
+                            b.lastModified(), a.lastModified()));
+                    for (int i = 2; i < baks.length; i++) baks[i].delete();
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void collectRefValue(String v,
+                                 java.util.Set<String> referenced) {
+        if (v != null && v.startsWith("@draftfile:")) {
+            String n = v.substring(11);
+            if (n.matches("[0-9a-f]{64}\\.txt")) referenced.add(n);
+        }
+    }
+
+    private static final java.util.concurrent.ExecutorService DRAFT_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "yupy-draft-io");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final java.util.concurrent.atomic.AtomicLong DRAFT_GEN =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** Snapshot on the caller thread (cheap map copies; strings are
+     *  immutable), serialize + externalize + GC on a background
+     *  thread. Typing debounce / attachment add / onPause used to do
+     *  full JSON + directory scan + deletes on the UI thread. Only
+     *  the newest generation writes, so stale snapshots never win. */
     private void persistComposerDrafts() {
+        final Map<String, String> texts = new java.util.HashMap<>(textDrafts);
+        final Map<String, String> quotes = new java.util.HashMap<>(quoteDrafts);
+        final Map<String, List<String[]>> attsCopy = new java.util.HashMap<>();
+        for (Map.Entry<String, List<String[]>> e : attachmentDrafts.entrySet()) {
+            attsCopy.put(e.getKey(), e.getValue() == null
+                    ? null : new ArrayList<>(e.getValue()));
+        }
+        final long gen = DRAFT_GEN.incrementAndGet();
+        final boolean loadFailed = draftsLoadFailed;
+        // Deep-copy overflow on the caller thread: the background
+        // writer used to iterate the live JSONObject while the UI
+        // thread could delete entries from it (clear-all / single
+        // delete), racing iteration and risking resurrection.
+        JSONObject overflowCopy = null;
+        if (overflowDrafts != null && overflowDrafts.length() > 0) {
+            try {
+                overflowCopy = new JSONObject(overflowDrafts.toString());
+            } catch (Exception ignored) {}
+        }
+        final JSONObject overflow = overflowCopy;
+        DRAFT_IO.execute(() -> {
+            if (gen != DRAFT_GEN.get()) return;
+            persistComposerDraftsNow(texts, quotes, attsCopy, gen,
+                    loadFailed, overflow);
+        });
+    }
+
+    private void persistComposerDraftsNow(Map<String, String> textDrafts,
+            Map<String, String> quoteDrafts,
+            Map<String, List<String[]>> attachmentDrafts,
+            long gen, boolean loadFailed, JSONObject overflowDrafts) {
         try {
             java.util.Set<String> ids = new java.util.HashSet<>();
             ids.addAll(textDrafts.keySet());
@@ -3950,10 +4835,12 @@ public class AiActivity extends Activity {
             for (String id : ids) {
                 JSONObject d = new JSONObject();
                 if (textDrafts.containsKey(id)) {
-                    d.put("text", textDrafts.get(id));
+                    d.put("text", externalizeDraftBody(
+                            textDrafts.get(id), referenced));
                 }
                 if (quoteDrafts.containsKey(id)) {
-                    d.put("quote", quoteDrafts.get(id));
+                    d.put("quote", externalizeDraftBody(
+                            quoteDrafts.get(id), referenced));
                 }
                 List<String[]> atts = attachmentDrafts.get(id);
                 if (atts != null && !atts.isEmpty()) {
@@ -3976,12 +4863,59 @@ public class AiActivity extends Activity {
                 }
                 if (d.length() > 0) root.put(id, d);
             }
-            if (root.length() == 0) composerDraftFile().delete();
-            else Io.write(composerDraftFile(), root.toString());
+            // Merge preserved overflow entries back untouched and
+            // protect their attachment files from the GC below.
+            if (overflowDrafts != null) {
+                java.util.Iterator<String> ok = overflowDrafts.keys();
+                while (ok.hasNext()) {
+                    String id = ok.next();
+                    if (root.has(id)) continue;
+                    JSONObject d = overflowDrafts.optJSONObject(id);
+                    if (d == null) continue;
+                    root.put(id, d);
+                    collectDraftRefs(d, referenced);
+                }
+            }
+            // A newer snapshot queued while this one ran: abandon
+            // the whole write+GC instead of landing stale state.
+            if (gen != DRAFT_GEN.get()) return;
+            if (loadFailed && !draftsBackedUp
+                    && composerDraftFile().isFile()) {
+                File bak = new File(getFilesDir(),
+                        "ai_composer_drafts.bak-"
+                                + System.currentTimeMillis() + ".json");
+                if (composerDraftFile().renameTo(bak)) {
+                    draftsBackedUp = true;
+                }
+            }
+            if (root.length() == 0 && !loadFailed) {
+                composerDraftFile().delete();
+            } else if (root.length() > 0) {
+                Io.write(composerDraftFile(), root.toString());
+            }
+            if (loadFailed) {
+                // Old JSON is backed up and the new one written:
+                // unseen bodies are now only in the backup, so
+                // GC may resume on the next persist instead of
+                // staying disabled for this instance forever.
+                if (draftsBackedUp) draftsLoadFailed = false;
+                return; // never GC unseen bodies this round
+            }
+            if (gen != DRAFT_GEN.get()) return;
             File[] stored = draftAttachmentDir().listFiles();
             if (stored != null) {
+                long grace = System.currentTimeMillis() - 3600_000L;
                 for (File f : stored) {
-                    if (!referenced.contains(f.getName())) f.delete();
+                    // Only our hash-named bodies, past a grace
+                    // hour: anything else in the dir is not ours
+                    // to delete, and a just-written body may be
+                    // referenced by a snapshot still in flight.
+                    if (!referenced.contains(f.getName())
+                            && f.getName().matches(
+                                    "[0-9a-f]{64}\\.txt(\\.tmp-.+)?")
+                            && f.lastModified() < grace) {
+                        f.delete();
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -3993,6 +4927,7 @@ public class AiActivity extends Activity {
         textDrafts.remove(id);
         quoteDrafts.remove(id);
         attachmentDrafts.remove(id);
+        if (overflowDrafts != null) overflowDrafts.remove(id);
         persistComposerDrafts();
     }
 
@@ -4020,22 +4955,48 @@ public class AiActivity extends Activity {
         }
     }
 
+    private String[] materializeDraftAttachment(String[] a) {
+        if (a == null || a.length < 3 || a[2] == null
+                || !a[2].startsWith("@draftfile:")) return a;
+        String name = a[2].substring(11);
+        if (!name.matches("[0-9a-f]{64}\\.txt")) return a;
+        try {
+            File bf = new File(draftAttachmentDir(), name);
+            if (!bf.isFile() || bf.length() > 24L * 1024 * 1024) return a;
+            String[] out = a.clone();
+            out[2] = Io.read(bf);
+            return out;
+        } catch (Exception e) {
+            return a;
+        }
+    }
+
     private void restoreComposerDraft() {
         restoringDraft = true;
         pendingAttachments.clear();
         if (conv != null && conv.id != null) {
             List<String[]> saved = attachmentDrafts.get(conv.id);
-            if (saved != null) pendingAttachments.addAll(saved);
+            if (saved != null) {
+                for (String[] a : saved) {
+                    pendingAttachments.add(materializeDraftAttachment(a));
+                }
+                // Write back materialized bodies so later saves
+                // externalize by hash as before.
+                attachmentDrafts.put(conv.id,
+                        new ArrayList<>(pendingAttachments));
+            }
         }
         renderPendingAttachments();
         if (input != null) {
             String draft = conv == null || conv.id == null ? ""
-                    : textDrafts.getOrDefault(conv.id, "");
+                    : materializeDraftText(
+                            textDrafts.getOrDefault(conv.id, ""));
             input.setText(draft);
             input.setSelection(input.getText().length());
         }
         setQuote(conv == null || conv.id == null ? ""
-                : quoteDrafts.getOrDefault(conv.id, ""));
+                : materializeDraftText(
+                        quoteDrafts.getOrDefault(conv.id, "")));
         restoringDraft = false;
         if (input != null) input.post(this::resizeInputToContent);
     }
@@ -4297,6 +5258,17 @@ public class AiActivity extends Activity {
                             java.util.Collections.singleton(main.id));
                     attachmentDrafts.keySet().retainAll(
                             java.util.Collections.singleton(main.id));
+                    if (overflowDrafts != null) {
+                        java.util.Iterator<String> ok =
+                                overflowDrafts.keys();
+                        java.util.List<String> drop =
+                                new java.util.ArrayList<>();
+                        while (ok.hasNext()) {
+                            String oid = ok.next();
+                            if (!main.id.equals(oid)) drop.add(oid);
+                        }
+                        for (String oid : drop) overflowDrafts.remove(oid);
+                    }
                     persistComposerDrafts();
                     if (currentDeleted) {
                         conv = mainConversation();
@@ -4361,7 +5333,7 @@ public class AiActivity extends Activity {
         drawer.setVisibility(View.VISIBLE);
         drawer.post(() -> {
             if (!drawerOpen) return;
-            drawer.setTranslationX(-drawer.getWidth());
+            drawer.setTranslationX(I18n.rtl(this) ? drawer.getWidth() : -drawer.getWidth());
             drawer.animate().translationX(0f).setDuration(250)
                     .setInterpolator(new DecelerateInterpolator())
                     .withEndAction(() -> { if (drawerOpen) drawer.setTranslationX(0f); })
@@ -4382,7 +5354,7 @@ public class AiActivity extends Activity {
         scrim.animate().alpha(0f).setDuration(200)
                 .setInterpolator(new DecelerateInterpolator())
                 .withEndAction(() -> scrim.setVisibility(View.GONE)).start();
-        drawer.animate().translationX(-drawer.getWidth()).setDuration(220)
+        drawer.animate().translationX(I18n.rtl(this) ? drawer.getWidth() : -drawer.getWidth()).setDuration(220)
                 .setInterpolator(new DecelerateInterpolator())
                 .withEndAction(() -> drawer.setVisibility(View.GONE)).start();
     }
@@ -4398,10 +5370,12 @@ public class AiActivity extends Activity {
             int keep = store.contextKeepRecent();
             int totalMsgs = conv == null || conv.messages == null
                     ? 0 : conv.messages.length();
-            JSONArray sent = conv == null ? new JSONArray()
-                    : AiStore.trimContext(conv.messages,
-                            keep > 0 ? MAX_CONTEXT_CHARS : Integer.MAX_VALUE, keep);
-            String keepLabel = keep > 0 ? "保留最近 " + keep + " 条" : "不限条数";
+            JSONArray sent = trimmedHistoryRefs();
+            String keepLabel = (keep > 0 ? "保留最近 " + keep + " 条"
+                    : "不限条数")
+                    + " · 按当前模型 "
+                    + contextLabelText(currentContextTokens())
+                    + " 上下文封顶";
             if (usageText != null) {
                 usageText.setText("发送 " + sent.length() + "/" + totalMsgs
                         + " 条（" + keepLabel + "）"
@@ -4422,6 +5396,24 @@ public class AiActivity extends Activity {
 
     private void refreshDrawerList() {
         if (drawerList == null) return;
+        if (!store.conversationsReady()) {
+            drawerList.removeAllViews();
+            TextView loading = Ui.text(this, "加载历史对话…", 13, Ui.MUTED, false);
+            loading.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = Ui.dp(this, 36);
+            drawerList.addView(loading, lp);
+            store.preloadConversations(() -> runOnUiThread(() -> {
+                if (!isFinishing() && drawerList != null
+                        && drawer != null
+                        && drawer.getVisibility() == View.VISIBLE) {
+                    refreshDrawerList();
+                }
+            }));
+            return;
+        }
         drawerList.removeAllViews();
         String query = searchInput == null ? ""
                 : searchInput.getText().toString().trim().toLowerCase(Locale.ROOT);
@@ -4447,7 +5439,7 @@ public class AiActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             plp.topMargin = Ui.dp(this, 8);
             plp.bottomMargin = Ui.dp(this, 8);
-            plp.leftMargin = Ui.dp(this, 4);
+            plp.setMarginStart(Ui.dp(this, 4));
             drawerList.addView(pinLabel, plp);
             drawerList.addView(drawerItem(main));
         }
@@ -4481,7 +5473,7 @@ public class AiActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = Ui.dp(this, g == 0 && !mainMatches ? 8 : 16);
             lp.bottomMargin = Ui.dp(this, 8);
-            lp.leftMargin = Ui.dp(this, 4);
+            lp.setMarginStart(Ui.dp(this, 4));
             drawerList.addView(label, lp);
             for (AiStore.Conversation c : inGroup) {
                 if (rendered >= drawerRenderLimit) break;
@@ -4547,7 +5539,7 @@ public class AiActivity extends Activity {
             LinearLayout.LayoutParams bp = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            bp.leftMargin = Ui.dp(this, 8);
+            bp.setMarginStart(Ui.dp(this, 8));
             titleRow.addView(badge, bp);
         }
         texts.addView(titleRow);
@@ -4583,7 +5575,7 @@ public class AiActivity extends Activity {
         List<Ui.MenuItem> items = new ArrayList<>();
         if (isMainConversation(c)) {
             // 主对话： name fixed, clear only, never delete.
-            items.add(new Ui.MenuItem(R.drawable.ic_close, "清空内容",
+            items.add(new Ui.MenuItem(R.drawable.ic_trash, "清空内容",
                     () -> clearConversation(c)));
             Ui.showMenu(this, anchor, "主对话", items, false);
             return;
@@ -4653,6 +5645,26 @@ public class AiActivity extends Activity {
         renderMessages();
     }
 
+    /** Index of the last real user message before endExclusive
+     *  (synthetic auto-continue / tool-image messages belong to
+     *  the turn they continue, they do not start one), or -1.
+     *  This is the turn identity in table expand keys. */
+    private static int lastRealUserIndexBefore(JSONArray messages,
+                                               int endExclusive) {
+        if (messages == null) return -1;
+        int end = Math.min(endExclusive, messages.length());
+        for (int i = end - 1; i >= 0; i--) {
+            JSONObject msg = messages.optJSONObject(i);
+            if (msg != null && "user".equals(msg.optString("role", ""))
+                    && !msg.optBoolean("_auto_continue", false)
+                    && !msg.optBoolean(
+                            AiClient.TOOL_IMAGE_MARKER, false)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private void renderMessages() {
         stopStreamBlink();
         messagesView.removeAllViews();
@@ -4681,6 +5693,27 @@ public class AiActivity extends Activity {
         // budget by 120k chars per tap (renderWindow += 60).
         if (renderWindow <= 0) renderWindow = initialRenderWindow();
         int renderStart = Math.max(0, messages.length() - renderWindow);
+        // Char budget on top of the count window (the comment
+        // above promised it; only the count existed): walk from
+        // the newest message accumulating capped estimates and
+        // start later when the budget is spent. At least the
+        // newest 4 always render. 加载更早 (+10 window) grows
+        // the budget by ~120k per tap.
+        {
+            long budget = 72_000L + Math.max(0,
+                    renderWindow - initialRenderWindow()) * 12_000L;
+            long used = 0;
+            int start = messages.length();
+            while (start > renderStart) {
+                JSONObject m = messages.optJSONObject(start - 1);
+                long chars = AiStore.estimateMessageChars(m, 12_000L);
+                if (messages.length() - start >= 4
+                        && used + chars > budget) break;
+                used += chars;
+                start--;
+            }
+            renderStart = Math.max(renderStart, start);
+        }
         renderedStart = renderStart;
         if (renderStart > 0) {
             TextView earlier = Ui.text(this,
@@ -4732,12 +5765,37 @@ public class AiActivity extends Activity {
         StringBuilder replyText = new StringBuilder();
         int replyFirstIndex = -1;
         JSONObject replyFirstMsg = null;
+        // Expand-key scope: the render window may start
+        // mid-turn, so seed the turn identity from the last
+        // real user message before the window (turn table
+        // ordinal then counts only rendered tables; the
+        // content-key fallback covers that shift).
+        renderTableTurnUserIndex =
+                lastRealUserIndexBefore(messages, renderStart);
+        renderTableTurnOcc = 0;
+        renderTableMsgIndex = -1;
         for (int i = renderStart; i < messages.length(); i++) {
             JSONObject msg = messages.optJSONObject(i);
             if (msg == null) continue;
             String role = msg.optString("role", "");
             String content = contentText(msg);
             if ("user".equals(role)
+                    && (msg.optBoolean("_auto_continue", false)
+                            // Legacy conversations saved before the
+                            // marker existed still showed the
+                            // synthetic prompt as a user bubble.
+                            || content.startsWith(
+                                    "（网络中断，上一条回复被截断）"))) {
+                // Synthetic auto-continue prompt: keep the reply
+                // group open, never a fake user bubble.
+                if (replyBody == null) {
+                    replyBody = startReplyGroup();
+                    turnBodies.add(replyBody);
+                    replyFirstIndex = i;
+                    replyFirstMsg = msg;
+                }
+                hasVisible = true;
+            } else if ("user".equals(role)
                     && msg.optBoolean(AiClient.TOOL_IMAGE_MARKER, false)) {
                 // Synthetic tool-image hand-back: the images belong
                 // to the reply (right after their tool card), never
@@ -4764,6 +5822,8 @@ public class AiActivity extends Activity {
                 replyFirstIndex = -1;
                 replyFirstMsg = null;
                 hasVisible = true;
+                renderTableTurnUserIndex = i;
+                renderTableTurnOcc = 0;
                 messagesView.addView(userBubble(content, i, msg));
             } else if ("assistant".equals(role) || "tool".equals(role)) {
                 if (replyBody == null) {
@@ -4803,7 +5863,10 @@ public class AiActivity extends Activity {
                         replyBody.addView(interrupted);
                     }
                     if (hasVisibleText(content)) {
+                        renderTableMsgIndex = i;
+                        renderTableMsgOcc = 0;
                         renderRichBounded(replyBody, content);
+                        renderTableMsgIndex = -1;
                         if (replyText.length() > 0) replyText.append("\n\n");
                         replyText.append(content);
                     }
@@ -4865,6 +5928,8 @@ public class AiActivity extends Activity {
                 replyFirstIndex = -1;
                 replyFirstMsg = null;
                 hasVisible = true;
+                renderTableTurnUserIndex = -1;
+                renderTableTurnOcc = 0;
                 String note = content.substring(NOTE_PREFIX.length()).trim();
                 if (note.startsWith("出错了")) {
                     messagesView.addView(errorCard(note, i == messages.length() - 1));
@@ -4908,7 +5973,7 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.topMargin = Ui.dp(this, 8);
         cp.bottomMargin = Ui.dp(this, 8);
-        cp.rightMargin = Ui.dp(this, 28);
+        cp.setMarginEnd(Ui.dp(this, 28));
         card.setLayoutParams(cp);
         LinearLayout head = Ui.row(this);
         ImageView icon = new ImageView(this);
@@ -4953,15 +6018,18 @@ public class AiActivity extends Activity {
     private View emptyState() {
         LinearLayout col = Ui.col(this);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
-        col.setPadding(Ui.dp(this, 4), Ui.dp(this, 20), Ui.dp(this, 4), Ui.dp(this, 12));
+        boolean compact = Ui.isLandscape(this);
+        col.setPadding(Ui.dp(this, 4), Ui.dp(this, compact ? 8 : 20),
+                Ui.dp(this, 4), Ui.dp(this, compact ? 8 : 12));
         AiStore.Assistant a = currentAssistant();
         String name = a != null && a.name != null && !a.name.isEmpty() ? a.name : "AI 助手";
-        col.addView(Ui.initialAvatar(this, name, 22),
-                Ui.lp(Ui.dp(this, 56), Ui.dp(this, 56)));
+        int avatarSize = compact ? 40 : 56;
+        col.addView(Ui.initialAvatar(this, name, compact ? 17 : 22),
+                Ui.lp(Ui.dp(this, avatarSize), Ui.dp(this, avatarSize)));
         TextView hello = Ui.text(this, "你好，我是 " + name, 18, Ui.TEXT, true);
         LinearLayout.LayoutParams hp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        hp.topMargin = Ui.dp(this, 16);
+        hp.topMargin = Ui.dp(this, compact ? 8 : 16);
         col.addView(hello, hp);
         TextView sub = Ui.text(this,
                 "解释代码、修改代码、生成代码，\n支持多轮追问，工具开启时能直接读当前文件。",
@@ -4976,7 +6044,7 @@ public class AiActivity extends Activity {
         LinearLayout grid = Ui.col(this);
         LinearLayout.LayoutParams gp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        gp.topMargin = Ui.dp(this, 24);
+        gp.topMargin = Ui.dp(this, compact ? 12 : 24);
         grid.addView(quickRow(
                 quickCard(R.drawable.ic_code, "解释当前代码", "逐段讲清逻辑",
                         "请解释我当前打开的代码：先用工具读取当前文件，说明整体作用、关键逻辑，"
@@ -4985,7 +6053,7 @@ public class AiActivity extends Activity {
                         "请帮我修复最近的报错：先用工具查看当前代码和最近的运行/报错信息，"
                                 + "定位原因后直接用 propose_edit 修改文件，不要口头问我。")));
         LinearLayout second = quickRow(
-                quickCard(R.drawable.ic_plus, "生成一个函数", "完整可运行代码",
+                quickCard(R.drawable.ic_sparkle, "生成一个函数", "完整可运行代码",
                         "请根据我当前代码的上下文，生成一个有用的 Python 函数，"
                                 + "给出完整可运行的代码和用法示例；如果上下文不够，先问我想实现什么。"),
                 quickCard(R.drawable.ic_sparkle, "优化当前代码", "性能与可读性",
@@ -4993,7 +6061,7 @@ public class AiActivity extends Activity {
                                 + "直接用 propose_edit 把改进写入文件，不要口头问我。"));
         LinearLayout.LayoutParams secondP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        secondP.topMargin = Ui.dp(this, 12);
+        secondP.topMargin = Ui.dp(this, compact ? 8 : 12);
         grid.addView(second, secondP);
         col.addView(grid, gp);
         return col;
@@ -5009,10 +6077,14 @@ public class AiActivity extends Activity {
     }
 
     private View quickCard(int iconRes, String title, String sub, String prompt) {
-        LinearLayout card = Ui.col(this);
+        boolean compactCard = Ui.isLandscape(this);
+        LinearLayout card = compactCard ? Ui.row(this) : Ui.col(this);
+        if (compactCard) card.setGravity(Gravity.CENTER_VERTICAL);
         card.setBackground(Ui.cardBg(this));
         Ui.addRipple(card, 16);
-        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        boolean compact = compactCard;
+        card.setPadding(Ui.dp(this, 16), Ui.dp(this, compact ? 10 : 12),
+                Ui.dp(this, 16), Ui.dp(this, compact ? 10 : 12));
         card.setClickable(true);
         Ui.pressable(card);
         ImageView icon = new ImageView(this);
@@ -5021,17 +6093,34 @@ public class AiActivity extends Activity {
         icon.setBackground(null);
         int ip = Ui.dp(this, 6);
         icon.setPadding(ip, ip, ip, ip);
-        card.addView(icon, Ui.lp(Ui.dp(this, 32), Ui.dp(this, 32)));
+        int iconSize = compact ? 24 : 32;
+        card.addView(icon, Ui.lp(Ui.dp(this, iconSize), Ui.dp(this, iconSize)));
         TextView t = Ui.text(this, title, 14, Ui.TEXT, true);
-        LinearLayout.LayoutParams tp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        tp.topMargin = Ui.dp(this, 8);
-        card.addView(t, tp);
         TextView s = Ui.text(this, sub, 12, Ui.MUTED, false);
-        LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        sp.topMargin = Ui.dp(this, 4);
-        card.addView(s, sp);
+        if (compact) {
+            LinearLayout texts = Ui.col(this);
+            texts.addView(t);
+            LinearLayout.LayoutParams sp = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            sp.topMargin = Ui.dp(this, 3);
+            texts.addView(s, sp);
+            LinearLayout.LayoutParams xp = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            xp.leftMargin = Ui.dp(this, 10);
+            card.addView(texts, xp);
+        } else {
+            LinearLayout.LayoutParams tp = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            tp.topMargin = Ui.dp(this, 8);
+            card.addView(t, tp);
+            LinearLayout.LayoutParams sp = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            sp.topMargin = Ui.dp(this, 4);
+            card.addView(s, sp);
+        }
         card.setOnClickListener(v -> {
             toolsOn = true;
             refreshChips();
@@ -5059,7 +6148,7 @@ public class AiActivity extends Activity {
         card.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
         int lines = body.split("\n", -1).length;
-        TextView attName = Ui.text(this, name, 14, Ui.TEXT, true);
+        TextView attName = Ui.rawText(this, name, 14, Ui.TEXT, true);
         attName.setSingleLine(true);
         attName.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(attName);
@@ -5183,7 +6272,7 @@ public class AiActivity extends Activity {
         if (!quoted.isEmpty()) {
             LinearLayout quoteCard = Ui.row(this);
             quoteCard.setBackground(Ui.flatTint(this, Ui.BLUE_SOFT));
-            quoteCard.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+            quoteCard.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                     Ui.dp(this, 10), Ui.dp(this, 8));
             View qBar = new View(this);
             qBar.setBackground(Ui.bg(Ui.BLUE, 999, this));
@@ -5200,7 +6289,7 @@ public class AiActivity extends Activity {
             LinearLayout.LayoutParams qp = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            qp.leftMargin = Ui.dp(this, 52);
+            qp.setMarginStart(Ui.dp(this, 52));
             qp.bottomMargin = Ui.dp(this, 8);
             wrap.addView(quoteCard, qp);
         }
@@ -5214,7 +6303,7 @@ public class AiActivity extends Activity {
         bubble.setBackground(Ui.bg(Ui.BLUE, 16, this));
         LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        bp.leftMargin = Ui.dp(this, 52);
+        bp.setMarginStart(Ui.dp(this, 52));
         wrap.addView(bubble, bp);
         if (msg != null) {
             JSONArray parts = msg.optJSONArray("content");
@@ -5430,18 +6519,17 @@ public class AiActivity extends Activity {
             // returned it, otherwise a clearly-labelled estimate
             // (some gateways never return usage; hiding the row
             // looked broken).
-            boolean estimated = !realUsage
-                    || (inTokens <= 0 && outTokens <= 0);
-            long cached = estimated ? 0
-                    : firstMsg.optLong("cached_tokens", 0);
-            long context = estimated ? 0
-                    : firstMsg.optLong("context_tokens", 0);
-            if (context <= 0) context = inTokens + outTokens;
-            if (estimated) {
-                long estIn = estimatePromptBefore(firstIndex);
-                long estOut = Math.max(1, (content.length() + 1) / 2);
-                context = estIn + estOut;
-                outTokens = estOut;
+            // Provider usage only (Yue): no usage returned =
+            // dashes, never a fabricated estimate.
+            boolean estimated = false;
+            boolean hasUsage = realUsage
+                    && (inTokens > 0 || outTokens > 0);
+            long cached = hasUsage
+                    ? firstMsg.optLong("cached_tokens", 0) : 0;
+            long context = hasUsage
+                    ? firstMsg.optLong("context_tokens", 0) : 0;
+            if (hasUsage && context <= 0) {
+                context = inTokens + outTokens;
             }
             long steps = firstMsg == null ? 0
                     : firstMsg.optLong("turn_steps", 0);
@@ -5450,14 +6538,15 @@ public class AiActivity extends Activity {
                     : firstMsg.optLong("turn_elapsed_ms", 0);
             StringBuilder sb = new StringBuilder();
             if (steps > 0) sb.append(steps).append(" 步");
-            if (elapsed > 0 && outTokens > 0) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append(Math.round(outTokens * 1000.0 / elapsed))
-                        .append(" tok/s");
-            }
             if (sb.length() > 0) sb.append(" · ");
-            sb.append("上下文 ").append(formatCount(context));
-            if (estimated) sb.append("（估算）");
+            if (hasUsage && elapsed > 0 && outTokens > 0) {
+                sb.append(Math.round(outTokens * 1000.0 / elapsed))
+                        .append(" tok/s · ");
+            } else {
+                sb.append("— tok/s · ");
+            }
+            sb.append("上下文 ").append(hasUsage
+                    ? formatCount(context) : "—");
             if (cached > 0) {
                 sb.append("（已缓存 ")
                         .append(formatCount(Math.min(cached, context)))
@@ -5467,8 +6556,7 @@ public class AiActivity extends Activity {
                     Ui.FAINT, false);
             usage.setContentDescription("本条步数、速度与上下文 token，点开看用量");
             final long uContext = context, uCached = cached;
-            final long uIn = estimated ? Math.max(0, context - outTokens)
-                    : inTokens;
+            final long uIn = inTokens;
             final long uOut = outTokens, uSteps = steps, uElapsed = elapsed;
             final boolean uEstimated = estimated;
             usage.setMinHeight(Ui.dp(this, 44));
@@ -5489,13 +6577,7 @@ public class AiActivity extends Activity {
     private void showUsagePopup(long context, long cached, long in,
                                 long out, long steps, long elapsedMs,
                                 boolean estimated) {
-        long limit = 1000000;
-        try {
-            AiStore.Provider p = currentProvider();
-            if (p != null) {
-                limit = Math.max(1, p.configFor(currentModel()).contextLength);
-            }
-        } catch (Exception ignored) {}
+        long limit = currentContextTokens();
         long totalIn = 0, totalCached = 0, totalOut = 0;
         if (conv != null && conv.messages != null) {
             for (int i = 0; i < conv.messages.length(); i++) {
@@ -5617,7 +6699,7 @@ public class AiActivity extends Activity {
         // Real 44dp touch target (head text stays small/centred).
         // Not focusable: a focused row makes ScrollView scroll
         // its rect on screen when the body expands — the jump.
-        row.setMinimumHeight(Ui.dp(this, 34));
+        row.setMinimumHeight(Ui.dp(this, 48));
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setClickable(true);
         row.setFocusable(false);
@@ -5643,7 +6725,7 @@ public class AiActivity extends Activity {
                                      TextView chevron, int accent) {
         LinearLayout head = Ui.row(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setMinimumHeight(Ui.dp(this, 38));
+        head.setMinimumHeight(Ui.dp(this, 44));
         head.setLayoutParams(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 38)));
         head.setFocusable(false);
         head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3),
@@ -5734,7 +6816,7 @@ public class AiActivity extends Activity {
         bodyView.setTextIsSelectable(true);
         bodyView.setTag("keepSelectable");
         bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        bodyView.setPadding(Ui.dp(this, 28), Ui.dp(this, 4),
+        bodyView.setPaddingRelative(Ui.dp(this, 28), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 8));
         bodyView.setMinHeight(Ui.dp(this, 44));
         bodyView.setGravity(Gravity.CENTER_VERTICAL);
@@ -5777,6 +6859,7 @@ public class AiActivity extends Activity {
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         panel.setBackground(bg);
         panel.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 20));
+        Ui.safeBottom(panel);
         View handle = new View(this);
         handle.setBackground(Ui.bg(Ui.BORDER, 999, this));
         LinearLayout.LayoutParams handleP = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 4));
@@ -5811,6 +6894,7 @@ public class AiActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             w.setGravity(Gravity.BOTTOM);
             w.setDimAmount(0.42f);
+            w.setNavigationBarColor(Ui.CARD);
         }
         try {
             dialog.show();
@@ -5832,25 +6916,24 @@ public class AiActivity extends Activity {
                            boolean danger, Runnable action) {
         LinearLayout row = Ui.row(this);
         row.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
-        row.setMinimumHeight(Ui.dp(this, 34));
+        row.setMinimumHeight(Ui.dp(this, 48));
         row.setBackground(Ui.flatBg(this));
         Ui.addRipple(row, 0);
         row.setClickable(true);
         ImageView icon = new ImageView(this);
         icon.setImageResource(iconRes);
-        icon.setColorFilter(danger ? Ui.RED : Ui.BLUE_DARK);
-        row.addView(icon, Ui.lp(Ui.dp(this, 18), Ui.dp(this, 18)));
+        icon.setColorFilter(danger ? Ui.RED : Ui.TEXT);
+        row.addView(icon, Ui.lp(Ui.dp(this, 22), Ui.dp(this, 22)));
         row.addView(Ui.spacer(this, 8, 1));
-        LinearLayout texts = Ui.col(this);
-        texts.addView(Ui.text(this, label, 15, danger ? Ui.RED : Ui.TEXT, false));
-        if (sub != null && !sub.isEmpty()) {
-            TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
-            LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            sp.topMargin = Ui.dp(this, 4);
-            texts.addView(subView, sp);
-        }
-        row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        // Menu rows carry no subtitle (Yue rule); sub stays in
+        // the content description for accessibility.
+        TextView labelView = Ui.text(this, label, 15,
+                danger ? Ui.RED : Ui.TEXT, false);
+        labelView.setMaxLines(2);
+        row.addView(labelView,
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.setContentDescription(sub == null || sub.isEmpty()
+                ? label : label + "，" + sub);
         TextView chevron = Ui.text(this, "›", 14, Ui.FAINT, false);
         row.addView(chevron);
         row.setOnClickListener(v -> {
@@ -5881,7 +6964,7 @@ public class AiActivity extends Activity {
         // Copy / regenerate / star already live on the message
         // action row; the sheet keeps only quote + fork so the
         // same function never appears twice.
-        list.addView(sheetItem(dialog, R.drawable.ic_comment, "引用回复",
+        list.addView(sheetItem(dialog, R.drawable.ic_chat, "引用回复",
                 "引用这条消息继续追问", false, () -> setQuote(content)));
         list.addView(sheetItem(dialog, R.drawable.ic_fork, "从这里分叉新对话",
                 "复制这条及之前的上下文开新会话", false, () -> forkFrom(index)));
@@ -5889,7 +6972,7 @@ public class AiActivity extends Activity {
 
 
     private void editUserMessage(int index, String content) {
-        if (busy) {
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，先停止再编辑");
             return;
         }
@@ -5921,7 +7004,7 @@ public class AiActivity extends Activity {
     }
 
     private void forkFrom(int index) {
-        if (busy) {
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，先停止再分叉");
             return;
         }
@@ -5952,7 +7035,7 @@ public class AiActivity extends Activity {
     }
 
     private void translateMessage(String content) {
-        if (busy) {
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，等它完成再翻译");
             return;
         }
@@ -5995,7 +7078,7 @@ public class AiActivity extends Activity {
                 final int msgIndex = i;
                 LinearLayout row = Ui.row(this);
                 row.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
-                row.setMinimumHeight(Ui.dp(this, 34));
+                row.setMinimumHeight(Ui.dp(this, 48));
                 row.setBackground(Ui.flatBg(this));
                 Ui.addRipple(row, 0);
                 row.setClickable(true);
@@ -6078,7 +7161,7 @@ public class AiActivity extends Activity {
             tts = new TextToSpeech(this, status -> {
                 ttsReady = status == TextToSpeech.SUCCESS;
                 if (ttsReady) {
-                    int result = tts.setLanguage(Locale.CHINA);
+                    int result = tts.setLanguage(I18n.locale(this));
                     if (result == TextToSpeech.LANG_MISSING_DATA
                             || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                         tts.setLanguage(Locale.getDefault());
@@ -6118,7 +7201,24 @@ public class AiActivity extends Activity {
             JSONObject msg = new JSONObject();
             msg.put("role", "system");
             msg.put("content", NOTE_PREFIX + text);
-            conv.messages.put(msg);
+            // Keep the streaming partial as the tail: appending
+            // after it made savePartialStream spawn a second
+            // partial and left the first as a duplicate reply.
+            int len = conv.messages.length();
+            JSONObject tail = len == 0 ? null
+                    : conv.messages.optJSONObject(len - 1);
+            if (tail != null && (tail == partialStreamMsg
+                    || tail.optBoolean("_partial", false))) {
+                JSONArray rebuilt = new JSONArray();
+                for (int i = 0; i < len - 1; i++) {
+                    rebuilt.put(conv.messages.opt(i));
+                }
+                rebuilt.put(msg);
+                rebuilt.put(tail);
+                conv.messages = rebuilt;
+            } else {
+                conv.messages.put(msg);
+            }
             saveConv();
         } catch (Exception ignored) {
         }
@@ -6155,7 +7255,7 @@ public class AiActivity extends Activity {
         holder.detail.setVisibility(View.GONE);
         holder.detail.setLineSpacing(0, 1.35f);
         holder.detail.setTextIsSelectable(true);
-        holder.detail.setPadding(Ui.dp(this, 28), Ui.dp(this, 4),
+        holder.detail.setPaddingRelative(Ui.dp(this, 28), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 8));
         card.addView(holder.detail, Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -6170,7 +7270,7 @@ public class AiActivity extends Activity {
         LinearLayout.LayoutParams ip = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        ip.leftMargin = Ui.dp(this, 28);
+        ip.setMarginStart(Ui.dp(this, 28));
         ip.topMargin = Ui.dp(this, 4);
         ip.bottomMargin = Ui.dp(this, 8);
         card.addView(imageScroll, ip);
@@ -6246,7 +7346,7 @@ public class AiActivity extends Activity {
     /** Live elapsed time on the running tool row (执行中 3s). */
     private void tickToolCard(ToolCard holder) {
         holder.ticker = () -> {
-            if (holder.done || holder.status == null
+            if (holder.done || holder.status == null || isDestroyed()
                     || holder.status.getParent() == null) return;
             long sec = Math.max(0,
                     (System.currentTimeMillis() - holder.startedAt) / 1000);
@@ -6317,7 +7417,7 @@ public class AiActivity extends Activity {
         LinearLayout.LayoutParams cp = Ui.lp(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        cp.rightMargin = Ui.dp(this, 8);
+        cp.setMarginEnd(Ui.dp(this, 8));
         col.setLayoutParams(cp);
         android.graphics.Bitmap bitmap = null;
         try {
@@ -6405,7 +7505,7 @@ public class AiActivity extends Activity {
         LinearLayout names = Ui.col(this);
         names.addView(Ui.text(this, friendlyToolName(holder.name), 15, Ui.TEXT, true));
         TextView raw = Ui.text(this, holder.name, 12, Ui.MUTED, false);
-        raw.setTypeface(Typeface.MONOSPACE);
+        raw.setTypeface(Ui.typeface(this, true, false));
         raw.setSingleLine(true);
         raw.setEllipsize(TextUtils.TruncateAt.END);
         names.addView(raw);
@@ -6413,7 +7513,7 @@ public class AiActivity extends Activity {
         String statusText = !holder.hasResult ? "执行中" : holder.ok ? "成功" : "失败";
         int statusColor = !holder.hasResult ? Ui.BLUE_DARK : holder.ok ? Ui.GREEN : Ui.RED;
         TextView status = Ui.text(this, statusText, 12, statusColor, true);
-        status.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        status.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 4), 0, Ui.dp(this, 4));
         head.addView(status);
         content.addView(head);
 
@@ -6475,10 +7575,10 @@ public class AiActivity extends Activity {
         block.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER, 14, this));
         block.setClipToOutline(true);
         LinearLayout head = Ui.row(this);
-        head.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 2));
+        head.setPaddingRelative(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 2));
         head.setGravity(Gravity.CENTER_VERTICAL);
         TextView lang = Ui.text(this, "json", 12, Ui.MUTED, true);
-        lang.setTypeface(Typeface.MONOSPACE);
+        lang.setTypeface(Ui.typeface(this, true, false));
         head.addView(lang, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         head.addView(smallAction("复制", () -> copyText(text, "已复制")));
         head.addView(smallAction("下载",
@@ -6487,7 +7587,7 @@ public class AiActivity extends Activity {
         HorizontalScrollView hScroll = new HorizontalScrollView(this);
         hScroll.setHorizontalScrollBarEnabled(false);
         TextView tv = Ui.text(this, "", 12.5f, Ui.TEXT, false);
-        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTypeface(Ui.typeface(this, true, false));
         tv.setText(colorJson(text));
         tv.setTextIsSelectable(true);
         tv.setTag("keepSelectable");
@@ -6736,7 +7836,7 @@ public class AiActivity extends Activity {
                 + formatCount(content.length()) + " 字）",
                 13, Ui.BLUE_DARK, true);
         more.setGravity(Gravity.CENTER);
-        more.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+        more.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8),
                 Ui.dp(this, 14), Ui.dp(this, 8));
         more.setBackground(Ui.flatBg(this));
         Ui.addRipple(more, 0);
@@ -6751,11 +7851,34 @@ public class AiActivity extends Activity {
         mp.bottomMargin = Ui.dp(this, 8);
         more.setLayoutParams(mp);
         final String rest = content.substring(cap);
+        // Expand-key scope continues into the tail: tables past
+        // the cap keep this message's identity and the ordinal
+        // sequence the prefix render left off at, so a table
+        // expanded while streaming still resolves here.
+        final int tailMsgIndex = renderTableMsgIndex;
+        final int tailTurnUser = renderTableTurnUserIndex;
+        final int tailMsgOcc = renderTableMsgOcc;
+        final int tailTurnOcc = renderTableTurnOcc;
         more.setOnClickListener(v -> {
             int at = container.indexOfChild(more);
             container.removeView(more);
             LinearLayout tail = Ui.col(this);
-            renderRich(tail, rest);
+            int savedMsg = renderTableMsgIndex;
+            int savedTurnUser = renderTableTurnUserIndex;
+            int savedMsgOcc = renderTableMsgOcc;
+            int savedTurnOcc = renderTableTurnOcc;
+            renderTableMsgIndex = tailMsgIndex;
+            renderTableTurnUserIndex = tailTurnUser;
+            renderTableMsgOcc = tailMsgOcc;
+            renderTableTurnOcc = tailTurnOcc;
+            try {
+                renderRich(tail, rest);
+            } finally {
+                renderTableMsgIndex = savedMsg;
+                renderTableTurnUserIndex = savedTurnUser;
+                renderTableMsgOcc = savedMsgOcc;
+                renderTableTurnOcc = savedTurnOcc;
+            }
             container.addView(tail, at >= 0 ? at
                     : container.getChildCount());
         });
@@ -6801,10 +7924,10 @@ public class AiActivity extends Activity {
         block.setLayoutParams(bp);
 
         LinearLayout head = Ui.row(this);
-        head.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 2));
+        head.setPaddingRelative(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 2));
         head.setGravity(Gravity.CENTER_VERTICAL);
         TextView langView = Ui.text(this, lang, 12, Ui.MUTED, true);
-        langView.setTypeface(Typeface.MONOSPACE);
+        langView.setTypeface(Ui.typeface(this, true, false));
         head.addView(langView, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         LinearLayout actions = Ui.row(this);
         String lowerLang = lang.toLowerCase(Locale.ROOT);
@@ -6817,7 +7940,7 @@ public class AiActivity extends Activity {
         actions.addView(iconAction(R.drawable.ic_copy, "复制代码",
                     () -> copyText(code, "代码已复制"), false));
         actions.addView(Ui.spacer(this, 6, 1));
-        actions.addView(iconAction(R.drawable.ic_download, "保存代码",
+        actions.addView(iconAction(R.drawable.ic_save, "保存代码",
                     () -> saveCodeBlock(lang, code), false));
         if (isPython) {
             actions.addView(Ui.spacer(this, 6, 1));
@@ -6831,8 +7954,8 @@ public class AiActivity extends Activity {
 
         HorizontalScrollView hScroll = new HorizontalScrollView(this);
         hScroll.setHorizontalScrollBarEnabled(false);
-        TextView codeView = Ui.text(this, code, 13, Ui.TEXT, false);
-        codeView.setTypeface(Typeface.MONOSPACE);
+        TextView codeView = Ui.rawText(this, code, 13, Ui.TEXT, false);
+        codeView.setTypeface(Ui.typeface(this, true, false));
         codeView.setTextIsSelectable(true);
         codeView.setTag("keepSelectable");
         codeView.setLineSpacing(0, 1.3f);
@@ -6846,7 +7969,7 @@ public class AiActivity extends Activity {
         TextView b = Ui.text(this, label, 12, Ui.BLUE_DARK, true);
         b.setGravity(Gravity.CENTER);
         b.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
-        b.setMinHeight(Ui.dp(this, 34));
+        b.setMinHeight(Ui.dp(this, 44));
         Ui.addRipple(b, 0);
         b.setClickable(true);
         Ui.pressable(b);
@@ -6907,9 +8030,16 @@ public class AiActivity extends Activity {
     }
 
     /** Strip literal "null" runs saved by the old streaming bug. */
+    private static final java.util.regex.Pattern NULL_RUN =
+            java.util.regex.Pattern.compile("(null){2,}");
     static String cleanNullRuns(String text) {
         if (text == null) return "";
-        String t = text.replaceAll("(null){2,}", "");
+        // Fast path: most reasoning has no null runs; skip the
+        // regex scan over the whole (possibly 50k) text.
+        if (!text.contains("nullnull")) {
+            return text.trim().equals("null") ? "" : text;
+        }
+        String t = NULL_RUN.matcher(text).replaceAll("");
         if (t.trim().equals("null")) return "";
         return t;
     }
@@ -7153,7 +8283,15 @@ public class AiActivity extends Activity {
                     rows.add(parseTableRow(lines[i]));
                     i++;
                 }
-                container.addView(tableView(rows));
+                container.addView(tableView(rows,
+                        conv == null || conv.id == null
+                                ? "" : conv.id,
+                        renderTableMsgIndex,
+                        renderTableTurnUserIndex,
+                        renderTableMsgOcc,
+                        renderTableTurnOcc));
+                renderTableMsgOcc++;
+                renderTableTurnOcc++;
                 firstChunk = false;
             } else {
                 if (buf.length() > 0) buf.append("\n");
@@ -7202,8 +8340,15 @@ public class AiActivity extends Activity {
     private static boolean isTableSeparator(String line) {
         if (!isTableRow(line)) return false;
         for (String cell : parseTableRow(line)) {
+            // Hand scan instead of String.matches: no regex
+            // compile per cell on every streaming paint.
             String c = cell.trim();
-            if (!c.matches(":?-{2,}:?")) return false;
+            int i = 0, n = c.length();
+            if (i < n && c.charAt(i) == ':') i++;
+            int dashes = 0;
+            while (i < n && c.charAt(i) == '-') { i++; dashes++; }
+            if (i < n && c.charAt(i) == ':') i++;
+            if (dashes < 2 || i != n) return false;
         }
         return true;
     }
@@ -7212,53 +8357,35 @@ public class AiActivity extends Activity {
         String t = line.trim();
         if (t.startsWith("|")) t = t.substring(1);
         if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
-        return t.split("\\|", -1);
+        // Hand split on '|': String.split compiles a Pattern
+        // per row per paint on long streaming tables.
+        java.util.List<String> cells = new ArrayList<>();
+        int from = 0;
+        while (true) {
+            int at = t.indexOf('|', from);
+            if (at < 0) { cells.add(t.substring(from)); break; }
+            cells.add(t.substring(from, at));
+            from = at + 1;
+        }
+        return cells.toArray(new String[0]);
     }
 
-    private View tableView(java.util.List<String[]> rows) {
-        int cols = 0;
-        for (String[] row : rows) cols = Math.max(cols, row.length);
-        int[] widths = new int[cols];
-        for (int c = 0; c < cols; c++) {
-            int maxChars = 4;
-            for (String[] row : rows) {
-                if (c < row.length) {
-                    maxChars = Math.max(maxChars,
-                            Math.min(18, row[c].trim().length()));
-                }
-            }
-            widths[c] = Ui.dp(this, Math.max(64, Math.min(168,
-                    maxChars * 11 + 20)));
-        }
+    private View tableView(java.util.List<String[]> rows,
+                           String convId, int msgIndex,
+                           int turnUserIndex, int occInMsg,
+                           int turnOcc) {
+        TableState state = new TableState();
+        state.expandConvId = convId == null ? "" : convId;
+        state.expandMsgIndex = msgIndex;
+        state.expandTurnUserIndex = turnUserIndex;
+        state.expandOccInMsg = occInMsg;
+        state.expandTurnOcc = turnOcc;
         LinearLayout grid = Ui.col(this);
         grid.setBackground(Ui.flatTint(this, Ui.BG));
         grid.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
-        for (int r = 0; r < rows.size(); r++) {
-            LinearLayout rowView = Ui.row(this);
-            rowView.setGravity(Gravity.TOP);
-            if (r == 0) rowView.setBackgroundColor(Ui.BLUE_SOFT);
-            for (int c = 0; c < cols; c++) {
-                String cell = c < rows.get(r).length
-                        ? rows.get(r)[c].trim() : "";
-                TextView cellView = Ui.text(this, "", 13,
-                        r == 0 ? Ui.TEXT : Ui.TEXT, r == 0);
-                cellView.setText(parseInline(cell));
-                cellView.setMovementMethod(new LinkMovement());
-                cellView.setHighlightColor(Color.TRANSPARENT);
-                cellView.setLineSpacing(0, 1.3f);
-                cellView.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
-                        Ui.dp(this, 9), Ui.dp(this, 7));
-                // Selectable/link cells are touch targets too:
-                // one-line cells measured ~33dp in ui_audit.
-                cellView.setMinHeight(Ui.dp(this, 44));
-                cellView.setGravity(Gravity.CENTER_VERTICAL);
-                rowView.addView(cellView, Ui.lp(widths[c],
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-            }
-            grid.addView(rowView);
-            if (r < rows.size() - 1) grid.addView(Ui.divider(this));
-        }
+        state.grid = grid;
+        fillTableGrid(state, rows, false);
         HorizontalScrollView scrollView = new HorizontalScrollView(this);
         scrollView.setHorizontalScrollBarEnabled(false);
         scrollView.addView(grid);
@@ -7268,7 +8395,560 @@ public class AiActivity extends Activity {
         p.topMargin = Ui.dp(this, 8);
         p.bottomMargin = Ui.dp(this, 4);
         scrollView.setLayoutParams(p);
+        // Streaming diff finds the grid state here; the tag is
+        // not a String, so long-press sheet tagging is unaffected.
+        scrollView.setTag(state);
         return scrollView;
+    }
+
+    /**
+     * (Re)build the rendered rows of a table grid: header always,
+     * then either every data row or — past TABLE_RENDER_LIMIT —
+     * a fold hint plus the tail rows. Column widths are measured
+     * from the cells' real paint (CJK, Latin, bold header and
+     * the app font all measure true, unlike the old char-count
+     * guess) and capped per column, so one long cell wraps
+     * inside its column instead of squeezing the rest; the grid
+     * keeps its horizontal scroll.
+     *
+     * Expanded long tables differ in two ways. Widths are exact
+     * over ALL rows including the folded segment (text-only
+     * scan, exactTableWidths), computed fresh before any row
+     * view is built — never maxed with stale widths a dropped
+     * partial streaming row may have inflated, and never
+     * widening batch by batch as folded rows land. Row views
+     * themselves build in frame-sized batches (first chunk
+     * here, the rest via scheduleTableBatch) so expanding an
+     * extreme table, or restoring it expanded at the terminal
+     * re-render, cannot freeze the UI in one synchronous pass.
+     * Folded fills keep keepWidths' never-shrink rule, so
+     * collapsing back does not make the grid jump sideways.
+     */
+    private void fillTableGrid(TableState state,
+                               java.util.List<String[]> rows,
+                               boolean keepWidths) {
+        cancelTableBatch(state);
+        state.rows = rows == null ? new ArrayList<>() : rows;
+        LinearLayout grid = state.grid;
+        grid.removeAllViews();
+        state.rowViews.clear();
+        if (state.rows.isEmpty()) {
+            state.cols = 0;
+            state.widths = new int[0];
+            state.renderedFrom = 1;
+            return;
+        }
+        int cols = 1;
+        for (String[] row : state.rows) {
+            if (row != null) cols = Math.max(cols, row.length);
+        }
+        // Terminal/history grids resolve the user's expanded
+        // state here, before deciding what to render.
+        resolveTableExpanded(state, state.rows);
+        boolean folded = state.rows.size() > TABLE_RENDER_LIMIT;
+        int[] measured;
+        if (state.expanded && state.rows.size() > 1) {
+            measured = exactTableWidths(state.rows, cols);
+        } else if (keepWidths && state.widths != null
+                && state.widths.length == cols) {
+            measured = state.widths.clone();
+        } else {
+            measured = new int[cols];
+        }
+        state.cols = cols;
+        state.widths = measured;
+        state.renderedFrom = state.expanded || !folded ? 1
+                : state.rows.size() - (TABLE_RENDER_LIMIT - 1);
+        LinearLayout header = newTableRow(state.rows.get(0), true,
+                cols, state.expanded ? measured : null,
+                state.expanded ? null : measured);
+        grid.addView(header);
+        state.rowViews.add(header);
+        if (folded || state.rows.size() > 1) {
+            grid.addView(Ui.divider(this));
+        }
+        if (folded) {
+            grid.addView(ensureTableHint(state), Ui.lp(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            if (state.rows.size() > state.renderedFrom) {
+                grid.addView(Ui.divider(this));
+            }
+        }
+        if (state.expanded && folded) {
+            state.pendingFrom = buildTableRows(state, 1,
+                    TABLE_BATCH_FIRST_ROWS);
+            if (state.pendingFrom < state.rows.size()) {
+                scheduleTableBatch(state);
+            } else {
+                state.pendingFrom = -1;
+            }
+        } else {
+            for (int r = state.renderedFrom;
+                    r < state.rows.size(); r++) {
+                appendTableRow(state, r, null, measured);
+            }
+        }
+        applyTableWidths(state);
+        updateTableHint(state);
+    }
+
+    /** Append one rendered data row (+ divider before it, except
+     *  the first rendered row whose divider the caller placed). */
+    private void appendTableRow(TableState state, int r,
+                                int[] widths, int[] measured) {
+        if (r > state.renderedFrom) {
+            state.grid.addView(Ui.divider(this));
+        }
+        LinearLayout rowView = newTableRow(state.rows.get(r),
+                false, state.cols, widths, measured);
+        state.grid.addView(rowView);
+        state.rowViews.add(rowView);
+    }
+
+    /**
+     * Build expanded rows [from, ...) in one frame-sized chunk:
+     * at most maxRows, at least a cols-scaled minimum (so wide
+     * tables still progress), stopping past the time budget.
+     * Rows are created at the final exact widths, so batches
+     * never relayout sideways. Returns the next row to build.
+     */
+    private int buildTableRows(TableState state, int from,
+                               int maxRows) {
+        int endLimit = Math.min(state.rows.size(), from + maxRows);
+        int minRows = Math.max(8, Math.min(TABLE_BATCH_MIN_ROWS,
+                192 / Math.max(1, state.cols)));
+        long deadline = System.nanoTime() + TABLE_BATCH_BUDGET_NS;
+        int r = from;
+        while (r < endLimit) {
+            appendTableRow(state, r, state.widths, null);
+            r++;
+            if (r - from >= minRows && ((r - from) & 7) == 0
+                    && System.nanoTime() >= deadline) {
+                break;
+            }
+        }
+        return r;
+    }
+
+    /** Queue the next expanded-build batch on the grid itself:
+     *  postDelayed on a detached grid runs on attach, and a
+     *  discarded grid (terminal re-render) never runs it. */
+    private void scheduleTableBatch(final TableState state) {
+        final int gen = ++state.buildGen;
+        Runnable batch = () -> {
+            if (gen != state.buildGen || !state.expanded
+                    || state.pendingFrom < 0
+                    || state.grid.getParent() == null) {
+                // Parentless at run time = discarded by a
+                // re-render (grids are added synchronously
+                // after fill, long before the first batch).
+                return;
+            }
+            if (state.pendingFrom >= state.rows.size()) {
+                state.pendingFrom = -1;
+                updateTableHint(state);
+                return;
+            }
+            state.pendingFrom = buildTableRows(state,
+                    state.pendingFrom, TABLE_BATCH_MAX_ROWS);
+            if (state.pendingFrom >= state.rows.size()) {
+                state.pendingFrom = -1;
+            }
+            updateTableHint(state);
+            // Terminal-restore builds grow the content below a
+            // user sitting at the bottom: keep them there.
+            // Tap-expand sets followSuspended, so it never yanks.
+            if (!followSuspended && nearBottom) scrollToBottom();
+            if (state.pendingFrom > 0) scheduleTableBatch(state);
+        };
+        state.pendingBatch = batch;
+        state.grid.postDelayed(batch, TABLE_BATCH_DELAY_MS);
+    }
+
+    /** Hint row present in an expanded grid past the fold
+     *  limit (it can be missing after shrinking under the
+     *  limit and growing back through streaming appends). */
+    private void ensureExpandedHintInGrid(TableState state) {
+        if (state.hint != null
+                && state.hint.getParent() == state.grid) {
+            return;
+        }
+        int at = Math.min(2, state.grid.getChildCount());
+        state.grid.addView(ensureTableHint(state), at, Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        state.grid.addView(Ui.divider(this), at + 1);
+    }
+
+    private void cancelTableBatch(TableState state) {
+        state.buildGen++;
+        if (state.pendingBatch != null && state.grid != null) {
+            state.grid.removeCallbacks(state.pendingBatch);
+        }
+        state.pendingBatch = null;
+        state.pendingFrom = -1;
+    }
+
+    /**
+     * Exact column widths over every row, folded segment
+     * included, without building row views: two scratch probes
+     * (bold header / body) measure visible cell text with the
+     * same paint and formula as rendered cells. Saturated
+     * columns and cells that cannot widen their column (bound
+     * check in desiredTableColWidth) are skipped, so the scan
+     * stays text-only cheap even on extreme tables; it is the
+     * view building, not this scan, that needs batching.
+     */
+    private int[] exactTableWidths(java.util.List<String[]> rows,
+                                   int cols) {
+        int[] measured = new int[cols];
+        int max = Ui.dp(this, TABLE_COL_MAX_DP);
+        TextView headerProbe = Ui.text(this, "", 13, Ui.TEXT, true);
+        TextView bodyProbe = Ui.text(this, "", 13, Ui.TEXT, false);
+        int saturated = 0;
+        for (int r = 0; r < rows.size() && saturated < cols; r++) {
+            String[] row = rows.get(r);
+            if (row == null) continue;
+            TextView probe = r == 0 ? headerProbe : bodyProbe;
+            for (int c = 0; c < cols && c < row.length; c++) {
+                if (measured[c] >= max) continue;
+                int want = desiredTableColWidth(probe, row[c],
+                        measured[c], true);
+                if (want > measured[c]) {
+                    measured[c] = want;
+                    if (want >= max) saturated++;
+                }
+            }
+        }
+        int min = Ui.dp(this, TABLE_COL_MIN_DP);
+        for (int c = 0; c < cols; c++) {
+            measured[c] = Math.max(min,
+                    Math.min(max, measured[c]));
+        }
+        return measured;
+    }
+
+    /** Widen widths[] from body rows [from, to) text-only, for
+     *  streaming rows that will be batch-built later. */
+    private void widenTableWidths(TableState state,
+                                  java.util.List<String[]> rows,
+                                  int from, int to, int[] widen) {
+        TextView probe = Ui.text(this, "", 13, Ui.TEXT, false);
+        for (int r = Math.max(1, from); r < to; r++) {
+            String[] row = rows.get(r);
+            if (row == null) continue;
+            for (int c = 0; c < state.cols && c < row.length; c++) {
+                widen[c] = Math.max(widen[c],
+                        desiredTableColWidth(probe, row[c],
+                                widen[c], true));
+            }
+        }
+    }
+
+    /** Commit widened widths; true when any column grew. */
+    private boolean commitTableWidths(TableState state,
+                                      int[] widen) {
+        boolean changed = false;
+        for (int c = 0; c < state.cols; c++) {
+            if (widen[c] > state.widths[c]) {
+                state.widths[c] = widen[c];
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    // ---- Long-table expanded-state registry ----
+
+    private static long tableRowHash(String[] row) {
+        long h = 0xcbf29ce484222325L;
+        if (row != null) {
+            for (String cell : row) {
+                String c = cell == null ? "" : cell.trim();
+                for (int i = 0; i < c.length(); i++) {
+                    h ^= c.charAt(i);
+                    h *= 0x100000001b3L;
+                }
+                h ^= 0x1f;
+                h *= 0x100000001b3L;
+            }
+        }
+        return h;
+    }
+
+    /**
+     * [exact, turnOrdinal, turnContent] registry keys, null
+     * where the scope is unknown. Header + first data row hash
+     * identifies the table: both are final long before a table
+     * crosses the fold limit, and identical in the streaming
+     * grid and the terminal history grid. First row alone
+     * would collide across same-schema tables; header alone
+     * across repeated reports in one turn.
+     */
+    private String[] tableExpandKeys(TableState state,
+                                     java.util.List<String[]> rows) {
+        String[] keys = new String[3];
+        if (state == null || rows == null || rows.size() < 2) {
+            return keys;
+        }
+        String sig = Long.toHexString(tableRowHash(rows.get(0)))
+                + "/" + Long.toHexString(tableRowHash(rows.get(1)));
+        String convId = state.expandConvId == null
+                ? "" : state.expandConvId;
+        if (state.expandMsgIndex >= 0
+                && state.expandOccInMsg >= 0) {
+            keys[0] = "m|" + convId + "|" + state.expandMsgIndex
+                    + "|" + state.expandOccInMsg + "|" + sig;
+        }
+        if (state.expandTurnUserIndex >= 0
+                && state.expandTurnOcc >= 0) {
+            keys[1] = "t|" + convId + "|"
+                    + state.expandTurnUserIndex + "|"
+                    + state.expandTurnOcc + "|" + sig;
+        }
+        if (state.expandTurnUserIndex >= 0) {
+            keys[2] = "c|" + convId + "|"
+                    + state.expandTurnUserIndex + "|" + sig;
+        }
+        return keys;
+    }
+
+    private void rememberTableExpanded(TableState state,
+                                       java.util.List<String[]> rows) {
+        for (String key : tableExpandKeys(state, rows)) {
+            if (key != null) {
+                TABLE_EXPANDED.put(key, state.expanded);
+            }
+        }
+    }
+
+    /**
+     * Resolve this grid's expanded state from the registry,
+     * once, when it first crosses the fold limit. History grids
+     * may fall back to the turn-content key (render window cut
+     * the turn, ordinals shifted); streaming grids may not, so
+     * an identical sibling streaming later in the turn does not
+     * auto-expand. A history claim consumes the content key
+     * and re-stores under exact/ordinal keys, so later
+     * re-renders hit precisely and siblings stay folded.
+     */
+    private void resolveTableExpanded(TableState state,
+                                      java.util.List<String[]> rows) {
+        if (state.expandResolved || rows == null
+                || rows.size() <= TABLE_RENDER_LIMIT) {
+            return;
+        }
+        state.expandResolved = true;
+        String[] keys = tableExpandKeys(state, rows);
+        Boolean hit = null;
+        if (keys[0] != null) hit = TABLE_EXPANDED.get(keys[0]);
+        if (hit == null && keys[1] != null) {
+            hit = TABLE_EXPANDED.get(keys[1]);
+        }
+        if (hit == null && keys[2] != null
+                && state.expandMsgIndex >= 0) {
+            hit = TABLE_EXPANDED.get(keys[2]);
+            if (hit != null) TABLE_EXPANDED.remove(keys[2]);
+        } else if (Boolean.TRUE.equals(hit) && keys[2] != null
+                && state.expandMsgIndex >= 0
+                && Boolean.TRUE.equals(
+                        TABLE_EXPANDED.get(keys[2]))) {
+            TABLE_EXPANDED.remove(keys[2]);
+        }
+        if (hit != null) {
+            state.expanded = hit;
+            if (keys[0] != null) TABLE_EXPANDED.put(keys[0], hit);
+            if (keys[1] != null) TABLE_EXPANDED.put(keys[1], hit);
+        }
+    }
+
+    private LinearLayout newTableRow(String[] row, boolean header,
+                                     int cols, int[] widths,
+                                     int[] measured) {
+        LinearLayout rowView = Ui.row(this);
+        rowView.setGravity(Gravity.TOP);
+        if (header) rowView.setBackgroundColor(Ui.BLUE_SOFT);
+        for (int c = 0; c < cols; c++) {
+            String cell = row != null && c < row.length
+                    ? row[c].trim() : "";
+            TextView cellView = newTableCell(cell, header);
+            if (measured != null) {
+                measured[c] = Math.max(measured[c],
+                        desiredTableColWidth(cellView, cell));
+            }
+            int w = widths != null && c < widths.length
+                    ? widths[c] : Ui.dp(this, TABLE_COL_MIN_DP);
+            rowView.addView(cellView, Ui.lp(w,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        return rowView;
+    }
+
+    private TextView newTableCell(String cell, boolean header) {
+        TextView cellView = Ui.text(this, "", 13, Ui.TEXT, header);
+        cellView.setText(parseInline(cell));
+        cellView.setMovementMethod(new LinkMovement());
+        cellView.setHighlightColor(Color.TRANSPARENT);
+        cellView.setLineSpacing(0, 1.3f);
+        cellView.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
+                Ui.dp(this, 9), Ui.dp(this, 7));
+        // Selectable/link cells are touch targets too:
+        // one-line cells measured ~33dp in ui_audit.
+        cellView.setMinHeight(Ui.dp(this, 44));
+        cellView.setGravity(Gravity.CENTER_VERTICAL);
+        return cellView;
+    }
+
+    /** Width this cell wants: real measured text + cell padding,
+     *  floored, capped (long content wraps, never squeezes the
+     *  neighbouring columns) and snapped up to the 4dp grid so
+     *  streaming widening relayouts in coarse steps. */
+    private int desiredTableColWidth(TextView cellView,
+                                     String rawCell) {
+        return desiredTableColWidth(cellView, rawCell, 0, false);
+    }
+
+    /**
+     * Same measure for a scratch probe (exact-width scan over
+     * unbuilt rows): plain cells measure directly, Markdown
+     * cells measure their parseInline visible text — identical
+     * paint/formula to a rendered cell, so folded-segment
+     * widths are exact, not estimated. currentWidth enables a
+     * bound skip: a cell that cannot widen its column even at
+     * 1.5em per char (visible text is never wider than the raw
+     * cell; tabs excluded, their layout width differs) returns
+     * currentWidth without parsing or measuring.
+     */
+    private int desiredTableColWidth(TextView cellView,
+                                     String rawCell,
+                                     int currentWidth,
+                                     boolean scratchProbe) {
+        String cell = rawCell == null ? "" : rawCell.trim();
+        if (cell.isEmpty()) return Ui.dp(this, TABLE_COL_MIN_DP);
+        android.graphics.Paint paint = cellView.getPaint();
+        if (currentWidth > 0 && cell.indexOf('\t') < 0
+                && cell.length() * paint.getTextSize() * 1.5f
+                        + Ui.dp(this, 19) <= currentWidth) {
+            return currentWidth;
+        }
+        boolean markdown = cell.indexOf('*') >= 0
+                || cell.indexOf('`') >= 0
+                || cell.indexOf('[') >= 0
+                || cell.indexOf('<') >= 0
+                || cell.indexOf('~') >= 0
+                || cell.startsWith("#")
+                || cell.startsWith("- ")
+                || cell.contains("http://")
+                || cell.contains("https://")
+                || cell.contains("www.");
+        float textPx;
+        if (!markdown) {
+            textPx = paint.measureText(cell);
+        } else {
+            if (scratchProbe) {
+                cellView.setText(parseInline(cell));
+            }
+            boolean fakeBold = cell.contains("**");
+            if (fakeBold) paint.setFakeBoldText(true);
+            textPx = paint.measureText(
+                    cellView.getText().toString());
+            if (fakeBold) paint.setFakeBoldText(false);
+        }
+        int want = (int) Math.ceil(textPx) + Ui.dp(this, 19);
+        int min = Ui.dp(this, TABLE_COL_MIN_DP);
+        int max = Ui.dp(this, TABLE_COL_MAX_DP);
+        want = Math.max(min, Math.min(max, want));
+        int step = Ui.dp(this, 4);
+        if (step > 1) want = (want + step - 1) / step * step;
+        return Math.min(max, want);
+    }
+
+    private void applyTableWidths(TableState state) {
+        if (state.widths == null) return;
+        for (LinearLayout rowView : state.rowViews) {
+            for (int c = 0; c < state.cols
+                    && c < rowView.getChildCount(); c++) {
+                View cell = rowView.getChildAt(c);
+                ViewGroup.LayoutParams lp = cell.getLayoutParams();
+                if (lp != null && lp.width != state.widths[c]) {
+                    lp.width = state.widths[c];
+                    cell.setLayoutParams(lp);
+                }
+            }
+        }
+        applyTableHintWidth(state);
+    }
+
+    private void applyTableHintWidth(TableState state) {
+        if (state.hint == null || state.widths == null
+                || state.hint.getParent() != state.grid) {
+            return;
+        }
+        int total = 0;
+        for (int w : state.widths) total += w;
+        // A narrow table must not crush the hint into many
+        // wrapped lines: let it measure its own text, capped.
+        int hintWant = (int) Math.ceil(state.hint.getPaint()
+                .measureText(state.hint.getText().toString()))
+                + Ui.dp(this, 17);
+        total = Math.max(total,
+                Math.min(hintWant, Ui.dp(this, 280)));
+        ViewGroup.LayoutParams lp = state.hint.getLayoutParams();
+        if (lp != null && lp.width != total) {
+            lp.width = total;
+            state.hint.setLayoutParams(lp);
+        }
+    }
+
+    /** Fold hint row; tapping expands/collapses the middle rows
+     *  in place. Long-press still opens the message sheet in
+     *  history (attachLongPressSheet overwrites the long-click),
+     *  and copy always carries the full message text. */
+    private TextView ensureTableHint(final TableState state) {
+        if (state.hint != null) return state.hint;
+        TextView hint = Ui.text(this, "", 12, Ui.BLUE_DARK, true);
+        hint.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        hint.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
+                Ui.dp(this, 9), Ui.dp(this, 7));
+        hint.setMinHeight(Ui.dp(this, 44));
+        hint.setBackground(Ui.ripple(this, 0));
+        hint.setClickable(true);
+        hint.setOnClickListener(v -> toggleInPlace(hint, () -> {
+            state.expanded = !state.expanded;
+            state.expandResolved = true;
+            // Remember before rebuilding: the terminal
+            // re-render creates a fresh grid and resolves the
+            // state from this registry by message/header key.
+            // Collapsing mid-batch also lands here; fill cancels
+            // the pending batches.
+            rememberTableExpanded(state, state.rows);
+            fillTableGrid(state, state.rows, true);
+        }));
+        state.hint = hint;
+        return hint;
+    }
+
+    private void updateTableHint(TableState state) {
+        if (state.hint == null || state.rows == null) return;
+        int folded = state.rows.size() - TABLE_RENDER_LIMIT;
+        if (folded <= 0) return;
+        boolean building = state.pendingFrom > 0
+                && state.pendingFrom < state.rows.size();
+        String text = building
+                ? "正在展开全部 · 已显示 "
+                        + Math.max(0, state.rowViews.size() - 1)
+                        + " / " + (state.rows.size() - 1)
+                        + " 行 · 点按折叠"
+                : state.expanded
+                ? "收起中间 " + folded + " 行 · 点按折叠"
+                : "已折叠中间 " + folded + " 行 · 点按展开全部";
+        if (!text.contentEquals(state.hint.getText())) {
+            state.hint.setText(text);
+            state.hint.setContentDescription(
+                    text + "（复制仍为全文）");
+            applyTableHintWidth(state);
+        }
     }
 
     /** Source chips under a reply that cites links (search results). */
@@ -7315,7 +8995,7 @@ public class AiActivity extends Activity {
             LinearLayout.LayoutParams chipP = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (shown > 1) chipP.leftMargin = Ui.dp(this, 6);
+            if (shown > 1) chipP.setMarginStart(Ui.dp(this, 6));
             row.addView(chip, chipP);
         }
         HorizontalScrollView scrollView = new HorizontalScrollView(this);
@@ -7419,7 +9099,7 @@ public class AiActivity extends Activity {
                 bytes, 0, bytes.length, bounds);
         int sample = 1;
         while (bounds.outWidth / (sample * 2) >= 440
-                && bounds.outHeight / (sample * 2) >= 320) {
+                || bounds.outHeight / (sample * 2) >= 320) {
             sample *= 2;
         }
         android.graphics.BitmapFactory.Options opts =
@@ -7450,7 +9130,7 @@ public class AiActivity extends Activity {
         FrameLayout.LayoutParams closeP = new FrameLayout.LayoutParams(
                 Ui.dp(this, 44), Ui.dp(this, 44), Gravity.TOP | Gravity.END);
         closeP.topMargin = Ui.dp(this, 20);
-        closeP.rightMargin = Ui.dp(this, 16);
+        closeP.setMarginEnd(Ui.dp(this, 16));
         close.setOnClickListener(v -> dialog.dismiss());
         root.addView(close, closeP);
         final float[] scale = {1f};
@@ -7555,6 +9235,9 @@ public class AiActivity extends Activity {
                 String content = contentText(msg).trim();
                 if (content.isEmpty()) continue;
                 if ("user".equals(role)
+                        && msg.optBoolean("_auto_continue", false)) {
+                    continue;
+                } else if ("user".equals(role)
                         && msg.optBoolean(AiClient.TOOL_IMAGE_MARKER, false)) {
                     sb.append("> ").append(content).append("\n\n");
                 } else if ("user".equals(role)) {
@@ -7731,7 +9414,14 @@ public class AiActivity extends Activity {
     // ------------------------------------------------------------------
 
     private boolean sendUserText(String text) {
-        if (busy) {
+        for (String[] att : pendingAttachments) {
+            if (att != null && att.length > 2 && att[2] != null
+                    && att[2].startsWith("@draftfile:")) {
+                Ui.toast(this, "附件读取失败，已保留草稿，请移除后重试");
+                return false;
+            }
+        }
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，先停止或等它完成");
             return false;
         }
@@ -7786,6 +9476,11 @@ public class AiActivity extends Activity {
             busy = true;
             updateSendButton();
             final String query = text;
+            final int searchSeq = ++webSearchSeq;
+            final String searchConvId = conv == null ? "" : conv.id;
+            final List<String[]> searchAttachments = attachments;
+            pendingSearchQuery = query;
+            pendingSearchAttachments = attachments;
             exec.execute(() -> {
                 String context = "";
                 String error = "";
@@ -7797,9 +9492,30 @@ public class AiActivity extends Activity {
                 final String found = context;
                 final String failure = error;
                 runOnUiThread(() -> {
+                    if (searchSeq != webSearchSeq) return;
+                    pendingSearchQuery = "";
+                    pendingSearchAttachments = null;
                     busy = false;
                     updateSendButton();
                     if (isFinishing() || isDestroyed()) return;
+                    if (conv == null
+                            || !searchConvId.equals(conv.id)
+                            || generationBusy) {
+                        // Switched/stopped while searching: never
+                        // append this query to another conversation.
+                        // Park it as that conversation's draft.
+                        if (!searchConvId.isEmpty()) {
+                            textDrafts.put(searchConvId, query);
+                            if (!searchAttachments.isEmpty()) {
+                                attachmentDrafts.put(searchConvId,
+                                        new ArrayList<>(
+                                                searchAttachments));
+                            }
+                            persistComposerDrafts();
+                        }
+                        Ui.toast(this, "已切换对话，搜索结果未发送，原文已存为草稿");
+                        return;
+                    }
                     pendingSearchContext = found;
                     if (!failure.isEmpty()) {
                         pendingSearchContext = "【联网搜索失败】本次已开启联网"
@@ -7808,7 +9524,7 @@ public class AiActivity extends Activity {
                                 + "不要声称没有联网工具，也不要编造"
                                 + "搜索结果；可建议换搜索提供商重试。";
                     }
-                    appendAndSend(query, attachments);
+                    appendAndSend(query, searchAttachments);
                 });
             });
             return true;
@@ -7894,7 +9610,7 @@ public class AiActivity extends Activity {
 
     /** Drop the reply at/after index and resend from its user turn. */
     private void regenerateFrom(int index) {
-        if (busy) {
+        if (busy || generationBusy) {
             Ui.toast(this, "正在生成，先停止再重新生成");
             return;
         }
@@ -7976,6 +9692,15 @@ public class AiActivity extends Activity {
         synchronized (reasoningBuf) { reasoningBuf.setLength(0); }
         streamSegStart = 0;
         reasoningSegStart = 0;
+        // Fresh reply attempt (degraded retry included: its
+        // tables renumber from 0 like the terminal render, so
+        // an expanded state from the first attempt resolves
+        // onto the retry's same table).
+        streamTableSeq = 0;
+        streamTurnUserIndex = lastRealUserIndexBefore(
+                conv == null ? null : conv.messages,
+                conv == null || conv.messages == null
+                        ? 0 : conv.messages.length());
         turnPromptTokens = 0;
         turnCompletionTokens = 0;
         turnCachedTokens = 0;
@@ -8030,8 +9755,19 @@ public class AiActivity extends Activity {
 
         final AiStore.Provider provider = currentProvider();
         final String model = currentModel();
+        // Tool-result budget follows the sending model: half the
+        // history char budget per turn in total, an eighth per
+        // single result (floors keep small models usable, caps
+        // keep a 1M model from swallowing a multi-MB MCP reply).
+        int toolBudgetBase = contextCharBudget(provider, model);
+        toolTurnBudgetChars = (int) Math.max(24000L,
+                Math.min(384000L, toolBudgetBase / 2L));
+        toolPerResultCapChars = (int) Math.max(12000L,
+                Math.min(96000L, toolBudgetBase / 8L));
+        if (!degradedRetry) toolTurnCharsUsed = 0;
         boolean modelTools = provider == null
-                || provider.configFor(model).builtinTools;
+                || (provider.configFor(model).builtinTools
+                        && provider.configFor(model).capTools);
         final boolean useTools = toolsOn && modelTools && !degradedRetry;
         final JSONArray payload;
         try {
@@ -8060,7 +9796,11 @@ public class AiActivity extends Activity {
                 (tool, title, detail) -> confirmAction(gen, tool, title, detail));
 
         exec.execute(() -> {
+          boolean permitHeld = false;
           try {
+            GEN_PERMIT.acquire();
+            permitHeld = true;
+            if (gen != activeSendGen) return;
             JSONArray tools = null;
             if (useTools) {
                 tools = new JSONArray();
@@ -8101,7 +9841,7 @@ public class AiActivity extends Activity {
                         try {
                             JSONArray mcpTools = new McpClient(server).listTools();
                             server.toolCount = mcpTools == null ? 0 : mcpTools.length();
-                            server.lastStatus = "已连接";
+                            server.lastStatus = McpClient.statusTextFor(server);
                             store.saveMcpServer(server);
                             if (mcpTools != null) {
                                 for (int i = 0; i < mcpTools.length(); i++) {
@@ -8157,6 +9897,7 @@ public class AiActivity extends Activity {
             client.chat(payload, tools, executor, new AiClient.Callback() {
                 @Override
                 public void onReasoning(String token) {
+                    if (gen != activeSendGen) return;
                     if (token == null || token.isEmpty()) return;
                     if (streamFirstTokenAt <= 0) {
                         streamFirstTokenAt = System.currentTimeMillis();
@@ -8171,6 +9912,7 @@ public class AiActivity extends Activity {
 
                 @Override
                 public void onToken(String token) {
+                    if (gen != activeSendGen) return;
                     if (token == null || token.isEmpty()) return;
                     if (streamFirstTokenAt <= 0) {
                         streamFirstTokenAt = System.currentTimeMillis();
@@ -8198,7 +9940,7 @@ public class AiActivity extends Activity {
                         ToolCard card = target.addStreamToolCard(
                                 name, argsJson);
                         pendingToolCards.add(card);
-                        target.savePartialStream(true);
+                        target.savePartialStream(false);
                         target.updateStreamSpeed();
                         if (target.nearBottom
                                 && !target.followSuspended) {
@@ -8229,7 +9971,7 @@ public class AiActivity extends Activity {
                         target.finishToolCard(match, result, ok);
                         target.foldToolCards(target.streamBody);
                         awaitingNextStep = true;
-                        target.savePartialStream(true);
+                        target.savePartialStream(false);
                         target.updateStreamSpeed();
                         if (target.nearBottom
                                 && !target.followSuspended) {
@@ -8241,6 +9983,7 @@ public class AiActivity extends Activity {
                 @Override
                 public void onUsage(int prompt, int completion, int cached,
                         boolean estimated) {
+                    if (gen != activeSendGen) return;
                     // AiClient already recorded usage; here we only
                     // accumulate this reply's counts for display.
                     if (prompt > 0 || completion > 0) {
@@ -8277,13 +10020,18 @@ public class AiActivity extends Activity {
                         // chat must still force-return to front.
                         boolean live = !isFinishing() && !isDestroyed();
                         if (live) collapseThinking();
+                        ensureActiveConv();
                         clearPartialStream();
                         adoptUpdatedMessages(fullText, updatedMessages, lastPayloadMsg);
                         saveConv();
+                        scheduleTerminalResave(
+                                conv == null ? activeConvId : conv.id);
                         maybeAutoTitle(conv, false);
                         busy = false;
                         generationBusy = false;
                         activeClient = null;
+                        client = null;
+                        lastPayloadMsgStatic = null;
                         selfCheckTurn = false;
                         generationSelfCheck = false;
                         SelfCheck.activeTurn = false;
@@ -8313,6 +10061,7 @@ public class AiActivity extends Activity {
                     runOnUiThread(() -> {
                         if (gen != activeSendGen) return;
                         boolean live = !isFinishing() && !isDestroyed();
+                        ensureActiveConv();
                         String msg = message == null ? "未知错误" : message;
                         if (msg.startsWith("TOOLS_UNSUPPORTED:") && useTools && !degradedRetry) {
                             pendingErrorWork = null;
@@ -8374,9 +10123,13 @@ public class AiActivity extends Activity {
                             appendAssistant(partial);
                         }
                         saveConv();
+                        scheduleTerminalResave(
+                                conv == null ? activeConvId : conv.id);
                         busy = false;
                         generationBusy = false;
                         activeClient = null;
+                        client = null;
+                        lastPayloadMsgStatic = null;
                         selfCheckTurn = false;
                         generationSelfCheck = false;
                         SelfCheck.activeTurn = false;
@@ -8402,6 +10155,8 @@ public class AiActivity extends Activity {
             // terminal path too: settle state and force-return
             // instead of stranding the user on a jumped-to page.
             handleGenerationFailure(gen, t);
+          } finally {
+            if (permitHeld) GEN_PERMIT.release();
           }
         });
     }
@@ -8572,12 +10327,19 @@ public class AiActivity extends Activity {
             segment.add(card);
         }
         if (!segment.isEmpty()) segments.add(segment);
+        java.util.Map<View, Integer> cardIndex =
+                new java.util.IdentityHashMap<>();
+        for (int i = 0; i < cards.size(); i++) cardIndex.put(cards.get(i), i);
         int toggleAt = 0;
         for (List<View> seg : segments) {
             List<View> hiddenCards = new ArrayList<>();
             for (View card : seg) {
-                if (cards.indexOf(card) < latestFrom) hiddenCards.add(card);
+                Integer idx = cardIndex.get(card);
+                if (idx != null && idx < latestFrom) hiddenCards.add(card);
             }
+            java.util.Set<View> hiddenSet = java.util.Collections
+                    .newSetFromMap(new java.util.IdentityHashMap<>());
+            hiddenSet.addAll(hiddenCards);
             if (hiddenCards.isEmpty()) {
                 for (View card : seg) card.setVisibility(View.VISIBLE);
                 continue;
@@ -8587,7 +10349,7 @@ public class AiActivity extends Activity {
                     toolFoldExpanded.get(segKey));
             for (View card : seg) {
                 card.setVisibility(expanded
-                        || !hiddenCards.contains(card)
+                        || !hiddenSet.contains(card)
                         ? View.VISIBLE : View.GONE);
             }
             View toggle = toggleAt < toggles.size()
@@ -8682,6 +10444,26 @@ public class AiActivity extends Activity {
         return row;
     }
 
+    // Incremental live parse: blocks whose snapshot region is
+    // sealed (streamSealChars chars / streamSealBlocks leading
+    // blocks of the current segment) are never re-parsed or
+    // diffed again; each paint only copies and parses the tail
+    // after the seal. Before this, every paint copied the whole
+    // segment, split every line, rebuilt every block key and
+    // compared every block — O(segment) per paint, O(n^2) over
+    // a long reply, even though only the tail block changes.
+    // The seal only advances to a block boundary that appending
+    // cannot reinterpret (see advanceStreamSeal), keeps at
+    // least STREAM_TAIL_KEEP chars unsealed, and is keyed to the
+    // segment view identity + segment start, so a new segment,
+    // a swapped-in instance or a history re-render invalidates
+    // it and the next paint falls back to a full parse.
+    private static final int STREAM_TAIL_KEEP = 4800;
+    private LinearLayout streamSealSeg;
+    private int streamSealSegStart = -1;
+    private int streamSealChars;
+    private int streamSealBlocks;
+
     /** Coalesce token bursts into one repaint per frame (~16ms):
      *  every token is on screen within a frame of arriving, and the
      *  UI thread never drowns in per-token setText calls. */
@@ -8700,11 +10482,22 @@ public class AiActivity extends Activity {
         // jump. ~15fps with a guaranteed trailing paint still
         // reads as live typing, without the flicker.
         int streamLen;
-        synchronized (streamBuf) { streamLen = streamBuf.length(); }
-        // Longer replies repaint less often: full-markdown reparse
-        // cost grows with length, 15fps on a huge reply janks.
+        synchronized (streamBuf) {
+            // Cost follows the live segment, not the whole turn:
+            // sealed segments above a tool card no longer slow
+            // the repaint rate of the fresh segment below it.
+            streamLen = streamBuf.length()
+                    - Math.min(streamSegStart, streamBuf.length());
+        }
+        // Longer segments repaint less often. The incremental
+        // parse bounds the common case to the unsealed tail, but
+        // a giant unclosed fence or table is still one block
+        // re-rendered whole, so very long segments ease off a
+        // little more; the trailing paint is always scheduled,
+        // and the terminal render never waits on this throttle.
         long interval = streamLen < 2000 ? 66
-                : streamLen < 8000 ? 100 : 140;
+                : streamLen < 8000 ? 100
+                : streamLen < 24000 ? 140 : 180;
         long wait = interval - (System.currentTimeMillis() - lastStreamRenderAt);
         Runnable paint = () -> {
             synchronized (streamBuf) { streamRenderPending = false; }
@@ -8729,13 +10522,37 @@ public class AiActivity extends Activity {
             if (reasoningRenderPending) return;
             reasoningRenderPending = true;
         }
-        long wait = 300 - (System.currentTimeMillis() - lastReasoningRenderAt);
+        long wait = 120 - (System.currentTimeMillis() - lastReasoningRenderAt);
         Runnable paint = () -> {
             synchronized (reasoningBuf) { reasoningRenderPending = false; }
             if (gen != sendGen || isFinishing() || isDestroyed()) return;
             lastReasoningRenderAt = System.currentTimeMillis();
+            // Folded (default): the body is GONE, only the title
+            // ticker + speed line update. Copying/scanning the
+            // whole live segment every 120ms was O(n^2) for text
+            // nobody sees; expanding repaints from the holder,
+            // which showLiveThinking keeps current below.
+            if (thinkBody == null
+                    || thinkBody.getVisibility() != View.VISIBLE) {
+                String tail;
+                synchronized (reasoningBuf) {
+                    int from = Math.max(reasoningSegStart,
+                            reasoningBuf.length() - 13000);
+                    tail = reasoningBuf.substring(
+                            Math.min(from, reasoningBuf.length()));
+                }
+                try {
+                    showLiveThinking(gen, cleanNullRuns(tail));
+                } catch (Throwable ignored) { }
+                return;
+            }
             String snapshot;
-            synchronized (reasoningBuf) { snapshot = reasoningBuf.toString(); }
+            synchronized (reasoningBuf) {
+                int from = Math.max(reasoningSegStart,
+                        reasoningBuf.length() - 13000);
+                snapshot = reasoningBuf.substring(
+                        Math.min(from, reasoningBuf.length()));
+            }
             try {
                 showLiveThinking(gen, cleanNullRuns(snapshot));
             } catch (Throwable ignored) {
@@ -8759,12 +10576,12 @@ public class AiActivity extends Activity {
         speed.setContentDescription("本轮步数、速度与上下文 token，点开看用量");
         speed.setClickable(true);
         speed.setOnClickListener(v -> showUsagePopup(
-                Math.max(turnContextTokens, liveContextBase),
+                turnContextTokens,
                 turnCachedTokens, turnPromptTokens,
                 turnCompletionTokens, Math.max(1, liveSteps),
                 turnStartedAt > 0
                         ? System.currentTimeMillis() - turnStartedAt : 0,
-                turnUsageEstimated));
+                false));
         return speed;
     }
 
@@ -8782,10 +10599,9 @@ public class AiActivity extends Activity {
 
     /**
      * Real-time while streaming: refreshed on every paint, tool
-     * event, usage callback and the 530ms blink tick. Provider
-     * usage wins when it has arrived; before that (and between
-     * rounds) the streamed length estimates output/context and
-     * the line is labelled 估算, same口径 as the final row.
+     * event, usage callback and the 530ms blink tick. Token
+     * numbers come only from provider usage; before it arrives
+     * the line shows dashes, never estimates (Yue).
      * Single line, fixed height: updating never moves content.
      */
     private void updateStreamSpeed() {
@@ -8797,26 +10613,36 @@ public class AiActivity extends Activity {
         synchronized (reasoningBuf) {
             reasoningLen = reasoningBuf.length();
         }
-        long estOut = (streamLen + reasoningLen + 1L) / 2;
-        long out = Math.max(turnCompletionTokens, estOut);
-        boolean estimated = turnUsageEstimated
-                || turnContextTokens <= 0
-                || estOut > turnCompletionTokens;
-        long context = Math.max(turnContextTokens,
-                liveContextBase + estOut);
-        if (context <= 0) context = estOut;
+        // Provider usage only (Yue): until the gateway sends
+        // usage, show dashes — no estimated numbers.
+        boolean hasUsage = turnContextTokens > 0
+                || turnCompletionTokens > 0;
+        long out = turnCompletionTokens;
+        long context = turnContextTokens;
         long started = streamFirstTokenAt > 0
                 ? streamFirstTokenAt : turnStartedAt;
         long elapsed = started > 0
                 ? System.currentTimeMillis() - started : 0;
-        long tokPerSec = elapsed > 0 && out > 0
-                ? Math.round(out * 1000.0 / elapsed) : 0;
         StringBuilder sb = new StringBuilder();
-        sb.append(Math.max(1, liveSteps)).append(" 步 · ")
-                .append(tokPerSec).append(" tok/s · 上下文 ")
-                .append(formatCount(context));
-        if (estimated) sb.append("（估算）");
-        if (turnCachedTokens > 0) {
+        sb.append(Math.max(1, liveSteps)).append(" 步 · ");
+        if (hasUsage && elapsed > 0 && out > 0) {
+            sb.append(Math.round(out * 1000.0 / elapsed))
+                    .append(" tok/s · ");
+        } else {
+            sb.append("— tok/s · ");
+        }
+        sb.append("上下文 ").append(hasUsage
+                ? formatCount(context) : "—");
+        if (streamLen == 0 && reasoningLen == 0
+                && turnStartedAt > 0) {
+            long waitSec = (System.currentTimeMillis()
+                    - turnStartedAt) / 1000;
+            if (waitSec >= 3) {
+                sb.append(" · 等待模型返回 ").append(waitSec)
+                        .append("s");
+            }
+        }
+        if (hasUsage && turnCachedTokens > 0) {
             sb.append("（已缓存 ")
                     .append(formatCount(Math.min(
                             turnCachedTokens, context)))
@@ -8832,19 +10658,55 @@ public class AiActivity extends Activity {
     private void renderStreamText() {
         if (streamSeg == null) return;
         updateStreamSpeed();
-        String snapshot;
+        // Copy only the unsealed tail of the segment; sealed
+        // blocks above it keep their views untouched. Any doubt
+        // about the seal (new segment, swapped instance, segment
+        // shrank) resets it and this paint parses in full.
+        boolean sealValid = streamSealSeg == streamSeg
+                && streamSealSegStart == streamSegStart
+                && streamSealBlocks > 0
+                && streamSealBlocks <= streamBlocks.size();
+        int segLen;
+        int sealChars = sealValid ? streamSealChars : 0;
+        String tail;
         synchronized (streamBuf) {
             int from = Math.min(streamSegStart, streamBuf.length());
-            snapshot = streamBuf.substring(from);
+            segLen = streamBuf.length() - from;
+            if (sealChars > segLen) sealChars = 0;
+            tail = streamBuf.substring(from + sealChars);
         }
-        if (snapshot.isEmpty()) {
-            renderStreamBlocks("", true);
+        if (sealChars == 0) {
+            streamSealSeg = streamSeg;
+            streamSealSegStart = streamSegStart;
+            streamSealChars = 0;
+            streamSealBlocks = 0;
+            if (tail.isEmpty()) {
+                renderStreamBlocks("", true);
+                return;
+            }
+            // Markdown renders live while streaming (bold/headings/
+            // lists/inline code/fences and now tables as real
+            // grids), not raw ** / | text until the reply finishes.
+            renderStreamBlocksLive(tail, segLen, 0);
             return;
         }
-        // Markdown renders live while streaming (bold/headings/lists/
-        // inline code/fences and now tables as real grids), not raw
-        // ** / | text until the reply finishes.
-        renderStreamBlocks(snapshot, true);
+        if (tail.trim().isEmpty()) {
+            // Sealed text followed by nothing but whitespace: the
+            // cursor belongs on the last sealed block, which the
+            // tail-only diff must not touch. Rare (a long blank
+            // run); drop the seal and parse in full once — the
+            // next paint re-seals from the full parse.
+            String snapshot;
+            synchronized (streamBuf) {
+                int from = Math.min(streamSegStart, streamBuf.length());
+                snapshot = streamBuf.substring(from);
+            }
+            streamSealChars = 0;
+            streamSealBlocks = 0;
+            renderStreamBlocks(snapshot, true);
+            return;
+        }
+        renderStreamBlocksLive(tail, segLen, sealChars);
     }
 
     /**
@@ -8852,17 +10714,105 @@ public class AiActivity extends Activity {
      * snapshot is split into text blocks and Markdown table
      * blocks; blocks are matched by index (streaming only grows
      * at the tail), unchanged blocks keep their view untouched,
-     * a changed text block only setTexts, and a table whose row
-     * count is stable updates its cells in place — the grid is
-     * rebuilt only when rows are added/removed, so there is no
-     * whole-segment flicker. live=false is the sealed/final form:
+     * a changed text block only setTexts, and a table updates
+     * its changed cells and appends new rows in place, so there
+     * is no whole-segment flicker. live=false is the sealed/final form:
      * no cursor and no half-written last row, matching the
      * history render (renderTextWithTables) exactly.
      */
     private void renderStreamBlocks(String snapshot, boolean live) {
         if (streamSeg == null) return;
-        List<StreamBlock> parsed = parseStreamBlocks(snapshot, live);
-        boolean cursor = live && cursorOn;
+        List<StreamBlock> parsed =
+                parseStreamBlocks(snapshot, live, 0, 0);
+        renderParsedStreamBlocks(parsed, 0, live && cursorOn);
+    }
+
+    /**
+     * Live paint of the unsealed tail only: parsed blocks diff
+     * against streamBlocks from the sealed count onward, so
+     * sealed blocks are not re-parsed, re-keyed, compared or
+     * re-margined. Afterwards the seal advances over any tail
+     * blocks that appending can no longer reinterpret.
+     */
+    private void renderStreamBlocksLive(String tail, int segLen,
+                                        int sealChars) {
+        if (streamSeg == null) return;
+        int base = sealChars > 0 ? streamSealBlocks : 0;
+        List<StreamBlock> parsed =
+                parseStreamBlocks(tail, true, base, sealChars);
+        renderParsedStreamBlocks(parsed, base, cursorOn);
+        advanceStreamSeal(parsed, tail, segLen, sealChars, base);
+    }
+
+    /**
+     * Advance the seal over leading tail blocks whose region is
+     * final. A block may seal only when a further block already
+     * follows it in this paint and at least STREAM_TAIL_KEEP
+     * chars stay unsealed, so the partial last line, a possible
+     * table header awaiting its separator, and any unclosed
+     * fence (which chunking keeps in the last block) always stay
+     * in the re-parsed tail. Text-chunk boundaries are greedy
+     * from the chunk start and always land outside fences, so
+     * re-parsing from a sealed boundary reproduces the same
+     * following blocks as a full parse; the one exception is a
+     * table whose following line is still partial and could yet
+     * grow into another data row — that table stays unsealed
+     * until the line completes or clearly is not a row. The
+     * sealed/final render (sealStreamSegment, history) always
+     * re-parses in full, so the settled form is canonical even
+     * if a live chunk boundary ever drifted by leading spaces.
+     */
+    private void advanceStreamSeal(List<StreamBlock> parsed,
+                                   String tail, int segLen,
+                                   int sealChars, int base) {
+        int limit = segLen - STREAM_TAIL_KEEP;
+        if (limit <= sealChars) return;
+        int chosen = -1;
+        for (int j = 0; j + 1 < parsed.size(); j++) {
+            StreamBlock block = parsed.get(j);
+            if (block.placeholder) break;
+            int end = sealChars + block.endOffset;
+            if (end > limit) break;
+            if (end <= sealChars) continue;
+            // The cut must land on a line start: a hard chunk
+            // cut mid-line would make the tail re-parse treat
+            // the line fragment as its own line, where a leading
+            // "|" or "```" could invent a table or flip fence
+            // state that a full parse would not. A later block
+            // boundary on a line start may still seal.
+            if (block.endOffset > 0
+                    && tail.charAt(block.endOffset - 1) != '\n') {
+                continue;
+            }
+            if (block.table && !streamTableSealed(tail,
+                    block.endOffset)) {
+                continue;
+            }
+            chosen = j;
+        }
+        if (chosen < 0) return;
+        streamSealSeg = streamSeg;
+        streamSealSegStart = streamSegStart;
+        streamSealChars = sealChars + parsed.get(chosen).endOffset;
+        streamSealBlocks = base + chosen + 1;
+    }
+
+    /** A table is final once the line after it is complete, or
+     *  clearly cannot grow into a data row (does not start with
+     *  a pipe). A partial "| --" or "| " line still might. */
+    private static boolean streamTableSealed(String tail, int from) {
+        int nl = tail.indexOf('\n', from);
+        if (nl >= 0) return true;
+        for (int i = from; i < tail.length(); i++) {
+            char c = tail.charAt(i);
+            if (c == ' ' || c == '\t') continue;
+            return c != '|';
+        }
+        return false;
+    }
+
+    private void renderParsedStreamBlocks(List<StreamBlock> parsed,
+                                          int base, boolean cursor) {
         if (cursor && !parsed.isEmpty()
                 && parsed.get(parsed.size() - 1).table) {
             // Cursor rides in its own tiny text block under the
@@ -8872,9 +10822,10 @@ public class AiActivity extends Activity {
             cursorBlock.key = "";
             parsed.add(cursorBlock);
         }
-        for (int i = 0; i < parsed.size(); i++) {
-            StreamBlock next = parsed.get(i);
-            boolean last = i == parsed.size() - 1;
+        int total = base + parsed.size();
+        for (int i = base; i < total; i++) {
+            StreamBlock next = parsed.get(i - base);
+            boolean last = i == total - 1;
             if (i < streamBlocks.size()) {
                 StreamBlock current = streamBlocks.get(i);
                 if (current.table == next.table
@@ -8897,7 +10848,7 @@ public class AiActivity extends Activity {
                 streamBlocks.add(next);
             }
         }
-        while (streamBlocks.size() > parsed.size()) {
+        while (streamBlocks.size() > total) {
             StreamBlock extra =
                     streamBlocks.remove(streamBlocks.size() - 1);
             streamSeg.removeView(extra.view);
@@ -8920,12 +10871,20 @@ public class AiActivity extends Activity {
 
     private void createStreamBlockView(StreamBlock block, boolean cursor) {
         if (block.table) {
-            block.view = tableView(block.rows);
+            if (block.tableTurnOcc < 0) {
+                block.tableTurnOcc = streamTableSeq++;
+            }
+            block.view = tableView(block.rows, activeConvId, -1,
+                    streamTurnUserIndex, -1, block.tableTurnOcc);
+            Object tag = block.view.getTag();
+            block.tableState = tag instanceof TableState
+                    ? (TableState) tag : null;
             block.shownKey = block.key;
         } else if (block.placeholder) {
             block.view = newStreamBlockText("", true);
             block.view.setVisibility(View.GONE);
-            block.shownKey = block.key + (cursor ? "▍" : "");
+            block.shownKey = block.key;
+            block.shownCursor = cursor;
         } else {
             TextView tv = newStreamBlockText("", false);
             SpannableStringBuilder rendered =
@@ -8933,32 +10892,69 @@ public class AiActivity extends Activity {
             if (cursor) rendered.append("▍");
             tv.setText(rendered);
             block.view = tv;
-            block.shownKey = block.key + (cursor ? "▍" : "");
+            block.shownKey = block.key;
+            block.shownCursor = cursor;
         }
     }
 
     private void updateStreamBlock(StreamBlock current, StreamBlock next,
                                    boolean cursor) {
         if (current.table) {
-            if (current.key.equals(next.key)) return;
-            if (!updateTableCellsInPlace(current, next.rows)) {
+            if (current.key.equals(next.key)) {
+                // Same visible rows, but the incremental-parse
+                // cache may have advanced (partial row completed
+                // unchanged); keep it fresh for the next paint.
+                current.rows = next.rows;
+                copyTableParseCache(current, next);
+                if (current.tableState != null) {
+                    current.tableState.rows = next.rows;
+                }
+                return;
+            }
+            if (!updateTableCellsInPlace(current, next)) {
                 int index = streamSeg.indexOfChild(current.view);
-                View rebuilt = tableView(next.rows);
+                int oldScrollX = current.view instanceof
+                        android.widget.HorizontalScrollView
+                        ? ((android.widget.HorizontalScrollView)
+                                current.view).getScrollX() : 0;
+                if (current.tableTurnOcc < 0) {
+                    current.tableTurnOcc = streamTableSeq++;
+                }
+                View rebuilt = tableView(next.rows, activeConvId,
+                        -1, streamTurnUserIndex, -1,
+                        current.tableTurnOcc);
+                if (oldScrollX > 0 && rebuilt instanceof
+                        android.widget.HorizontalScrollView) {
+                    rebuilt.post(() -> ((android.widget
+                            .HorizontalScrollView) rebuilt)
+                            .scrollTo(oldScrollX, 0));
+                }
                 if (index >= 0) {
                     streamSeg.removeViewAt(index);
                     streamSeg.addView(rebuilt, index);
                 }
                 current.view = rebuilt;
+                Object tag = rebuilt.getTag();
+                current.tableState = tag instanceof TableState
+                        ? (TableState) tag : null;
             }
             current.rows = next.rows;
+            copyTableParseCache(current, next);
+            if (current.tableState != null) {
+                current.tableState.rows = next.rows;
+            }
             current.key = next.key;
             current.shownKey = next.key;
             return;
         }
-        String shown = next.key + (cursor ? "▍" : "");
-        if (shown.equals(current.shownKey)) return;
+        // Compare without concatenating a copy of the block
+        // (that was an O(block) allocation for every block on
+        // every paint, sealed or not).
+        if (cursor == current.shownCursor
+                && next.key.equals(current.shownKey)) return;
         current.key = next.key;
-        current.shownKey = shown;
+        current.shownKey = next.key;
+        current.shownCursor = cursor;
         if (current.view instanceof TextView) {
             TextView tv = (TextView) current.view;
             if (current.placeholder) {
@@ -8973,50 +10969,295 @@ public class AiActivity extends Activity {
         }
     }
 
+    private static void copyTableParseCache(StreamBlock current,
+                                            StreamBlock next) {
+        current.tableCols = next.tableCols;
+        current.tableAbsStart = next.tableAbsStart;
+        current.tableResumeOffset = next.tableResumeOffset;
+        current.tableStableRows = next.tableStableRows;
+        current.tableHeaderLine = next.tableHeaderLine;
+    }
+
     /**
-     * Same row/column shape: rewrite only the cells that changed
-     * (the row being typed) inside the existing grid, preserving
-     * column widths and scroll position. Returns false when the
-     * shape changed and the grid must be rebuilt.
+     * Streaming table update inside the existing grid: rewrite
+     * only the row being typed, append only new row views, slide
+     * the folded tail window once past TABLE_RENDER_LIMIT, and
+     * widen columns (measured, capped, never shrink) when new
+     * content needs it. Scroll position, fold state and column
+     * widths survive; returns false only when the grid state is
+     * unusable and the caller must rebuild the whole table view.
      */
     private boolean updateTableCellsInPlace(StreamBlock current,
-                                            List<String[]> rows) {
+                                            StreamBlock next) {
         try {
-            if (current.rows == null
-                    || current.rows.size() != rows.size()) return false;
-            if (!(current.view instanceof ViewGroup)) return false;
-            View grid = ((ViewGroup) current.view).getChildAt(0);
-            if (!(grid instanceof LinearLayout)) return false;
-            List<LinearLayout> rowViews = new ArrayList<>();
-            for (int i = 0; i < ((LinearLayout) grid).getChildCount(); i++) {
-                View child = ((LinearLayout) grid).getChildAt(i);
-                if (child instanceof LinearLayout) {
-                    rowViews.add((LinearLayout) child);
+            List<String[]> rows = next.rows;
+            TableState state = current.tableState;
+            if (rows == null || current.rows == null || state == null
+                    || state.grid == null || state.widths == null
+                    || !(current.view instanceof ViewGroup)
+                    || ((ViewGroup) current.view).getChildAt(0)
+                            != state.grid) {
+                return false;
+            }
+            int oldSize = current.rows.size();
+            // Crossing the fold limit: resolve a remembered
+            // expanded state (regenerate / degraded retry of a
+            // table expanded in the previous attempt) before
+            // the folded tail window starts sliding.
+            if (!state.expanded && !state.expandResolved
+                    && rows.size() > TABLE_RENDER_LIMIT) {
+                resolveTableExpanded(state, rows);
+                if (state.expanded) {
+                    fillTableGrid(state, rows, true);
+                    return true;
                 }
             }
-            if (rowViews.size() != rows.size()) return false;
-            int cols = 0;
-            for (String[] row : rows) cols = Math.max(cols, row.length);
-            for (int r = 0; r < rows.size(); r++) {
-                if (rowViews.get(r).getChildCount() != cols) return false;
+            // Batched expanded build still running: new rows
+            // extend its target instead of restarting it.
+            if (state.pendingFrom > 0) {
+                return updateBuildingTable(current, next, state,
+                        rows, oldSize);
             }
-            for (int r = 0; r < rows.size(); r++) {
+            // Shape changes that steady-state append cannot
+            // express (final seal dropping a half row, a wider
+            // row arriving): rebuild the rendered rows inside
+            // the same scroll view, keeping the fold state;
+            // expanded rebuilds re-measure exact widths and
+            // batch-build, folded ones never shrink widths
+            // unless the column count itself changed.
+            if (rows.size() < oldSize || next.tableCols != state.cols
+                    || state.rowViews.isEmpty()
+                    || (!state.expanded
+                            && rows.size() - oldSize
+                                    > TABLE_RENDER_LIMIT)) {
+                fillTableGrid(state, rows, true);
+                return true;
+            }
+            int cols = state.cols;
+            int[] widen = state.widths.clone();
+            // Existing rows: only the last one can still be
+            // changing while streaming; earlier rows are final.
+            // It is always inside the rendered tail window.
+            if (oldSize > 0) {
+                int r = oldSize - 1;
+                int viewIndex = r == 0 ? 0
+                        : 1 + (r - state.renderedFrom);
+                if (viewIndex < 0
+                        || viewIndex >= state.rowViews.size()) {
+                    fillTableGrid(state, rows, true);
+                    return true;
+                }
+                LinearLayout rowView = state.rowViews.get(viewIndex);
                 for (int c = 0; c < cols; c++) {
                     String cell = c < rows.get(r).length
-                            ? rows.get(r)[c].trim() : "";
+                            ? rows.get(r)[c] : "";
                     String old = current.rows.get(r) != null
                             && c < current.rows.get(r).length
-                            ? current.rows.get(r)[c].trim() : "";
-                    if (cell.equals(old)) continue;
-                    View cellView = rowViews.get(r).getChildAt(c);
+                            ? current.rows.get(r)[c] : "";
+                    if (cell.equals(old)
+                            || cell.trim().equals(old.trim())) {
+                        continue;
+                    }
+                    View cellView = rowView.getChildAt(c);
                     if (cellView instanceof TextView) {
-                        ((TextView) cellView).setText(parseInline(cell));
+                        String trimmed = cell.trim();
+                        ((TextView) cellView).setText(
+                                parseInline(trimmed));
+                        widen[c] = Math.max(widen[c],
+                                desiredTableColWidth(
+                                        (TextView) cellView, trimmed));
                     }
                 }
             }
+            // Expanded burst arrival (one paint delivering
+            // hundreds of rows): widen text-only, then let the
+            // batch builder construct the row views per frame
+            // instead of freezing this paint. Folded bursts
+            // already take the fillTableGrid tail path above.
+            if (state.expanded
+                    && rows.size() - oldSize
+                            > TABLE_BATCH_MAX_ROWS) {
+                widenTableWidths(state, rows, oldSize,
+                        rows.size(), widen);
+                state.rows = rows;
+                if (commitTableWidths(state, widen)) {
+                    applyTableWidths(state);
+                }
+                state.pendingFrom = oldSize;
+                ensureExpandedHintInGrid(state);
+                scheduleTableBatch(state);
+                updateTableHint(state);
+                return true;
+            }
+            // Appended rows: build only the new row views.
+            for (int r = oldSize; r < rows.size(); r++) {
+                if (state.grid.getChildCount() > 0) {
+                    state.grid.addView(Ui.divider(this));
+                }
+                LinearLayout rowView = newTableRow(rows.get(r),
+                        false, cols, state.widths, widen);
+                state.grid.addView(rowView);
+                state.rowViews.add(rowView);
+            }
+            state.rows = rows;
+            boolean hintInserted = false;
+            if (state.expanded
+                    && rows.size() > TABLE_RENDER_LIMIT) {
+                ensureExpandedHintInGrid(state);
+            }
+            // Folded window: keep header + hint + newest tail.
+            // Each append past the limit drops the oldest
+            // rendered data row (and its divider) from the top
+            // of the window; the full rows stay in state.rows.
+            if (!state.expanded
+                    && rows.size() > TABLE_RENDER_LIMIT) {
+                if (state.hint == null
+                        || state.hint.getParent() != state.grid) {
+                    // Crossing the limit: hint + divider go right
+                    // after the header row and its divider.
+                    int at = Math.min(2, state.grid.getChildCount());
+                    state.grid.addView(ensureTableHint(state), at,
+                            Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams
+                                            .WRAP_CONTENT));
+                    state.grid.addView(Ui.divider(this), at + 1);
+                    hintInserted = true;
+                }
+                while (state.rowViews.size() > TABLE_RENDER_LIMIT
+                        && state.rowViews.size() > 1) {
+                    LinearLayout drop = state.rowViews.remove(1);
+                    int at = state.grid.indexOfChild(drop);
+                    if (at >= 0) {
+                        state.grid.removeViewAt(at);
+                        // Divider that preceded the dropped row.
+                        if (at - 1 >= 0 && !(state.grid
+                                .getChildAt(at - 1)
+                                instanceof LinearLayout)
+                                && state.grid.getChildAt(at - 1)
+                                        != state.hint) {
+                            state.grid.removeViewAt(at - 1);
+                        }
+                    }
+                    state.renderedFrom++;
+                }
+            }
+            boolean widthChanged = commitTableWidths(state, widen);
+            // Hint width tracks the grid when it was just
+            // inserted or a column widened; otherwise widths are
+            // already applied and rescanning every rendered row
+            // per paint would defeat the fold.
+            if (widthChanged || hintInserted) {
+                applyTableWidths(state);
+            }
+            updateTableHint(state);
             return true;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /**
+     * Streaming paint while an expanded batch build is running:
+     * the build target simply extends to the new row count
+     * (batches read state.rows live), widths widen text-only
+     * for changed/new rows, and already-built views sync in
+     * place. Restarting the build per paint would never finish
+     * on a fast stream. Column-count change or shrinking back
+     * under the fold limit falls back to a full fill.
+     */
+    private boolean updateBuildingTable(StreamBlock current,
+                                        StreamBlock next,
+                                        TableState state,
+                                        List<String[]> rows,
+                                        int oldSize) {
+        if (next.tableCols != state.cols
+                || rows.size() <= TABLE_RENDER_LIMIT) {
+            fillTableGrid(state, rows, true);
+            return true;
+        }
+        if (rows.size() < oldSize) {
+            // Seal dropped the half-written row(s): trim built
+            // excess, keep the batch progress for the rest.
+            trimTableRows(state, rows.size());
+            state.rows = rows;
+            if (state.pendingFrom >= rows.size()) {
+                cancelTableBatch(state);
+            }
+            syncTableRowView(current, state, rows,
+                    rows.size() - 1);
+            updateTableHint(state);
+            return true;
+        }
+        int[] widen = state.widths.clone();
+        if (oldSize > 1) {
+            widenTableWidths(state, rows, oldSize - 1, oldSize,
+                    widen);
+            syncTableRowView(current, state, rows, oldSize - 1);
+        }
+        if (rows.size() > oldSize) {
+            widenTableWidths(state, rows, oldSize, rows.size(),
+                    widen);
+        }
+        state.rows = rows;
+        if (commitTableWidths(state, widen)) {
+            applyTableWidths(state);
+        }
+        updateTableHint(state);
+        return true;
+    }
+
+    /** Rewrite one already-built row view from the latest rows;
+     *  rows the batch has not reached need nothing (they build
+     *  from state.rows when their turn comes). */
+    private void syncTableRowView(StreamBlock current,
+                                  TableState state,
+                                  List<String[]> rows, int r) {
+        if (r < 1 || r >= rows.size()) return;
+        int viewIndex = 1 + (r - state.renderedFrom);
+        if (viewIndex < 0 || viewIndex >= state.rowViews.size()) {
+            return;
+        }
+        LinearLayout rowView = state.rowViews.get(viewIndex);
+        for (int c = 0; c < state.cols
+                && c < rowView.getChildCount(); c++) {
+            String cell = c < rows.get(r).length
+                    ? rows.get(r)[c] : "";
+            String old = current.rows != null
+                    && r < current.rows.size()
+                    && current.rows.get(r) != null
+                    && c < current.rows.get(r).length
+                    ? current.rows.get(r)[c] : "";
+            if (cell.equals(old)
+                    || cell.trim().equals(old.trim())) {
+                continue;
+            }
+            View cellView = rowView.getChildAt(c);
+            if (cellView instanceof TextView) {
+                ((TextView) cellView).setText(
+                        parseInline(cell.trim()));
+            }
+        }
+    }
+
+    /** Drop built row views past totalRows (header kept). */
+    private void trimTableRows(TableState state, int totalRows) {
+        while (state.rowViews.size() > Math.max(1, totalRows)) {
+            LinearLayout drop = state.rowViews.remove(
+                    state.rowViews.size() - 1);
+            int at = state.grid.indexOfChild(drop);
+            if (at >= 0) {
+                state.grid.removeViewAt(at);
+                // Divider that preceded the dropped row.
+                if (at - 1 >= 0 && !(state.grid.getChildAt(at - 1)
+                        instanceof LinearLayout)
+                        && state.grid.getChildAt(at - 1)
+                                != state.hint) {
+                    state.grid.removeViewAt(at - 1);
+                }
+            }
+        }
+        if (state.pendingFrom > totalRows) {
+            state.pendingFrom = totalRows;
         }
     }
 
@@ -9027,9 +11268,25 @@ public class AiActivity extends Activity {
      * grid appears as soon as the separator starts) plus data
      * rows; while live, a half-written last data row is included
      * in the grid. Tables inside ``` fences stay raw code text.
+     *
+     * Lines are scanned lazily by offset instead of splitting the
+     * whole snapshot: a giant table used to be split and every
+     * row re-parsed into cells on every paint. Now a table that
+     * matches the previous paint's block at the same index
+     * (same absolute start + header line; the segment only
+     * appends) reuses its newline-terminated rows as-is and
+     * rescans only from the first unfinished line, so per-paint
+     * cell parsing is O(new rows), not O(table) (the row-list
+     * reference copy and the caller's tail substring remain
+     * plain memcpy). baseBlocks /
+     * snapshotBase locate this snapshot inside the segment
+     * (sealed prefix excluded) for that match. Block offsets
+     * stay snapshot-relative for the seal, exactly as before.
      */
     private List<StreamBlock> parseStreamBlocks(String snapshot,
-                                                boolean live) {
+                                                boolean live,
+                                                int baseBlocks,
+                                                int snapshotBase) {
         List<StreamBlock> blocks = new ArrayList<>();
         if (snapshot == null || snapshot.trim().isEmpty()) {
             StreamBlock placeholder = new StreamBlock();
@@ -9038,50 +11295,136 @@ public class AiActivity extends Activity {
             blocks.add(placeholder);
             return blocks;
         }
-        String[] lines = snapshot.split("\n", -1);
+        int len = snapshot.length();
         StringBuilder text = new StringBuilder();
+        int textRunStart = -1;
         boolean inFence = false;
-        int i = 0;
-        while (i < lines.length) {
-            String line = lines[i];
-            if (live && !inFence && i == lines.length - 1
+        // Cursor over lines without materialising all of them:
+        // cursor is the current line start (<= len; a trailing
+        // newline yields a final empty line, like split("\n",-1)),
+        // lastLine means no newline terminates it.
+        int cursor = 0;
+        while (cursor <= len) {
+            int nl = snapshot.indexOf('\n', cursor);
+            boolean lastLine = nl < 0;
+            String line = snapshot.substring(cursor,
+                    lastLine ? len : nl);
+            int nextCursor = lastLine ? len + 1 : nl + 1;
+            if (live && !inFence && lastLine
                     && line.trim().equals("|")) {
                 // Lone pipe starting the next row: don't flash a
                 // raw "|" line under the grid for one paint.
-                i++;
+                cursor = nextCursor;
                 continue;
             }
             if (line.trim().startsWith("```")) {
                 inFence = !inFence;
+                if (textRunStart < 0) textRunStart = cursor;
                 appendStreamLine(text, line);
-                i++;
+                cursor = nextCursor;
                 continue;
             }
-            if (!inFence && isTableRow(line) && i + 1 < lines.length
-                    && (isTableSeparator(lines[i + 1])
-                    || (live && i + 1 == lines.length - 1
-                    && isPartialTableSeparator(lines[i + 1])))) {
-                flushStreamText(blocks, text);
-                List<String[]> rows = new ArrayList<>();
-                rows.add(parseTableRow(line));
-                i += 2;
-                while (i < lines.length
-                        && isStreamTableDataRow(lines[i],
-                        live && i == lines.length - 1)) {
-                    rows.add(parseTableRow(lines[i]));
-                    i++;
+            String sepLine = null;
+            boolean sepLast = false;
+            int afterSep = -1;
+            if (!inFence && nextCursor <= len && isTableRow(line)) {
+                int sepNl = snapshot.indexOf('\n', nextCursor);
+                sepLast = sepNl < 0;
+                sepLine = snapshot.substring(nextCursor,
+                        sepLast ? len : sepNl);
+                afterSep = sepLast ? len + 1 : sepNl + 1;
+            }
+            if (sepLine != null && (isTableSeparator(sepLine)
+                    || (live && sepLast
+                            && isPartialTableSeparator(sepLine)))) {
+                flushStreamText(blocks, text, textRunStart, cursor);
+                textRunStart = -1;
+                int tableStart = cursor;
+                int absStart = snapshotBase + tableStart;
+                int blockIndex = baseBlocks + blocks.size();
+                StreamBlock prev = blockIndex < streamBlocks.size()
+                        ? streamBlocks.get(blockIndex) : null;
+                int resumeRel = prev == null ? -1
+                        : prev.tableResumeOffset - snapshotBase;
+                boolean cacheHit = prev != null && prev.table
+                        && prev.rows != null && !prev.rows.isEmpty()
+                        && prev.tableStableRows > 0
+                        && prev.tableStableRows <= prev.rows.size()
+                        && prev.tableAbsStart == absStart
+                        && line.equals(prev.tableHeaderLine)
+                        && resumeRel > tableStart && resumeRel <= len
+                        && snapshot.charAt(resumeRel - 1) == '\n';
+                List<String[]> rows;
+                int cols;
+                int stableRows;
+                int resume;
+                int scan;
+                if (cacheHit) {
+                    // Stable rows are final (append-only segment,
+                    // newline-terminated lines): reuse the parsed
+                    // cells, rescan from the unfinished line.
+                    rows = new ArrayList<>(prev.rows.subList(0,
+                            prev.tableStableRows));
+                    cols = Math.max(prev.tableCols,
+                            rows.get(0).length);
+                    stableRows = prev.tableStableRows;
+                    resume = resumeRel;
+                    scan = resumeRel;
+                } else {
+                    rows = new ArrayList<>();
+                    String[] header = parseTableRow(line);
+                    rows.add(header);
+                    cols = header.length;
+                    // A separator still on the last line may yet
+                    // grow columns: nothing is stable until it is
+                    // newline-terminated.
+                    stableRows = sepLast ? 0 : 1;
+                    resume = sepLast ? tableStart : afterSep;
+                    scan = afterSep;
+                }
+                int cur = scan;
+                while (cur <= len) {
+                    int rowNl = snapshot.indexOf('\n', cur);
+                    boolean rowLast = rowNl < 0;
+                    String rowLine = snapshot.substring(cur,
+                            rowLast ? len : rowNl);
+                    if (!isStreamTableDataRow(rowLine,
+                            live && rowLast)) {
+                        break;
+                    }
+                    String[] row = parseTableRow(rowLine);
+                    rows.add(row);
+                    cols = Math.max(cols, row.length);
+                    int rowNext = rowLast ? len + 1 : rowNl + 1;
+                    if (!rowLast) {
+                        stableRows = rows.size();
+                        resume = rowNext;
+                    }
+                    // A partial last row leaves resume at its own
+                    // line start, so only it is rescanned next
+                    // paint (plus whatever arrived after it).
+                    cur = rowNext;
                 }
                 StreamBlock table = new StreamBlock();
                 table.table = true;
                 table.rows = rows;
                 table.key = tableKey(rows);
+                table.startOffset = tableStart;
+                table.endOffset = Math.min(cur, len);
+                table.tableCols = cols;
+                table.tableAbsStart = absStart;
+                table.tableHeaderLine = line;
+                table.tableStableRows = stableRows;
+                table.tableResumeOffset = snapshotBase + resume;
                 blocks.add(table);
+                cursor = cur;
                 continue;
             }
+            if (textRunStart < 0) textRunStart = cursor;
             appendStreamLine(text, line);
-            i++;
+            cursor = nextCursor;
         }
-        flushStreamText(blocks, text);
+        flushStreamText(blocks, text, textRunStart, len);
         if (blocks.isEmpty()) {
             StreamBlock placeholder = new StreamBlock();
             placeholder.placeholder = true;
@@ -9108,24 +11451,60 @@ public class AiActivity extends Activity {
     private static final int STREAM_CHUNK_CHARS = 2400;
 
     private static void flushStreamText(List<StreamBlock> blocks,
-                                        StringBuilder text) {
-        String value = text.toString()
-                .replaceAll("^\\n+", "").replaceAll("\\n+$", "");
+                                        StringBuilder text,
+                                        int runStart, int runEnd) {
+        String raw = text.toString();
         text.setLength(0);
-        if (value.trim().isEmpty()) return;
+        // trim() strips chars <= ' '; counting the leading run
+        // maps chunk offsets in the trimmed value back to
+        // snapshot offsets (base + chunk start).
+        int lead = 0;
+        while (lead < raw.length() && raw.charAt(lead) <= ' ') lead++;
+        String value = raw.trim();
+        if (value.isEmpty()) return;
+        int base = Math.max(0, runStart) + lead;
+        StreamBlock prev = null;
         int start = 0;
         while (start < value.length()) {
             int end = streamChunkEnd(value, start);
             String chunk = value.substring(start, end).trim();
             if (!chunk.isEmpty()) {
+                // Chunk cut inside a fence: re-wrap so the live
+                // renderer treats it as code. The final render
+                // re-parses in full, so display stays canonical.
+                boolean fenceBefore = fenceParity(value, start);
+                boolean fenceAfter = fenceParity(value, end);
+                if (fenceBefore && !chunk.startsWith("```")) {
+                    chunk = "```\n" + chunk;
+                }
+                if (fenceAfter && !chunk.endsWith("```")) {
+                    chunk = chunk + "\n```";
+                }
                 StreamBlock block = new StreamBlock();
                 block.key = chunk;
+                block.startOffset = base + start;
+                // Provisional; the next chunk's start (or the
+                // run end) becomes this block's seal boundary.
+                block.endOffset = Math.max(block.startOffset, runEnd);
+                if (prev != null) prev.endOffset = block.startOffset;
+                prev = block;
                 blocks.add(block);
             }
             start = end;
             while (start < value.length()
                     && value.charAt(start) == '\n') start++;
         }
+    }
+
+    private static boolean fenceParity(String value, int upto) {
+        int fences = 0, scan = 0;
+        while (true) {
+            int at = value.indexOf("```", scan);
+            if (at < 0 || at >= upto) break;
+            fences++;
+            scan = at + 3;
+        }
+        return fences % 2 == 1;
     }
 
     private static int streamChunkEnd(String value, int start) {
@@ -9143,10 +11522,16 @@ public class AiActivity extends Activity {
             scan = at + 3;
         }
         if (fences % 2 == 1) {
-            int close = value.indexOf("```", limit);
-            if (close < 0) return value.length();
-            int lineEnd = value.indexOf('\n', close);
-            return lineEnd < 0 ? value.length() : lineEnd;
+            // Long (or still-unclosed) fence: split at a line
+            // boundary inside the fence instead of extending the
+            // block to the fence close. A giant code block used
+            // to stay one block re-rendered whole every paint;
+            // flushStreamText re-wraps split chunks in fences so
+            // each chunk still renders as code, and only the
+            // tail chunk changes per paint.
+            int line = value.lastIndexOf('\n', limit);
+            if (line > start) return line;
+            return limit;
         }
         int para = value.lastIndexOf("\n\n", limit);
         if (para > start) return para;
@@ -9156,9 +11541,14 @@ public class AiActivity extends Activity {
     }
 
     private static String tableKey(List<String[]> rows) {
+        // Streaming only grows at the tail: earlier rows are final
+        // (sealed/final render re-parses in full), so row count +
+        // last two rows identify change. Joining every cell into a
+        // giant key each paint was O(table) allocation + compare.
         StringBuilder key = new StringBuilder();
-        for (String[] row : rows) {
-            for (String cell : row) {
+        key.append(rows.size()).append('\u0002');
+        for (int r = Math.max(0, rows.size() - 2); r < rows.size(); r++) {
+            for (String cell : rows.get(r)) {
                 key.append(cell).append('\u0001');
             }
             key.append('\u0002');
@@ -9252,7 +11642,7 @@ public class AiActivity extends Activity {
     private final Runnable streamBlink = new Runnable() {
         @Override
         public void run() {
-            if (!busy || streamSeg == null) return;
+            if (!busy || streamSeg == null || isDestroyed()) return;
             // No full-reply repaint just to blink the cursor: that
             // reflowed the whole text twice a second. The cursor
             // stays solid; this tick only refreshes the speed line.
@@ -9278,9 +11668,10 @@ public class AiActivity extends Activity {
      * never merged into the first row at the top.
      */
     private void showLiveThinking(int gen, String reasoning) {
-        if (streamBody == null || !reasoningEnabledForCurrentModel()) {
-            return;
-        }
+        // Show streamed reasoning even if the switch is off:
+        // a gateway ignoring disable params must not leave a
+        // blank reply until content starts (Yue).
+        if (streamBody == null) return;
         if (thinkCard == null) {
             // A throttled reasoning paint can land after text/tool
             // already sealed that segment: no new segment, no
@@ -9317,7 +11708,7 @@ public class AiActivity extends Activity {
             thinkBody.setLineSpacing(0, 1.35f);
             thinkBody.setTextIsSelectable(true);
             thinkBody.setTag("keepSelectable");
-            thinkBody.setPadding(Ui.dp(this, 28), Ui.dp(this, 4),
+            thinkBody.setPaddingRelative(Ui.dp(this, 28), Ui.dp(this, 4),
                     Ui.dp(this, 4), Ui.dp(this, 8));
             thinkCard.addView(thinkBody, Ui.lp(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -9343,8 +11734,9 @@ public class AiActivity extends Activity {
             ensureStreamSpeedLast();
             tickThinking(gen, card, thinkTitle);
         }
-        int from = Math.min(reasoningSegStart, reasoning.length());
-        String shown = displayReasoning(reasoning.substring(from));
+        // reasoning is already just the live segment (the caller
+        // slices it out of the shared buffer).
+        String shown = displayReasoning(reasoning);
         thinkShownHolder[0] = shown;
         // Only repaint the body when expanded and actually changed.
         if (thinkBody != null
@@ -9375,7 +11767,7 @@ public class AiActivity extends Activity {
             // Sealed segments keep their final title; only the
             // current segment ticks.
             if (gen != sendGen || thinkCard != card || thinkDone
-                    || title.getParent() == null) return;
+                    || isDestroyed() || title.getParent() == null) return;
             long seconds = Math.max(0,
                     (System.currentTimeMillis() - startedAt) / 1000);
             title.setText("思考中… " + seconds + " 秒");
@@ -9433,8 +11825,10 @@ public class AiActivity extends Activity {
             String system = assistant != null && assistant.systemPrompt != null
                     && !assistant.systemPrompt.trim().isEmpty()
                     ? assistant.systemPrompt.trim()
-                    : "你是 PyNova 里的 Python 助手，回答简洁准确，代码用 Python 3.12，"
+                    : "你是 PyNova 里的 Python 助手，回答简洁准确，代码用 Python " + BuildConfig.PY_VERSION + "，"
                     + "优先给可直接运行的完整代码。";
+            system += "\nReply in the user's UI language: " + I18n.resolved(this)
+                    + " (locale " + I18n.locale(this).toLanguageTag() + "), unless the user asks otherwise.";
             if (useTools) {
                 system += "\n你可以使用提供的内置工具操作整个 App：读当前代码/项目/控制台，"
                         + "改文件（propose_edit）、新建/删除项目文件、执行终端命令、"
@@ -9492,11 +11886,18 @@ public class AiActivity extends Activity {
                     + "也不要拿最近一张图的内容冒充旧图。"
                     + "回答前自检："
                     + "每段是否都在答用户刚问的那句？不是就删掉。";
-            // Always Chinese, whatever the assistant preset says:
-            // body, process narration and tool explanations alike.
-            system += "\n【语言】必须全程用简体中文回复，包括过程说明、"
-                    + "工具调用前后的叙述和思考摘要；禁止用英文写过程文字。"
-                    + "只有代码、标识符、命令、报错原文和专有名词可保留英文。";
+            // Reply language follows the UI language setting.
+            String uiLang = I18n.resolved(this);
+            if ("zh".equals(uiLang)) {
+                system += "\n【语言】必须全程用简体中文回复，包括过程说明、"
+                        + "工具调用前后的叙述和思考摘要；禁止用英文写过程文字。"
+                        + "只有代码、标识符、命令、报错原文和专有名词可保留英文。";
+            } else {
+                system += "\n[Language] Reply entirely in the user's UI language ("
+                        + uiLang + "), including process narration and tool "
+                        + "explanations. Only code, identifiers, commands, raw "
+                        + "errors and proper nouns may stay in their original form.";
+            }
             String latestUser = "";
             if (conv != null && conv.messages != null) {
                 for (int i = conv.messages.length() - 1; i >= 0; i--) {
@@ -9555,26 +11956,24 @@ public class AiActivity extends Activity {
             payload.put(sys);
 
             // Trim FIRST on bare references, copy only what is
-            // actually sent: the old order deep-copied (serialize +
-            // reparse) every history message needing a key stripped,
-            // including multi-MB image messages that trimming then
-            // threw away.
-            JSONArray history = new JSONArray();
+            // actually sent. trimmedHistoryRefs binds the char
+            // budget to the current model's contextLength (and
+            // strips older image base64 before sizing), so
+            // switching models re-binds compression at once.
             AiStore.Provider payloadProvider = currentProvider();
             boolean passReasoning = payloadProvider != null
                     && payloadProvider.passReasoning;
+            int sendableCount = 0;
             for (int i = 0; i < conv.messages.length(); i++) {
                 JSONObject msg = conv.messages.optJSONObject(i);
                 if (msg == null) continue;
-                String role = msg.optString("role", "");
-                if ("system".equals(role)
+                if ("system".equals(msg.optString("role", ""))
                         && contentStartsWith(msg, NOTE_PREFIX)) continue;
-                history.put(msg);
+                if (msg.optBoolean("_partial", false)
+                        && contentText(msg).trim().isEmpty()) continue;
+                sendableCount++;
             }
-            JSONArray trimmedRefs = AiStore.trimContext(history,
-                    store.contextKeepRecent() > 0 ? MAX_CONTEXT_CHARS
-                            : Integer.MAX_VALUE,
-                    store.contextKeepRecent());
+            JSONArray trimmedRefs = trimmedHistoryRefs();
             // Only the most recent image-bearing message keeps its
             // image payloads on the wire. Resending every historical
             // photo (10 large images = several MB base64) on every
@@ -9600,7 +11999,7 @@ public class AiActivity extends Activity {
             JSONArray trimmed = new JSONArray();
             for (int i = 0; i < trimmedRefs.length(); i++) {
                 JSONObject msg = trimmedRefs.optJSONObject(i);
-                if (msg == null) continue;
+                if (msg == null || msg.has("_auto_continue")) continue;
                 boolean needsCopy = msg.has("_partial")
                         || msg.has("_partial_tools")
                         || msg.has("_stopped")
@@ -9613,6 +12012,7 @@ public class AiActivity extends Activity {
                         || msg.has("turn_steps")
                         || msg.has("turn_elapsed_ms")
                         || msg.has("usage_estimated")
+                        || msg.has("_tool_ms")
                         || msg.has(AiClient.TOOL_IMAGE_MARKER)
                         || (!passReasoning && (msg.has("reasoning_content")
                                 || msg.has("reasoning")));
@@ -9676,17 +12076,25 @@ public class AiActivity extends Activity {
                             "reasoning_content", "reasoning"));
                 }
             }
-            if (trimmed == null) trimmed = history;
-            if (trimmed.length() < history.length()
-                    && !conv.id.equals(trimNotedConvId)) {
-                trimNotedConvId = conv.id;
+            String trimKey = conv.id + "|" + safe(conv.providerId)
+                    + "|" + currentModel() + "|"
+                    + currentContextCharBudget() + "|"
+                    + store.contextKeepRecent();
+            if (trimmed.length() < sendableCount
+                    && !trimKey.equals(trimNotedConvId)) {
+                trimNotedConvId = trimKey;
                 // Shown after the stream card exists; post so ordering is right.
                 scroll.post(() -> {
                     if (!isFinishing()) {
-                        addNote("上下文已压缩：发送保留最近 "
+                        addNote("上下文已压缩：按当前模型 "
+                                        + contextLabelText(
+                                                currentContextTokens())
+                                        + " 上下文"
                                         + (store.contextKeepRecent() > 0
-                                                ? store.contextKeepRecent() + " 条"
-                                                : "内容")
+                                                ? "保留最近 "
+                                                        + store.contextKeepRecent()
+                                                        + " 条"
+                                                : "封顶发送")
                                         + "，完整记录仍保存在本机",
                                 Ui.MUTED);
                     }
@@ -9786,7 +12194,7 @@ public class AiActivity extends Activity {
                 usageTarget.put("usage_estimated", turnUsageEstimated);
                 usageTarget.put("cached_tokens", turnCachedTokens);
                 usageTarget.put("context_tokens", turnContextTokens);
-                usageTarget.put("turn_steps", turnSteps);
+                usageTarget.put("turn_steps", Math.max(turnSteps, liveSteps));
                 usageTarget.put("turn_elapsed_ms", turnStartedAt > 0
                         ? System.currentTimeMillis() - turnStartedAt : 0);
             } catch (Exception ignored) {
@@ -9841,7 +12249,7 @@ public class AiActivity extends Activity {
                 msg.put("usage_estimated", turnUsageEstimated);
                 msg.put("cached_tokens", turnCachedTokens);
                 msg.put("context_tokens", turnContextTokens);
-                msg.put("turn_steps", turnSteps);
+                msg.put("turn_steps", Math.max(turnSteps, liveSteps));
                 msg.put("turn_elapsed_ms", turnStartedAt > 0
                         ? System.currentTimeMillis() - turnStartedAt : 0);
             }
@@ -9905,7 +12313,31 @@ public class AiActivity extends Activity {
 
     private void stopGeneration() {
         if (!busy && !generationBusy) return;
+        if (!generationBusy) {
+            // Only the pre-send web search is in flight: cancel
+            // it and stop. Falling through used to adopt the
+            // PREVIOUS turn's work snapshot (stale client) and
+            // duplicate its assistant/tool tail into history.
+            webSearchSeq++;
+            if (input != null && !pendingSearchQuery.isEmpty()
+                    && input.getText().toString().trim().isEmpty()) {
+                input.setText(pendingSearchQuery);
+                input.setSelection(input.getText().length());
+            }
+            if (pendingSearchAttachments != null
+                    && pendingAttachments.isEmpty()) {
+                pendingAttachments.addAll(pendingSearchAttachments);
+                renderPendingAttachments();
+            }
+            pendingSearchQuery = "";
+            pendingSearchAttachments = null;
+            busy = false;
+            updateSendButton();
+            return;
+        }
+        ensureActiveConv();
         stopStreamBlink();
+        McpClient.cancelAll();
         activeSendGen++;
         sendGen = activeSendGen;
         AiClient active = activeClient != null ? activeClient : client;
@@ -9928,7 +12360,7 @@ public class AiActivity extends Activity {
         // is gen-guarded away) and merged all text/thinking
         // into one blob: tools vanished, order scrambled.
         JSONArray snapshot = active == null ? null
-                : active.workSnapshot;
+                : active.snapshot();
         int[] adoptedLens = tailStreamLens(snapshot);
         boolean adoptedHistory = adoptedLens[0] > 0
                 || adoptedLens[1] > 0
@@ -10051,9 +12483,12 @@ public class AiActivity extends Activity {
             }
         }
         saveConv();
+        scheduleTerminalResave(conv == null ? activeConvId : conv.id);
         busy = false;
         generationBusy = false;
         activeClient = null;
+        client = null;
+        lastPayloadMsgStatic = null;
         selfCheckTurn = false;
         generationSelfCheck = false;
         SelfCheck.activeTurn = false;
@@ -10273,8 +12708,10 @@ public class AiActivity extends Activity {
                             + "会先退出上一个页面再跳，不叠栈；"
                             + "本轮执行完会自动退回"
                             + " AI 对话页，无需手动返回，也不要因此停下，"
-                            + "继续检查/执行即可；ui_tap/ui_input/ui_scroll 等"
-                            + "可在当前页实时操作，权限确认也在当前页弹窗。";
+                            + "继续检查/执行即可"
+                            + (BuildConfig.DEV_TOOLS
+                                    ? "；ui_tap/ui_input/ui_scroll 等可在当前页实时操作，权限确认也在当前页弹窗。"
+                                    : "。");
             String note = o.optString("note", "");
             o.put("note", note.isEmpty() ? auto : note + "；" + auto);
             o.put("autoReturnToChat", !backToChat);
@@ -10299,6 +12736,11 @@ public class AiActivity extends Activity {
                     + "\"message\":\"平常任务禁止自检：用户没有明确说自检，"
                     + "不要调用 self_check，继续完成用户当前任务。\"}";
         }
+        // Budget interception BEFORE execution: when the turn
+        // budget is spent, do not run side-effecting tools whose
+        // result could not be returned anyway.
+        String budgetStub = toolBudgetExhaustedStub(name);
+        if (budgetStub != null) return budgetStub;
         if (name != null && name.startsWith("mcp__")) {
             String[] parts = McpClient.splitToolName(name);
             if (parts == null || parts.length < 2) {
@@ -10308,7 +12750,7 @@ public class AiActivity extends Activity {
             List<AiStore.McpServer> servers = store.mcpServers();
             if (servers != null) {
                 for (AiStore.McpServer server : servers) {
-                    if (server != null && parts[0].equals(server.id)) {
+                    if (server != null && parts[0].equals(McpClient.serverShort(server.id))) {
                         target = server;
                         break;
                     }
@@ -10319,11 +12761,203 @@ public class AiActivity extends Activity {
                 throw new Exception("MCP 服务器「" + safe(target.name)
                         + "」已被用户关闭，未执行");
             }
-            String result = new McpClient(target).callTool(parts[1], args);
-            return result == null ? "" : result;
+            String denied = builtinTools.gateExternal(name,
+                    "服务器「" + safe(target.name) + "」工具 " + name
+                            + "，参数：" + String.valueOf(args));
+            if (denied != null) return denied;
+            String result = new McpClient(target).callTool(name, args);
+            return budgetToolResult(name, result == null ? "" : result);
         }
         String result = builtinTools.execute(name, args);
-        return trackNavigationResult(name, result == null ? "" : result);
+        return budgetToolResult(name,
+                trackNavigationResult(name, result == null ? "" : result));
+    }
+
+    /**
+     * Enforce the per-turn tool-result budget. AiClient appends
+     * every result to the work array and resends it each round,
+     * and MCP results arrive unbounded, so without this a single
+     * round of parallel calls could exceed the model window
+     * even when history was trimmed correctly. Model-visible
+     * length is counted with image base64 stripped (pixels ride
+     * as a multimodal message, not context chars) and image
+     * payloads themselves are never truncated. Truncation keeps
+     * the key fields (ok/error/message/path/counts) plus the
+     * head and tail of long values, and says what was omitted
+     * and how to narrow the next call instead of silently
+     * dropping the middle.
+     */
+    /** Non-null stub when this turn's tool budget is spent. */
+    private String toolBudgetExhaustedStub(String name) {
+        synchronized (toolBudgetLock) {
+            int turnCap = toolTurnBudgetChars > 0
+                    ? toolTurnBudgetChars : 192000;
+            if (turnCap - toolTurnCharsUsed >= 600) return null;
+            String stub = "{\"ok\":false,\"error\":\"tool_budget_exhausted\","
+                    + "\"message\":\"本轮工具结果总长已达上限（"
+                    + turnCap + " 字符），工具 "
+                    + safe(name).replace("\\", "").replace("\"", "")
+                    + " 未执行。请先根据已有结果汇报或总结，"
+                    + "确需更多数据时缩小范围后在下一轮再查。\"}";
+            toolTurnCharsUsed += stub.length();
+            return stub;
+        }
+    }
+
+    private String budgetToolResult(String name, String result) {
+        // Parallel tool calls race the shared counter otherwise.
+        synchronized (toolBudgetLock) {
+            return budgetToolResultLocked(name, result);
+        }
+    }
+
+    private String budgetToolResultLocked(String name, String result) {
+        if (result == null) return "";
+        int perCap = toolPerResultCapChars > 0
+                ? toolPerResultCapChars : 48000;
+        int turnCap = toolTurnBudgetChars > 0
+                ? toolTurnBudgetChars : 192000;
+        int remaining = Math.max(0, turnCap - toolTurnCharsUsed);
+        int allowance = Math.min(perCap, remaining);
+        String visible = AiClient.stripToolImageData(result);
+        if (visible.length() <= allowance) {
+            toolTurnCharsUsed += visible.length();
+            return result;
+        }
+        if (allowance < 600) {
+            // Turn budget spent: a short explicit stub beats a
+            // silently empty result the model would retry blind.
+            String stub = "{\"ok\":false,\"error\":\"tool_budget_exhausted\","
+                    + "\"message\":\"本轮工具结果总长已达上限（"
+                    + turnCap + " 字符），工具 "
+                    + safe(name).replace("\\", "").replace("\"", "")
+                    + " 的结果未回传。请先根据已有结果汇报或总结，"
+                    + "确需更多数据时缩小范围（offset/limit/搜索词）"
+                    + "后在下一轮再查。\"}";
+            toolTurnCharsUsed += stub.length();
+            return stub;
+        }
+        String shrunk = shrinkToolResult(result, allowance);
+        toolTurnCharsUsed += AiClient.stripToolImageData(shrunk).length();
+        return shrunk;
+    }
+
+    private String shrinkToolResult(String result, int allowance) {
+        String trimmed = result.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject root = new JSONObject(trimmed);
+                JSONObject out = new JSONObject();
+                String[] priority = {"ok", "error", "message", "code",
+                        "exitCode", "path", "name", "title", "truncated",
+                        "totalLines", "omittedLines", "total", "count",
+                        "note", "summary", "image", "images"};
+                java.util.Set<String> done = new java.util.HashSet<>();
+                for (String key : priority) {
+                    if (!root.has(key)) continue;
+                    done.add(key);
+                    Object v = root.opt(key);
+                    // Image payloads pass through verbatim.
+                    out.put(key, "image".equals(key)
+                            || "images".equals(key)
+                            ? v : shrinkToolValue(v, allowance / 4));
+                }
+                java.util.Iterator<String> keys = root.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    if (done.contains(key)) continue;
+                    out.put(key, shrinkToolValue(root.opt(key),
+                            Math.max(400, allowance / 3)));
+                }
+                out.put("_truncated_by_budget", true);
+                out.put("_original_chars",
+                        AiClient.stripToolImageData(result).length());
+                out.put("_note", "结果过长已按本轮工具预算截断："
+                        + "关键字段与长文本首尾已保留，中间省略。"
+                        + "需要完整内容时缩小范围分段读取。");
+                String text = out.toString();
+                if (AiClient.stripToolImageData(text).length()
+                        <= allowance) return text;
+                // Still too big (many medium fields): fall through
+                // to head+tail on the priority-first serialization,
+                // which keeps ok/error at the front. Image payloads
+                // must survive, so only do this without images.
+                if (AiClient.parseToolImages(result).isEmpty()) {
+                    return headTail(text, allowance);
+                }
+                // Visible text still over allowance: drop image
+                // payloads rather than sending an over-budget pack.
+                out.remove("image");
+                out.remove("images");
+                out.put("_images_dropped_by_budget", true);
+                text = out.toString();
+                if (AiClient.stripToolImageData(text).length()
+                        <= allowance) return text;
+                return headTail(text, allowance);
+            } catch (Exception ignored) {
+            }
+        }
+        return headTail(result, allowance);
+    }
+
+    private Object shrinkToolValue(Object value, int cap) {
+        if (value instanceof String) {
+            String text = (String) value;
+            return text.length() <= cap ? text : headTail(text, cap);
+        }
+        if (value instanceof JSONArray) {
+            JSONArray in = (JSONArray) value;
+            if (in.length() <= 20) {
+                JSONArray out = new JSONArray();
+                for (int i = 0; i < in.length(); i++) {
+                    out.put(shrinkToolValue(in.opt(i),
+                            Math.max(200, cap / 4)));
+                }
+                return out;
+            }
+            JSONArray out = new JSONArray();
+            for (int i = 0; i < 20; i++) {
+                out.put(shrinkToolValue(in.opt(i),
+                        Math.max(200, cap / 4)));
+            }
+            out.put("…（共 " + in.length() + " 项，仅保留前 20 项，"
+                    + "请缩小范围分段读取）");
+            return out;
+        }
+        if (value instanceof JSONObject) {
+            JSONObject in = (JSONObject) value;
+            // Nested image objects keep their base64 verbatim.
+            if (in.has("base64")) return in;
+            JSONObject out = new JSONObject();
+            try {
+                java.util.Iterator<String> keys = in.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    out.put(key, shrinkToolValue(in.opt(key),
+                            Math.max(200, cap / 2)));
+                }
+            } catch (Exception ignored) {
+                return value;
+            }
+            return out;
+        }
+        return value;
+    }
+
+    /** Head+tail truncation: start and end both carry meaning
+     *  (headers/errors up front, totals/exit state at the end). */
+    private static String headTail(String text, int allowance) {
+        if (text == null || text.length() <= allowance) {
+            return text == null ? "" : text;
+        }
+        String marker = "\n…（已截断：原文 " + text.length()
+                + " 字符，中间省略，保留首尾；"
+                + "需要完整内容时缩小范围分段读取）…\n";
+        int keep = Math.max(0, allowance - marker.length());
+        int head = keep * 2 / 3;
+        int tail = keep - head;
+        return text.substring(0, head) + marker
+                + text.substring(text.length() - tail);
     }
 
     /**
@@ -10388,7 +13022,7 @@ public class AiActivity extends Activity {
             LinearLayout content = Ui.col(this);
             if (path != null && !path.isEmpty()) {
                 TextView pathView = Ui.text(this, path, 13, Ui.MUTED, false);
-                pathView.setTypeface(Typeface.MONOSPACE);
+                pathView.setTypeface(Ui.typeface(this, true, false));
                 pathView.setSingleLine(true);
                 pathView.setEllipsize(TextUtils.TruncateAt.START);
                 content.addView(pathView);
@@ -10396,7 +13030,7 @@ public class AiActivity extends Activity {
             String shown = diff != null && !diff.trim().isEmpty() ? diff
                     : (newContent == null ? "" : newContent);
             TextView diffView = Ui.text(this, "", 12.5f, Ui.TEXT, false);
-            diffView.setTypeface(Typeface.MONOSPACE);
+            diffView.setTypeface(Ui.typeface(this, true, false));
             diffView.setText(colorDiff(shown));
             diffView.setTextIsSelectable(true);
             diffView.setLineSpacing(0, 1.3f);
@@ -10493,7 +13127,7 @@ public class AiActivity extends Activity {
             LinearLayout content = Ui.col(this);
             TextView detailView = Ui.text(this,
                     detail == null ? "" : detail, 13.5f, Ui.TEXT, false);
-            detailView.setTypeface(Typeface.MONOSPACE);
+            detailView.setTypeface(Ui.typeface(this, true, false));
             detailView.setTextIsSelectable(true);
             detailView.setLineSpacing(0, 1.4f);
             detailView.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
@@ -10562,7 +13196,9 @@ public class AiActivity extends Activity {
             return confirmAction(gen, tool + "_chat", title, detail);
         }
         CountDownLatch latch = new CountDownLatch(1);
+        pendingEditLatch = latch;
         AtomicBoolean approved = new AtomicBoolean(false);
+        final Dialog[] dialogRef = new Dialog[1];
         String category = BuiltinTools.categoryOf(tool);
         String categoryLabel = AiStore.categoryLabel(category);
         current.runOnUiThread(() -> {
@@ -10588,13 +13224,25 @@ public class AiActivity extends Activity {
                             }});
             dialog.setCancelable(false);
             dialog.setCanceledOnTouchOutside(false);
+            dialogRef[0] = dialog;
+            if (gen != activeSendGen) {
+                dialog.dismiss();
+                latch.countDown();
+            }
         });
         try {
-            return latch.await(5, TimeUnit.MINUTES) && approved.get()
-                    && gen == activeSendGen;
+            boolean decided = latch.await(5, TimeUnit.MINUTES);
+            if (dialogRef[0] != null) {
+                current.runOnUiThread(() -> {
+                    if (dialogRef[0].isShowing()) dialogRef[0].dismiss();
+                });
+            }
+            return decided && approved.get() && gen == activeSendGen;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
+        } finally {
+            if (pendingEditLatch == latch) pendingEditLatch = null;
         }
     }
 

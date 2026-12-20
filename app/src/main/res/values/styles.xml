@@ -10,6 +10,16 @@
         <item name="android:fontFamily">sans</item>
         <item name="android:windowAnimationStyle">@style/AnimYuPy</item>
     </style>
+    <style name="Theme.YuPy.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F7F7F5</item>
+        <item name="android:statusBarColor">#F7F7F5</item>
+        <item name="android:navigationBarColor">#F7F7F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">#A18B4E</item>
+        <item name="android:textColorHighlight">#4DA18B4E</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowAnimationStyle">@style/AnimYuPy</item>
+    </style>
     <style name="Theme.YuPy.Dark" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#171815</item>
         <item name="android:statusBarColor">#171815</item>
@@ -27,6 +37,11 @@
         <item name="android:activityCloseExitAnimation">@anim/exit_back</item>
     </style>
     <style name="Theme.YuPy.Sheet" parent="@style/Theme.YuPy">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@style/AnimSheet</item>
+    </style>
+    <style name="Theme.YuPy.Sheet.Dark" parent="@style/Theme.YuPy.Dark">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowAnimationStyle">@style/AnimSheet</item>

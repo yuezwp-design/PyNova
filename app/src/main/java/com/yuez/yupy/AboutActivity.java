@@ -42,8 +42,10 @@ public class AboutActivity extends Activity {
                 "PyNova 是一个能在手机上写和运行 Python 的 App：带语法高亮和代码补全的编辑器、"
                         + "可交互的解释器、控制台、终端、多文件项目，还能安装纯 Python 包。"
                         + "你的代码在独立进程里运行，死循环也能用停止按钮停掉，不会拖死 App。");
-        View support = section(R.drawable.ic_info, "支持范围",
-                "仅支持 64 位 ARM 设备（arm64-v8a），Python 3.12。已预置 27 个包（含依赖）："
+        View support = section(R.drawable.ic_check, "支持范围",
+                ("armeabi-v7a".equals(BuildConfig.APP_ABI)
+                        ? "32 位兼容版（armeabi-v7a），Python 3.11；GitHub 原生库包为 64 位版，本版不可用，纯 Python 包可正常安装。已预置 27 个包（含依赖）："
+                        : "64 位版（arm64-v8a），Python 3.12，另有 32 位兼容版可选。已预置 27 个包（含依赖）：")
                         + "requests、tqdm、colorama、numpy、pillow、matplotlib、flask、markupsafe 等，"
                         + "完整清单在 Pip 页「内置库」里看；其他原生包需要打包时预置，"
                         + "不能运行时 pip 安装，纯 Python 包可用 Pip 从清华源/官方源安装。");
@@ -126,7 +128,7 @@ public class AboutActivity extends Activity {
         lp.topMargin = Ui.dp(this, 12);
         hero.addView(logo, lp);
 
-        TextView sub = Ui.text(this, "Python 3.12 解释器 · 代码编辑器", 13, Ui.MUTED, false);
+        TextView sub = Ui.text(this, "Python " + BuildConfig.PY_VERSION + " 解释器 · 代码编辑器", 13, Ui.MUTED, false);
         sub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -216,7 +218,7 @@ public class AboutActivity extends Activity {
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(8000);
                     try (java.io.InputStream in = conn.getInputStream()) {
-                        byte[] bytes = Io.readAll(in);
+                        byte[] bytes = Io.readAll(in, 2L * 1024 * 1024);
                         try (java.io.FileOutputStream fos =
                                 new java.io.FileOutputStream(cache)) {
                             fos.write(bytes);

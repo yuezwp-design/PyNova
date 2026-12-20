@@ -1814,6 +1814,11 @@ public final class Analyzer {
                 Matcher lm = lambdaPat.matcher(st.text);
                 while (lm.find()) addParams(ctx, lm.group(1));
             }
+            for (Bind b : stmtBindings(st)) {
+                if (!b.kind.equals("del") && !b.kind.equals("decl")) {
+                    ctx.defined.add(b.name);
+                }
+            }
             Matcher fm = st.text.contains("for")
                     ? forPat.matcher(st.text) : null;
             while (fm != null && fm.find()) {
@@ -1838,7 +1843,9 @@ public final class Analyzer {
             }
             if (!st.header && st.text.contains(":")) {
                 Matcher an = annotatedPat.matcher(st.text);
-                if (an.find()) ctx.defined.add(an.group(1));
+                if (an.find() && st.text.indexOf('=', an.end()) >= 0) {
+                    ctx.defined.add(an.group(1));
+                }
             }
             Matcher cs = t.startsWith("case")
                     ? casePat.matcher(st.text) : null;
@@ -2592,79 +2599,531 @@ public final class Analyzer {
         }
     }
 
-    private static void checkUndefinedNames(Ctx ctx) {
-        if (ctx.starImport || ctx.dynamicNames) return;
-        Set<Integer> importLines = new HashSet<>();
-        for (ImportInfo info : ctx.imports) {
-            for (int ln = info.stmtStartLine; ln <= info.stmtEndLine; ln++) {
-                importLines.add(ln);
-            }
-        }
-        // Also skip star-import lines, which produce no ImportInfo.
-        for (Stmt st : ctx.stmts) {
-            if (st.trimmed.startsWith("import ")
-                    || st.trimmed.startsWith("from ")) {
-                for (int ln = st.startLine; ln <= st.endLine; ln++) {
-                    importLines.add(ln);
-                }
-            }
-        }
-        // Bracket depth carried across lines: a keyword argument
-        // on a continuation line of a multi-line call
-        // (write_text(...,\n encoding="utf-8")) is at depth > 0
-        // even though its own line opens no bracket. The old
-        // per-line depth reported encoding as undefined.
-        int[] depthBeforeLine = new int[ctx.maskedLines.length];
-        int runningDepth = 0;
-        for (int i = 0; i < ctx.maskedLines.length; i++) {
-            depthBeforeLine[i] = runningDepth;
-            String ml = ctx.maskedLines[i];
-            for (int j = 0; j < ml.length(); j++) {
-                char c = ml.charAt(j);
-                if (c == '(' || c == '[' || c == '{') runningDepth++;
-                else if (c == ')' || c == ']' || c == '}') runningDepth--;
-            }
-            if (runningDepth < 0) runningDepth = 0;
-        }
-        int count = 0;
-        for (int i = 0; i < ctx.maskedLines.length && count < 50; i++) {
-            if (importLines.contains(i)) continue;
-            String line = ctx.maskedLines[i];
-            Matcher m = identPatternFor(line).matcher(line);
-            while (m.find() && count < 50) {
-                String name = m.group();
-                if (KEYWORDS.contains(name) || BUILTINS.contains(name)
-                        || ctx.defined.contains(name)) continue;
-                // Identifier glued to a digit is part of a number
-                // literal: 1e18 -> e18, 0xFF -> xFF, 1_000, 3j.
-                if (m.start() > 0
-                        && Character.isDigit(line.charAt(m.start() - 1))) {
-                    continue;
-                }
-                if (precededByDot(line, m.start())) continue;
-                int k = m.end();
-                while (k < line.length() && line.charAt(k) == ' ') k++;
-                // Keyword argument name in a call: f(name=1)
-                if (k < line.length() && line.charAt(k) == '='
-                        && (k + 1 >= line.length() || line.charAt(k + 1) != '=')
-                        && depthBeforeLine[i]
-                                + depthAt(line, m.start()) > 0) continue;
-                // Annotation-only declaration target handled as defined;
-                // a name right after def/class is the definition itself.
-                String before = line.substring(0, m.start()).trim();
-                if (before.endsWith("def") || before.endsWith("class")
-                        || before.endsWith("async def")) continue;
-                count++;
-                String similar = similarName(ctx, name);
-                ctx.add(i + 1, m.start() + 1, m.end() + 1,
-                        ERROR, "undefined-name",
-                        "未定义的名称：" + name,
-                        similar != null
-                                ? "是不是想写 " + similar + "？检查拼写"
-                                : "检查拼写，或先定义 / 导入 " + name);
-            }
+    // ---------------- scope-aware undefined names ----------------
+
+    private static final class Bind {
+        final String name; final int start; final int end;
+        final String kind; // bind, inline, aug, del, decl, param
+        Bind(String n, int s, int e, String k) {
+            name = n; start = s; end = e; kind = k;
         }
     }
+
+    private static final class Scope {
+        final String kind; final int indent; final Scope parent;
+        final Set<String> boundNow = new HashSet<>();
+        final Set<String> allBound = new HashSet<>();
+        final Set<String> deletedNow = new HashSet<>();
+        final Set<String> globals = new HashSet<>();
+        final Set<String> nonlocals = new HashSet<>();
+        Scope(String k, int i, Scope p) { kind = k; indent = i; parent = p; }
+        Scope module() {
+            Scope s = this;
+            while (s.parent != null) s = s.parent;
+            return s;
+        }
+    }
+
+    private static void addTargetBinds(List<Bind> out, String seg,
+                                       int offset, String kind) {
+        int depth = 0;
+        int limit = seg.length();
+        for (int i = 0; i < seg.length(); i++) {
+            char c = seg.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (c == ':' && depth == 0) { limit = i; break; }
+        }
+        Matcher id = IDENT.matcher(seg.substring(0, limit));
+        while (id.find()) {
+            String name = id.group();
+            if (KEYWORDS.contains(name)) continue;
+            int b = id.start() - 1;
+            while (b >= 0 && (seg.charAt(b) == ' ' || seg.charAt(b) == '\t')) b--;
+            if (b >= 0) {
+                char pc = seg.charAt(b);
+                if (pc != ',' && pc != '(' && pc != '[' && pc != '*'
+                        && pc != ';' && pc != '\n' && pc != '=') continue;
+            }
+            int k = id.end();
+            while (k < limit && seg.charAt(k) == ' ') k++;
+            if (k < limit) {
+                char nc = seg.charAt(k);
+                if (nc == '.' || nc == '(' || nc == '[') continue;
+            }
+            out.add(new Bind(name, offset + id.start(),
+                    offset + id.end(), kind));
+        }
+    }
+
+    private static int topLevelWord(String text, String word, int from) {
+        int depth = 0;
+        for (int i = from; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (depth == 0 && text.startsWith(word, i)
+                    && (i == 0 || !isIdentChar(text.charAt(i - 1)))
+                    && (i + word.length() >= text.length()
+                        || !isIdentChar(text.charAt(i + word.length())))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isIdentChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
+
+    private static List<Bind> stmtBindings(Stmt st) {
+        List<Bind> out = new ArrayList<>();
+        String t = st.text;
+        String trimmed = st.trimmed;
+        if (trimmed.startsWith("import ") || trimmed.startsWith("from ")) {
+            // Bound names: alias after as, else first dotted component.
+            String rest = trimmed.substring(trimmed.indexOf("import") + 6);
+            int base = t.indexOf(rest);
+            for (String part : splitTopLevel(rest)) {
+                String p = part.trim().replace("(", "").replace(")", "");
+                if (p.isEmpty() || p.equals("*")) continue;
+                Matcher am = IMPORT_AS.matcher(p);
+                String bound = am.find() ? am.group(2)
+                        : p.split("\\.")[0].trim();
+                if (!IDENT_FULL.matcher(bound).matches()) continue;
+                int at = t.lastIndexOf(bound);
+                out.add(new Bind(bound, Math.max(0, at),
+                        Math.max(0, at) + bound.length(), "bind"));
+            }
+            return out;
+        }
+        if (trimmed.startsWith("global ") || trimmed.startsWith("nonlocal ")) {
+            Matcher id = IDENT.matcher(t);
+            boolean first = true;
+            while (id.find()) {
+                if (first) { first = false; continue; }
+                out.add(new Bind(id.group(), id.start(), id.end(), "decl"));
+            }
+            return out;
+        }
+        Matcher dm = DEF_HEAD.matcher(t);
+        if (dm.find()) {
+            out.add(new Bind(dm.group(2), dm.start(2), dm.end(2), "bind"));
+        }
+        Matcher cm = CLASS_HEAD.matcher(t);
+        if (cm.find()) {
+            out.add(new Bind(cm.group(2), cm.start(2), cm.end(2), "bind"));
+        }
+        // PEP 695 type alias: type Vector = list[float]
+        // type Pair[T] = tuple[T, T]  (type is a soft keyword;
+        // only this shape binds, type(x) stays the builtin call)
+        Matcher tam = Pattern.compile(
+                "^\\s*type\\s+(" + IDENT_SRC + ")\\s*(?:\\[([^\\]]+)\\])?\\s*=(?!=)")
+                .matcher(t);
+        if (tam.find()) {
+            out.add(new Bind(tam.group(1), tam.start(1), tam.end(1),
+                    "bind"));
+            if (tam.group(2) != null) {
+                Matcher idm = IDENT.matcher(tam.group(2));
+                while (idm.find()) {
+                    if (!KEYWORDS.contains(idm.group())) {
+                        out.add(new Bind(idm.group(),
+                                tam.start(2) + idm.start(),
+                                tam.start(2) + idm.end(), "generic"));
+                    }
+                }
+            }
+        }
+        // PEP 695 generic params on def/class: def first[T](...)
+        Matcher gen = GENERIC_HEAD.matcher(t);
+        if (gen.find()) {
+            Matcher idm = IDENT.matcher(gen.group(1));
+            while (idm.find()) {
+                if (!KEYWORDS.contains(idm.group())) {
+                    out.add(new Bind(idm.group(),
+                            gen.start(1) + idm.start(),
+                            gen.start(1) + idm.end(), "generic"));
+                }
+            }
+        }
+        // for / comprehension targets (nested tuple/list/starred)
+        Matcher fm = Pattern.compile("\\bfor\\s+").matcher(t);
+        while (fm.find()) {
+            int inAt = topLevelWord(t, "in", fm.end());
+            if (inAt < 0) continue;
+            boolean comp = depthAt(t, fm.start()) > 0;
+            addTargetBinds(out, t.substring(fm.end(), inAt), fm.end(),
+                    comp ? "comp" : "for");
+        }
+        // with/except/import as targets, incl. with x as (a, b)
+        Matcher am = Pattern.compile("\\bas\\s+").matcher(t);
+        while (am.find()) {
+            int s = am.end();
+            if (s < t.length() && t.charAt(s) == '(') {
+                int e = s + 1 + bracketBody(t, s).length();
+                addTargetBinds(out, t.substring(s, Math.min(t.length(), e + 1)),
+                        s, "withas");
+            } else {
+                Matcher id = IDENT.matcher(t.substring(s));
+                if (id.find() && id.start() == 0) {
+                    out.add(new Bind(id.group(), s, s + id.end(), "withas"));
+                }
+            }
+        }
+        // walrus
+        Matcher wm = WALRUS_PAT.matcher(t);
+        while (wm.find()) {
+            out.add(new Bind(wm.group(1), wm.start(1), wm.end(1), "walrus"));
+        }
+        // lambda params inline
+        Matcher lm = LAMBDA_PAT.matcher(t);
+        while (lm.find()) {
+            for (String part : splitTopLevel(lm.group(1))) {
+                String p = STAR_PREFIX.matcher(part.trim()).replaceFirst("");
+                Matcher id = IDENT.matcher(p);
+                if (id.find() && id.start() == 0) {
+                    int at = t.indexOf(id.group(), lm.start());
+                    out.add(new Bind(id.group(), Math.max(0, at),
+                            Math.max(0, at) + id.end(), "inline"));
+                }
+            }
+        }
+        // del targets
+        if (trimmed.startsWith("del ")) {
+            int base = t.indexOf("del") + 3;
+            addTargetBinds(out, t.substring(base), base, "del");
+            return out;
+        }
+        // match captures
+        if (trimmed.startsWith("case ")) {
+            int colon = topLevelColon(t);
+            String pat = colon > 0 ? t.substring(0, colon) : t;
+            Matcher idm = IDENT.matcher(pat);
+            while (idm.find()) {
+                String nm = idm.group();
+                if (KEYWORDS.contains(nm) || nm.equals("case")) continue;
+                int k = idm.end();
+                while (k < pat.length() && pat.charAt(k) == ' ') k++;
+                if (k < pat.length() && (pat.charAt(k) == '('
+                        || pat.charAt(k) == '.' || pat.charAt(k) == '=')) continue;
+                if (Character.isUpperCase(nm.charAt(0))) continue;
+                out.add(new Bind(nm, idm.start(), idm.end(), "bind"));
+            }
+            return out;
+        }
+        // augmented assignment target: use + bind
+        Matcher aug = Pattern.compile(
+                "^\\s*(" + IDENT_SRC + ")\\s*(?:\\+|-|\\*\\*|\\*|//|/|%|@|&|\\||\\^|<<|>>)=",
+                Pattern.MULTILINE).matcher(t);
+        while (aug.find()) {
+            out.add(new Bind(aug.group(1), aug.start(1), aug.end(1), "aug"));
+        }
+        // assignment / annassign-with-value targets
+        List<Integer> eqs = new ArrayList<>();
+        int depth = 0;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
+            else if (c == '=' && depth == 0) {
+                char prev = i > 0 ? t.charAt(i - 1) : 0;
+                char next = i + 1 < t.length() ? t.charAt(i + 1) : 0;
+                if (next == '=' || prev == '=' || prev == '!'
+                        || prev == '<' || prev == '>' || prev == ':'
+                        || prev == '+' || prev == '-' || prev == '*'
+                        || prev == '/' || prev == '%' || prev == '&'
+                        || prev == '|' || prev == '^' || prev == '@') continue;
+                eqs.add(i);
+            }
+        }
+        int segStart = 0;
+        for (int eq : eqs) {
+            String seg = t.substring(segStart, eq);
+            // Skip def/class header segments (defaults are not targets)
+            String segTrim = seg.trim();
+            if (!segTrim.startsWith("def ") && !segTrim.startsWith("async ")
+                    && !segTrim.startsWith("class ")) {
+                addTargetBinds(out, seg, segStart, "bind");
+            }
+            segStart = eq + 1;
+        }
+        return out;
+    }
+
+    private static List<Bind> paramBinds(Stmt st) {
+        List<Bind> out = new ArrayList<>();
+        Matcher dm = DEF_HEAD.matcher(st.text);
+        if (!dm.find()) return out;
+        int open = st.text.indexOf('(', dm.start());
+        if (open < 0) return out;
+        String params = bracketBody(st.text, open);
+        int base = open + 1;
+        int searchFrom = 0;
+        for (String part : splitTopLevel(params)) {
+            String p = part.trim();
+            int partAt = params.indexOf(part, searchFrom);
+            searchFrom = Math.max(searchFrom, partAt + part.length());
+            if (p.isEmpty() || p.equals("/") || p.equals("*")) continue;
+            String q = STAR_PREFIX.matcher(p).replaceFirst("");
+            Matcher id = IDENT.matcher(q);
+            if (id.find() && id.start() == 0) {
+                int at = params.indexOf(id.group(),
+                        Math.max(0, partAt));
+                out.add(new Bind(id.group(), base + Math.max(0, at),
+                        base + Math.max(0, at) + id.end(), "param"));
+            }
+        }
+        return out;
+    }
+
+    private static boolean resolves(Scope scope, String name,
+                                    Set<String> inline, boolean headerStmt) {
+        if (BUILTINS.contains(name) || inline.contains(name)) return true;
+        if (scope.kind.equals("function")) {
+            if (scope.globals.contains(name)) {
+                Scope mod = scope.module();
+                return mod.allBound.contains(name)
+                        && !mod.deletedNow.contains(name);
+            }
+            if (scope.nonlocals.contains(name)) {
+                for (Scope s = scope.parent; s != null; s = s.parent) {
+                    if (s.kind.equals("function")
+                            && s.allBound.contains(name)
+                            && !s.deletedNow.contains(name)) return true;
+                }
+                return false;
+            }
+            if (scope.allBound.contains(name)) {
+                return scope.boundNow.contains(name);
+            }
+        }
+        if (scope.boundNow.contains(name)) return true;
+        if (scope.kind.equals("module")) return false;
+        for (Scope s = scope.parent; s != null; s = s.parent) {
+            if (s.kind.equals("class")) {
+                // Class locals are invisible inside methods/nested
+                // scopes; only a def/class header written directly
+                // in the class body (defaults/bases) can see them.
+                if (headerStmt && s == scope.parent
+                        && s.boundNow.contains(name)) return true;
+                continue;
+            }
+            if (s.kind.equals("function")) {
+                if (s.allBound.contains(name)
+                        && !s.deletedNow.contains(name)) return true;
+                continue;
+            }
+            // module: functions/classes see module names bound
+            // anywhere (call happens after module load).
+            return s.allBound.contains(name)
+                    && !s.deletedNow.contains(name);
+        }
+        return false;
+    }
+
+    private static void checkUndefinedNames(Ctx ctx) {
+        if (ctx.starImport || ctx.dynamicNames) return;
+        // Assign scopes + precollect allBound per scope.
+        Scope module = new Scope("module", -1, null);
+        List<Scope> stack = new ArrayList<>();
+        stack.add(module);
+        Map<Stmt, Scope> stmtScope = new HashMap<>();
+        Map<Stmt, Scope> childScope = new HashMap<>();
+        for (Stmt st : ctx.stmts) {
+            while (stack.size() > 1
+                    && stack.get(stack.size() - 1).indent >= st.indent) {
+                stack.remove(stack.size() - 1);
+            }
+            Scope cur = stack.get(stack.size() - 1);
+            stmtScope.put(st, cur);
+            boolean isDef = st.headWord.equals("def")
+                    || st.headWord.equals("async def");
+            boolean isClass = st.headWord.equals("class");
+            if (isDef || isClass) {
+                Scope child = new Scope(isDef ? "function" : "class",
+                        st.indent, cur);
+                childScope.put(st, child);
+                if (isDef) {
+                    for (Bind b : paramBinds(st)) {
+                        child.allBound.add(b.name);
+                        child.boundNow.add(b.name);
+                    }
+                }
+                if (st.expectsBlock) stack.add(child);
+            }
+        }
+        for (Stmt st : ctx.stmts) {
+            Scope cur = stmtScope.get(st);
+            if (st.trimmed.startsWith("global ")) {
+                for (Bind b : stmtBindings(st)) cur.globals.add(b.name);
+                continue;
+            }
+            if (st.trimmed.startsWith("nonlocal ")) {
+                for (Bind b : stmtBindings(st)) cur.nonlocals.add(b.name);
+                continue;
+            }
+            for (Bind b : stmtBindings(st)) {
+                if (b.kind.equals("inline") || b.kind.equals("comp")
+                        || b.kind.equals("decl")) continue;
+                cur.allBound.add(b.name);
+            }
+        }
+        // Sequential pass.
+        stack.clear();
+        stack.add(module);
+        int count = 0;
+        List<Object[]> pendingDeletes = new ArrayList<>();
+        for (Stmt st : ctx.stmts) {
+            while (stack.size() > 1
+                    && stack.get(stack.size() - 1).indent >= st.indent) {
+                stack.remove(stack.size() - 1);
+            }
+            Scope cur = stmtScope.get(st);
+            // except-as names die at the end of the except block.
+            for (int i = pendingDeletes.size() - 1; i >= 0; i--) {
+                Object[] pd = pendingDeletes.get(i);
+                if (st.indent <= (Integer) pd[1]
+                        && !st.headWord.equals("except")) {
+                    ((Scope) pd[2]).boundNow.remove((String) pd[0]);
+                    pendingDeletes.remove(i);
+                }
+            }
+            List<Bind> binds = stmtBindings(st);
+            Set<String> inline = new HashSet<>();
+            Set<String> bindSpans = new HashSet<>();
+            int colonAt = topLevelColon(st.text);
+            for (Bind b : binds) {
+                if (b.kind.equals("inline") || b.kind.equals("comp")
+                        || b.kind.equals("walrus")
+                        || b.kind.equals("generic")) inline.add(b.name);
+                if (!b.kind.equals("aug") && !b.kind.equals("del")) {
+                    bindSpans.add(b.start + ":" + b.end);
+                }
+            }
+            // Param binding spans in def header are not uses;
+            // defaults/annotations after them still are.
+            for (Bind b : paramBinds(st)) {
+                bindSpans.add(b.start + ":" + b.end);
+            }
+            boolean headerStmt = childScope.containsKey(st);
+            boolean skipStmt = st.trimmed.startsWith("import ")
+                    || st.trimmed.startsWith("from ")
+                    || st.trimmed.startsWith("global ")
+                    || st.trimmed.startsWith("nonlocal ");
+            if (!skipStmt && count < 50) {
+                String t = st.text;
+                Matcher m = identPatternFor(t).matcher(t);
+                Set<String> reportedHere = new HashSet<>();
+                while (m.find() && count < 50) {
+                    String name = m.group();
+                    if (KEYWORDS.contains(name) || BUILTINS.contains(name)) continue;
+                    if (bindSpans.contains(m.start() + ":" + m.end())) continue;
+                    if (m.start() > 0
+                            && Character.isDigit(t.charAt(m.start() - 1))) continue;
+                    if (precededByDot(t, m.start())) continue;
+                    int k = m.end();
+                    while (k < t.length() && t.charAt(k) == ' ') k++;
+                    if (k < t.length() && t.charAt(k) == '='
+                            && (k + 1 >= t.length() || t.charAt(k + 1) != '=')
+                            && depthAt(t, m.start()) > 0) continue;
+                    // Annotation-only target x: int is a declaration.
+                    if (k < t.length() && t.charAt(k) == ':'
+                            && depthAt(t, m.start()) == 0
+                            && !st.header
+                            && t.substring(0, m.start()).trim().isEmpty()) continue;
+                    Set<String> effInline = inline;
+                    if (colonAt >= 0 && m.start() > colonAt) {
+                        effInline = new HashSet<>(inline);
+                        for (Bind b : binds) {
+                            if (b.kind.equals("for") || b.kind.equals("withas")) {
+                                effInline.add(b.name);
+                            }
+                        }
+                        for (Bind b : paramBinds(st)) effInline.add(b.name);
+                    }
+                    // Comprehension target does not cover its own
+                    // outermost iterable: [x for x in x] needs outer x.
+                    if (inline.contains(name)) {
+                        Matcher cf = Pattern.compile("\\bfor\\s+").matcher(t);
+                        while (cf.find()) {
+                            if (depthAt(t, cf.start()) == 0) continue;
+                            int inAt = topLevelWord(t, "in", cf.end());
+                            if (inAt < 0) continue;
+                            int end = t.length();
+                            int baseD = depthAt(t, cf.start());
+                            int d = baseD;
+                            for (int i = inAt + 2; i < t.length(); i++) {
+                                char c = t.charAt(i);
+                                if (c == '(' || c == '[' || c == '{') d++;
+                                else if (c == ')' || c == ']' || c == '}') {
+                                    d--;
+                                    if (d < baseD) { end = i; break; }
+                                } else if (d == baseD
+                                        && (t.startsWith(" if ", i)
+                                            || t.startsWith(" for ", i))) {
+                                    end = i; break;
+                                }
+                            }
+                            if (m.start() > inAt && m.start() < end) {
+                                effInline = new HashSet<>(effInline);
+                                effInline.remove(name);
+                            }
+                            break;
+                        }
+                    }
+                    if (resolves(cur, name, effInline, headerStmt)) continue;
+                    int line0 = st.startLine;
+                    int col0 = m.start();
+                    // Map stmt offset to line/col.
+                    int upto = Math.min(m.start(), t.length());
+                    for (int i = 0; i < upto; i++) {
+                        if (t.charAt(i) == '\n') {
+                            line0++;
+                            col0 = m.start() - i - 1;
+                        }
+                    }
+                    String key = line0 + ":" + name;
+                    if (!reportedHere.add(key)) continue;
+                    count++;
+                    String similar = similarName(ctx, name);
+                    ctx.add(line0 + 1, col0 + 1, col0 + name.length() + 1,
+                            ERROR, "undefined-name",
+                            "未定义的名称：" + name,
+                            similar != null
+                                    ? "是不是想写 " + similar + "？检查拼写"
+                                    : "检查拼写，或先定义 / 导入 " + name);
+                }
+            }
+            // Apply bindings after checking uses in this statement.
+            for (Bind b : binds) {
+                if (b.kind.equals("inline") || b.kind.equals("comp")
+                        || b.kind.equals("decl")) continue;
+                if (b.kind.equals("del")) {
+                    cur.boundNow.remove(b.name);
+                    cur.deletedNow.add(b.name);
+                    continue;
+                }
+                Scope target = cur;
+                if (cur.kind.equals("function")
+                        && cur.globals.contains(b.name)) {
+                    target = cur.module();
+                } else if (cur.kind.equals("function")
+                        && cur.nonlocals.contains(b.name)) {
+                    for (Scope s = cur.parent; s != null; s = s.parent) {
+                        if (s.kind.equals("function")) { target = s; break; }
+                    }
+                }
+                target.boundNow.add(b.name);
+                target.deletedNow.remove(b.name);
+                if (st.headWord.equals("except")) {
+                    pendingDeletes.add(new Object[]{b.name, st.indent, target});
+                }
+            }
+            Scope child = childScope.get(st);
+            if (child != null && st.expectsBlock) stack.add(child);
+        }
+    }
+
 
     private static String similarName(Ctx ctx, String name) {
         String best = null;
@@ -2674,6 +3133,7 @@ public final class Analyzer {
         for (String cand : pool) {
             if (Math.abs(cand.length() - name.length()) > 2) continue;
             int d = editDistance(name, cand);
+            if (name.length() <= 2 && (cand.length() < 3 || d > 1)) continue;
             if (d < bestDist) {
                 bestDist = d;
                 best = cand;
@@ -2700,17 +3160,27 @@ public final class Analyzer {
 
     // ---------------- navigation: definition / assignment / name ----------------
 
+    // Java \b/\w are ASCII-only by default, so \b(中文名)\b never
+    // matches; use Unicode identifier boundaries instead.
+    private static final String IDENT_CHARS =
+            "\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}\\p{Pc}_";
+    private static final String IDENT_START =
+            "(?<![" + IDENT_CHARS + "])";
+    private static final String IDENT_END =
+            "(?![" + IDENT_CHARS + "])";
+
     /** Definition position (def/class first, then import, then assignment). */
     public static Pos findDefinitionPos(String source, String name) {
         if (source == null || name == null || name.isEmpty()) return null;
         String q = Pattern.quote(name);
         Pattern[] pats = {
-                Pattern.compile("^\\s*(?:async\\s+)?def\\s+(" + q + ")\\b"),
-                Pattern.compile("^\\s*class\\s+(" + q + ")\\b"),
-                Pattern.compile("^\\s*(?:from\\s+[\\w.]+\\s+)?import\\s+.*\\b("
-                        + q + ")\\b"),
+                Pattern.compile("^\\s*(?:async\\s+)?def\\s+(" + q + ")" + IDENT_END),
+                Pattern.compile("^\\s*class\\s+(" + q + ")" + IDENT_END),
+                Pattern.compile("^\\s*(?:from\\s+[" + IDENT_CHARS + ".]+\\s+)?import\\s+.*"
+                        + IDENT_START + "(" + q + ")" + IDENT_END),
                 Pattern.compile("^\\s*(" + q + ")\\s*(?::[^=]+)?=(?!=)"),
-                Pattern.compile("^\\s*for\\s+.*\\b(" + q + ")\\b.*\\bin\\b"),
+                Pattern.compile("^\\s*for\\s+.*" + IDENT_START + "(" + q + ")"
+                        + IDENT_END + ".*\\bin\\b"),
         };
         return searchPos(source, pats);
     }
@@ -2722,13 +3192,14 @@ public final class Analyzer {
         Pattern[] pats = {
                 Pattern.compile("^\\s*(" + q + ")\\s*(?::[^=]+)?=(?!=)"),
                 Pattern.compile("^\\s*(" + q + ")\\s*[+\\-*/%&|^]?=(?!=)"),
-                Pattern.compile("^\\s*for\\s+.*\\b(" + q + ")\\b.*\\bin\\b"),
-                Pattern.compile("\\bas\\s+(" + q + ")\\b"),
-                Pattern.compile("\\b(" + q + ")\\s*:="),
+                Pattern.compile("^\\s*for\\s+.*" + IDENT_START + "(" + q + ")"
+                        + IDENT_END + ".*\\bin\\b"),
+                Pattern.compile("\\bas\\s+(" + q + ")" + IDENT_END),
+                Pattern.compile(IDENT_START + "(" + q + ")" + IDENT_END + "\\s*:="),
                 Pattern.compile("^\\s*(?:async\\s+)?def\\s+" + IDENT_SRC
-                        + "\\s*\\([^)]*\\b(" + q + ")\\b"),
-                Pattern.compile("^\\s*(?:from\\s+[\\w.]+\\s+)?import\\s+.*\\b("
-                        + q + ")\\b"),
+                        + "\\s*\\([^)]*" + IDENT_START + "(" + q + ")" + IDENT_END),
+                Pattern.compile("^\\s*(?:from\\s+[" + IDENT_CHARS + ".]+\\s+)?import\\s+.*"
+                        + IDENT_START + "(" + q + ")" + IDENT_END),
         };
         return searchPos(source, pats);
     }
@@ -2756,9 +3227,9 @@ public final class Analyzer {
         if (KEYWORDS.contains(name)) return "关键字";
         if (source != null) {
             String q = Pattern.quote(name);
-            if (Pattern.compile("(?m)^\\s*(?:async\\s+)?def\\s+" + q + "\\b")
+            if (Pattern.compile("(?m)^\\s*(?:async\\s+)?def\\s+" + q + IDENT_END)
                     .matcher(source).find()) return "函数";
-            if (Pattern.compile("(?m)^\\s*class\\s+" + q + "\\b")
+            if (Pattern.compile("(?m)^\\s*class\\s+" + q + IDENT_END)
                     .matcher(source).find()) return "类";
             if (Pattern.compile("(?m)^\\s*(?:from\\s+[\\w.]+\\s+)?import\\s+.*\\b"
                     + q + "\\b").matcher(source).find()) return "导入的名称";
@@ -3189,6 +3660,29 @@ public final class Analyzer {
                 kind[i] = bound ? 1 : 2;
                 continue;
             }
+            // Match capture patterns: case [x, *rest] / {'k': x} /
+            // Point(x=px) bind plain names in the pattern segment
+            // (before a top-level guard `if` or the suite colon).
+            // Class names (next '('), keyword-pattern names
+            // (next '='), dotted value patterns and _ do not bind.
+            if (head.is("case") && i > stmt && !name.equals("_")) {
+                boolean inPattern = true;
+                for (int j = stmt + 1; j < i; j++) {
+                    Tok u = toks.get(j);
+                    if ((u.is("if") || u.is(":"))
+                            && u.depth == head.depth) {
+                        inPattern = false;
+                        break;
+                    }
+                }
+                if (inPattern) {
+                    boolean capture = !(prev != null && prev.is("."))
+                            && !(next != null && next.is("("))
+                            && !(next != null && next.is("="));
+                    kind[i] = capture ? 1 : 2;
+                    continue;
+                }
+            }
             // Keyword-argument name: f(name=...) is not a reference.
             if (next != null && next.is("=") && t.depth > 0
                     && prev != null
@@ -3253,12 +3747,22 @@ public final class Analyzer {
         if (kind[targetIdx] == 2 || funcDef[targetIdx]) {
             return new ArrayList<>();
         }
+        // Walrus inside a comprehension binds the containing
+        // scope, not the comprehension scope (PEP 572).
+        OccScope[] effScope = tokScope.clone();
+        for (int i = 0; i + 1 < n; i++) {
+            if (kind[i] == 1 && toks.get(i + 1).is(":=")
+                    && effScope[i].kind.equals("comp")
+                    && effScope[i].parent != null) {
+                effScope[i] = effScope[i].parent;
+            }
+        }
         // Binding scopes that define the name.
         Set<Integer> defScopes = new HashSet<>();
         boolean onlyFuncDef = true;
         for (int i = 0; i < n; i++) {
             if (kind[i] == 1) {
-                defScopes.add(tokScope[i].id);
+                defScopes.add(effScope[i].id);
                 if (!funcDef[i]) onlyFuncDef = false;
             }
         }
@@ -3270,7 +3774,7 @@ public final class Analyzer {
         if (onlyFuncDef) return new ArrayList<>();
 
         java.util.function.Function<Integer, Integer> resolve = idx -> {
-            OccScope sc = tokScope[idx];
+            OccScope sc = effScope[idx];
             boolean direct = true;
             while (sc != null) {
                 if (globalScopes.contains(sc.id)) return 0;
@@ -3292,15 +3796,23 @@ public final class Analyzer {
         };
         int targetBinding = resolve.apply(targetIdx);
         if (targetBinding < 0) return new ArrayList<>();
-        List<Occurrence> out = new ArrayList<>();
-        for (int i = 0; i < n && out.size() < 600; i++) {
+        List<Occurrence> all = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
             if (kind[i] == 2 || funcDef[i]) continue;
             if (resolve.apply(i) != targetBinding) continue;
             Tok t = toks.get(i);
-            out.add(new Occurrence(t.off, t.off + t.text.length(),
+            all.add(new Occurrence(t.off, t.off + t.text.length(),
                     kind[i] == 1));
         }
-        return out;
+        if (all.size() <= 600) return all;
+        // Keep the 600 nearest the clicked occurrence so the
+        // clicked spot itself always lights up.
+        int center = 0;
+        for (int i = 0; i < all.size(); i++) {
+            if (all.get(i).start <= cursor) center = i;
+        }
+        int from = Math.max(0, Math.min(center - 300, all.size() - 600));
+        return new ArrayList<>(all.subList(from, from + 600));
     }
 
 }

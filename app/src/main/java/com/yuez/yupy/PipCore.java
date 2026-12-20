@@ -26,12 +26,189 @@ import java.util.zip.ZipInputStream;
 
 /** Shared pure-Python wheel installer used by Pip page and terminal pip. */
 public final class PipCore {
+    /** Process-wide mutation lock: Pip page, terminal and AI tools
+     *  each construct their own PipCore, so instance synchronized
+     *  did not stop concurrent installs trampling site-packages
+     *  and meta files. Reentrant for recursive dependency installs. */
+    private static final java.util.concurrent.locks.ReentrantLock
+            MUTATION_LOCK = new java.util.concurrent.locks.ReentrantLock();
+
     public static final Set<String> BUILTIN = new HashSet<>(Arrays.asList(
             "requests", "urllib3", "certifi", "charset-normalizer", "idna", "tqdm", "colorama",
             "numpy", "pillow", "matplotlib",
             "flask", "markupsafe", "jinja2", "werkzeug", "itsdangerous", "blinker", "click",
             "contourpy", "cycler", "fonttools", "kiwisolver", "packaging",
             "pyparsing", "python-dateutil", "tzdata", "six", "pytz"));
+
+    // Extraction/download budgets: every archive Pip touches
+    // (wheel, sdist zip/tar.gz, GitHub pack) is untrusted input.
+    // Without caps a zip bomb (or a hostile/broken mirror) fills
+    // the disk or OOMs the process before any check runs. Limits
+    // are far above real pure-Python packages (largest legit
+    // wheels unpack to tens of MB / a few thousand files) and the
+    // GitHub packs (<=14MB compressed). Exceeding any cap aborts
+    // the whole install; staging + rollback keep the previous
+    // install untouched and no half-extracted tree is left behind.
+    static final long MAX_DOWNLOAD_BYTES = 256L * 1024 * 1024;
+    static final long MAX_EXTRACT_TOTAL_BYTES = 512L * 1024 * 1024;
+    static final long MAX_EXTRACT_FILE_BYTES = 256L * 1024 * 1024;
+    static final int MAX_EXTRACT_ENTRIES = 60000;
+    static final int MAX_ENTRY_PATH_CHARS = 1024;
+    static final int MAX_ENTRY_DEPTH = 64;
+    /** Metadata (METADATA/PKG-INFO) is parsed in memory; real
+     *  files are KBs, so anything past this is not parsed whole. */
+    static final long MAX_METADATA_BYTES = 4L * 1024 * 1024;
+    /** PyPI JSON / simple-index HTML read into memory. */
+    static final long MAX_INDEX_BYTES = 64L * 1024 * 1024;
+
+    /** Running budget for one archive extraction. */
+    private static final class ExtractBudget {
+        private long total;
+        private int entries;
+
+        void onEntry(String name) {
+            if (++entries > MAX_EXTRACT_ENTRIES) {
+                throw new IllegalStateException("安装包文件数超过上限（"
+                        + MAX_EXTRACT_ENTRIES + " 个），已中止，旧版本未受影响");
+            }
+            if (name == null || name.isEmpty()
+                    || name.length() > MAX_ENTRY_PATH_CHARS) {
+                throw new IllegalStateException("安装包包含非法路径，已中止");
+            }
+            int depth = 1;
+            for (int i = 0; i < name.length(); i++) {
+                if (name.charAt(i) == '/' || name.charAt(i) == '\\') depth++;
+            }
+            if (depth > MAX_ENTRY_DEPTH) {
+                throw new IllegalStateException("安装包目录层级过深，已中止");
+            }
+        }
+
+        /** Account n extracted bytes; fileTotal is this file so far. */
+        void onBytes(long n, long fileTotal) {
+            if (n < 0 || fileTotal < 0) {
+                throw new IllegalStateException(
+                        "安装包大小字段非法，已中止");
+            }
+            if (fileTotal > MAX_EXTRACT_FILE_BYTES) {
+                throw new IllegalStateException("安装包内单个文件超过上限（"
+                        + (MAX_EXTRACT_FILE_BYTES / 1024 / 1024)
+                        + "MB），已中止，旧版本未受影响");
+            }
+            total += n;
+            if (total > MAX_EXTRACT_TOTAL_BYTES) {
+                throw new IllegalStateException("安装包解压总量超过上限（"
+                        + (MAX_EXTRACT_TOTAL_BYTES / 1024 / 1024)
+                        + "MB），已中止，旧版本未受影响");
+            }
+        }
+    }
+
+    /** InputStream that fails once more than limit bytes are read,
+     *  so an endless/oversize download is cut while streaming,
+     *  not after it has been buffered whole. */
+    private static final class LimitedInputStream
+            extends java.io.FilterInputStream {
+        private final long limit;
+        private long read;
+
+        LimitedInputStream(InputStream in, long limit) {
+            super(in);
+            this.limit = limit;
+        }
+
+        @Override public int read(byte[] b, int off, int len)
+                throws java.io.IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                read += n;
+                if (read > limit) {
+                    throw new java.io.IOException("下载大小超过上限（"
+                            + (limit / 1024 / 1024) + "MB），已中止");
+                }
+            }
+            return n;
+        }
+
+        long readCount() { return read; }
+
+        @Override public int read() throws java.io.IOException {
+            int v = super.read();
+            if (v >= 0 && ++read > limit) {
+                throw new java.io.IOException("下载大小超过上限（"
+                        + (limit / 1024 / 1024) + "MB），已中止");
+            }
+            return v;
+        }
+    }
+
+    private static byte[] readAllLimited(InputStream in, long limit)
+            throws Exception {
+        return Io.readAll(new LimitedInputStream(in, limit));
+    }
+
+    /** Drain a skipped zip entry (directory/manifest) through the
+     *  budget: getNextEntry would inflate-discard it uncounted,
+     *  letting a bomb burn CPU past the extraction cap. */
+    private static void drainEntry(ZipInputStream zip,
+                                   ExtractBudget budget)
+            throws Exception {
+        byte[] buf = new byte[8192];
+        long fileTotal = 0;
+        int n;
+        while ((n = zip.read(buf)) != -1) {
+            fileTotal += n;
+            budget.onBytes(n, fileTotal);
+        }
+    }
+
+    // Render-scoped stat snapshot: a Pip render asks per row
+    // (packProvides / isPackInstalled / isUserInstalled /
+    // canPipUpgrade / isBuiltinDisabled), and each ask used to
+    // re-stat the same meta file (isFile + lastModified + length)
+    // just to validate the stamp cache. Inside a snapshot the
+    // first ask stats+parses once and later asks reuse the
+    // cache; outside a snapshot every ask revalidates as before,
+    // so click handlers and background work see fresh state.
+    // ThreadLocal: a render on the UI thread never leaks its
+    // snapshot into install/check threads. Depth-counted so
+    // listInstalled can nest inside a render snapshot.
+    private static final class StatSnapshot {
+        int depth;
+        // Meta files already stamp-validated in this snapshot:
+        // the first ask per file still stats (freshness is
+        // unchanged), later asks in the same render reuse it.
+        final Set<String> validated = new HashSet<>();
+    }
+
+    private static final ThreadLocal<StatSnapshot> statSnapshot =
+            new ThreadLocal<StatSnapshot>() {
+                @Override protected StatSnapshot initialValue() {
+                    return new StatSnapshot();
+                }
+            };
+
+    public static void beginStatSnapshot() {
+        StatSnapshot snap = statSnapshot.get();
+        if (snap.depth == 0) snap.validated.clear();
+        snap.depth++;
+    }
+
+    public static void endStatSnapshot() {
+        StatSnapshot snap = statSnapshot.get();
+        if (snap.depth > 0) snap.depth--;
+        if (snap.depth == 0) snap.validated.clear();
+    }
+
+    private static boolean statValidated(String path) {
+        StatSnapshot snap = statSnapshot.get();
+        return snap.depth > 0 && snap.validated.contains(path);
+    }
+
+    private static void markStatValidated(String path) {
+        StatSnapshot snap = statSnapshot.get();
+        if (snap.depth > 0) snap.validated.add(path);
+    }
 
     /** Builtins the user deleted/disabled (runner blocks their
      *  imports; restore removes them from this set). */
@@ -44,9 +221,15 @@ public final class PipCore {
         // builtin and every Pip row asked again — dozens of file
         // reads on the UI thread made entering Pip stutter.
         File f = new File(ctx.getFilesDir(), "disabled-builtins.json");
+        if (disabledCache != null
+                && f.getAbsolutePath().equals(disabledPath)
+                && statValidated(disabledPath)) {
+            return new HashSet<>(disabledCache);
+        }
         long stamp = f.isFile() ? f.lastModified() * 31L + f.length() : -1L;
         if (disabledCache != null && stamp == disabledStamp
                 && f.getAbsolutePath().equals(disabledPath)) {
+            markStatValidated(disabledPath);
             return new HashSet<>(disabledCache);
         }
         java.util.Set<String> out = new HashSet<>();
@@ -61,20 +244,37 @@ public final class PipCore {
         disabledCache = new HashSet<>(out);
         disabledStamp = stamp;
         disabledPath = f.getAbsolutePath();
+        markStatValidated(disabledPath);
         return out;
     }
 
-    public boolean isBuiltinDisabled(String name) {
+    public synchronized boolean isBuiltinDisabled(String name) {
+        // Snapshot fast path: no file stat, no defensive copy of
+        // the whole set per row.
+        if (disabledCache != null
+                && new File(ctx.getFilesDir(), "disabled-builtins.json")
+                        .getAbsolutePath().equals(disabledPath)
+                && statValidated(disabledPath)) {
+            return disabledCache.contains(normalize(name));
+        }
         return disabledBuiltins().contains(normalize(name));
     }
 
-    public void setBuiltinDisabled(String name, boolean disabled) {
+    public synchronized void setBuiltinDisabled(String name, boolean disabled) {
         java.util.Set<String> set = disabledBuiltins();
         if (disabled) set.add(normalize(name));
         else set.remove(normalize(name));
         try {
-            Io.write(new File(ctx.getFilesDir(), "disabled-builtins.json"),
-                    new JSONArray(set).toString());
+            File f = new File(ctx.getFilesDir(), "disabled-builtins.json");
+            Io.write(f, new JSONArray(set).toString());
+            // Keep the stamp cache in step with our own write
+            // (saveMeta/savePackMeta already do), so a render
+            // snapshot right after toggling cannot resurrect the
+            // pre-write set.
+            disabledCache = new HashSet<>(set);
+            disabledStamp = f.lastModified() * 31L + f.length();
+            disabledPath = f.getAbsolutePath();
+            markStatValidated(disabledPath);
         } catch (Exception ignored) {}
     }
 
@@ -266,13 +466,366 @@ public final class PipCore {
         boolean sdist;
         List<String> deps = new ArrayList<>();
         boolean depsFromMetadata;
+        // Expected sha256/size from the index (PyPI digests or the
+        // simple-index #sha256= fragment). Verified against the
+        // downloaded bytes before anything is committed; a mirror
+        // hash only proves the transfer was not truncated/corrupt
+        // (hash and file share a source), the official digests
+        // additionally pin the exact release file.
+        String sha256 = "";
+        long size = -1;
+    }
+
+    private static void fillHash(Resolved r, JSONObject u) {
+        if (u == null) return;
+        JSONObject digests = u.optJSONObject("digests");
+        if (digests != null) {
+            r.sha256 = digests.optString("sha256", "");
+        }
+        r.size = u.optLong("size", -1);
+    }
+
+    private static String hexDigest(java.security.MessageDigest md) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) {
+            sb.append(String.format(Locale.US, "%02x", b));
+        }
+        return sb.toString();
+    }
+
+    /** Final integrity gate before commit: exact size (index size
+     *  or Content-Length) and sha256 when the index gave one. A
+     *  truncated stream that still contained METADATA used to be
+     *  committed as a complete package. */
+    private static void verifyDownload(String name, Resolved r,
+            long downloaded, long contentLength,
+            java.security.MessageDigest md) {
+        long expected = r != null && r.size > 0 ? r.size
+                : contentLength;
+        if (expected > 0 && downloaded != expected) {
+            throw new IllegalStateException(name
+                    + " 下载不完整（" + downloaded + "/" + expected
+                    + " 字节），已中止，旧版本未受影响");
+        }
+        if (r != null && r.sha256 != null
+                && r.sha256.matches("[0-9a-fA-F]{64}")
+                && !hexDigest(md).equalsIgnoreCase(r.sha256)) {
+            throw new IllegalStateException(name
+                    + " 校验失败（sha256 不一致），已丢弃，请重试");
+        }
+    }
+
+    private static void drainToEof(InputStream in) throws Exception {
+        byte[] buf = new byte[8192];
+        while (in.read(buf) != -1) {
+            // digest/counting wrappers below see every byte
+        }
+    }
+
+    static int[] pyVer() {
+        String[] p = BuildConfig.PY_VERSION.split("\\.");
+        return new int[]{Integer.parseInt(p[0]),
+                p.length > 1 ? Integer.parseInt(p[1]) : 0};
+    }
+
+    /** PEP 440 requires_python subset: comma clauses with
+     *  >=,<=,>,<,==,!=,~= and .* suffixes. Unknown spec = allow
+     *  (fewer restrictions; install still validates the wheel). */
+    static boolean requiresPythonOk(String spec) {
+        if (spec == null || spec.trim().isEmpty()
+                || "null".equals(spec.trim())) return true;
+        int[] cur = pyVer();
+        for (String clause : spec.split(",")) {
+            Matcher m = Pattern.compile(
+                    "^\\s*(>=|<=|==|!=|~=|>|<)\\s*([0-9]+(?:\\.[0-9]+)*)(\\.\\*)?\\s*$")
+                    .matcher(clause);
+            if (!m.matches()) continue;
+            String[] vp = m.group(2).split("\\.");
+            int maj = Integer.parseInt(vp[0]);
+            int min = vp.length > 1 ? Integer.parseInt(vp[1]) : 0;
+            int cmp = cur[0] != maj ? Integer.compare(cur[0], maj)
+                    : Integer.compare(cur[1], min);
+            boolean ok;
+            switch (m.group(1)) {
+                case ">=": ok = cmp >= 0; break;
+                case "<=": ok = cmp <= 0; break;
+                case ">": ok = cmp > 0
+                        || (vp.length < 2 && cur[0] == maj); break;
+                case "<": ok = cmp < 0; break;
+                case "==": ok = m.group(3) != null
+                        ? (cur[0] == maj && (vp.length < 2 || cur[1] == min))
+                        : cmp == 0; break;
+                case "!=": ok = !(cur[0] == maj
+                        && (vp.length < 2 || cur[1] == min)); break;
+                case "~=": ok = cmp >= 0 && cur[0] == maj; break;
+                default: ok = true;
+            }
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** Wheel filename python/abi/platform tags vs this runtime:
+     *  py3/py310/cp312 style, compressed tags py2.py3, abi none,
+     *  platform any. A py313 wheel must not install on 3.12. */
+    static boolean wheelTagOk(String filename) {
+        if (filename == null || !filename.endsWith(".whl")) return false;
+        String stem = filename.substring(0, filename.length() - 4);
+        String[] parts = stem.split("-");
+        if (parts.length < 5) return false;
+        String pyTag = parts[parts.length - 3];
+        String abiTag = parts[parts.length - 2];
+        String platTag = parts[parts.length - 1];
+        if (!"none".equals(abiTag) || !"any".equals(platTag)) return false;
+        int[] cur = pyVer();
+        for (String tag : pyTag.split("\\.")) {
+            Matcher m = Pattern.compile("^(py|cp|pp|ip)([0-9])([0-9]*)$")
+                    .matcher(tag);
+            if (!m.matches()) continue;
+            // PyPy/IronPython wheels do not run on CPython.
+            if ("pp".equals(m.group(1)) || "ip".equals(m.group(1))) {
+                continue;
+            }
+            int maj = Integer.parseInt(m.group(2));
+            if (maj != cur[0]) continue;
+            if (m.group(3).isEmpty()) return true;
+            int min = Integer.parseInt(m.group(3));
+            if ("cp".equals(m.group(1))) {
+                // abi=none + platform=any already enforced above:
+                // pure-Python wheel, older cp tag still runs.
+                if (min <= cur[1]) return true;
+            } else if (min <= cur[1]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Resolved resolve(String name, String version) throws Exception {
-        return useMirror() ? resolveMirror(name, version) : resolveOfficial(name, version);
+        return resolve(name, version, "");
     }
 
-    private Resolved resolveOfficial(String name, String version) throws Exception {
+    private Resolved resolve(String name, String version, String spec)
+            throws Exception {
+        return useMirror() ? resolveMirror(name, version, spec)
+                : resolveOfficial(name, version, spec);
+    }
+
+    /** PEP 440 version spec subset: comma clauses with
+     *  >=,<=,>,<,==,!=,~=,=== and .* prefix matching. Unknown
+     *  clause = allow (fewer restrictions). */
+    static boolean versionSatisfies(String version, String spec) {
+        if (spec == null || spec.trim().isEmpty()) return true;
+        if (version == null || version.trim().isEmpty()) return false;
+        String v = version.trim();
+        for (String raw : spec.split(",")) {
+            String clause = raw.trim();
+            if (clause.isEmpty()) continue;
+            Matcher m = Pattern.compile(
+                    "^(===|==|!=|>=|<=|~=|>|<)\\s*([^\\s;]+)$")
+                    .matcher(clause);
+            if (!m.matches()) continue;
+            String op = m.group(1);
+            String want = m.group(2);
+            boolean prefix = want.endsWith(".*");
+            if (prefix) want = want.substring(0, want.length() - 2);
+            int cmp = compareVersion(v, want);
+            boolean ok;
+            switch (op) {
+                case "===": ok = v.equals(want); break;
+                case "==": ok = prefix
+                        ? (v.equals(want) || v.startsWith(want + "."))
+                        : cmp == 0; break;
+                case "!=": ok = prefix
+                        ? !(v.equals(want) || v.startsWith(want + "."))
+                        : cmp != 0; break;
+                case ">=": ok = cmp >= 0; break;
+                case "<=": ok = cmp <= 0; break;
+                case ">": ok = cmp > 0; break;
+                case "<": ok = cmp < 0; break;
+                case "~=": {
+                    // ~=2.2 -> >=2.2, ==2.* ; ~=2.2.1 -> >=2.2.1, ==2.2.*
+                    int dot = want.lastIndexOf('.');
+                    String pre = dot > 0 ? want.substring(0, dot) : want;
+                    ok = cmp >= 0 && (v.equals(pre)
+                            || v.startsWith(pre + "."));
+                    break;
+                }
+                default: ok = true;
+            }
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** One Requires-Dist entry, parsed. */
+    static final class Dep {
+        String name = "";
+        String spec = "";
+        String marker = "";
+        String directUrl = "";
+        final java.util.Set<String> extras = new HashSet<>();
+    }
+
+    static Dep parseDep(String dep) {
+        Dep d = new Dep();
+        if (dep == null) return d;
+        String s = dep.trim();
+        int semi = s.indexOf(';');
+        if (semi >= 0) {
+            d.marker = s.substring(semi + 1).trim();
+            s = s.substring(0, semi).trim();
+        }
+        Matcher m = Pattern.compile(
+                "^([A-Za-z0-9_.-]+)\\s*(?:\\[([^\\]]*)\\])?\\s*(.*)$")
+                .matcher(s);
+        if (!m.matches()) return d;
+        d.name = m.group(1);
+        if (m.group(2) != null) {
+            for (String e : m.group(2).split(",")) {
+                String x = e.trim().toLowerCase(Locale.US);
+                if (!x.isEmpty()) d.extras.add(x);
+            }
+        }
+        String rest = m.group(3) == null ? "" : m.group(3).trim();
+        if (rest.startsWith("(") && rest.endsWith(")")) {
+            rest = rest.substring(1, rest.length() - 1).trim();
+        }
+        if (rest.startsWith("@")) {
+            d.directUrl = rest.substring(1).trim();
+            d.spec = "";
+        } else {
+            d.spec = rest;
+        }
+        return d;
+    }
+
+    /** Environment marker evaluation for this runtime
+     *  (Android/Linux, CPython 3.11/3.12). Supports and/or,
+     *  parentheses, ==/!=/</<=/>/>=/in/not in. Unknown
+     *  variables allow the dep (fewer restrictions). */
+    static boolean markerApplies(String marker,
+                                 java.util.Set<String> extras) {
+        if (marker == null || marker.trim().isEmpty()) return true;
+        try {
+            int[] pos = {0};
+            boolean v = markerOr(marker, pos, extras);
+            return v;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private static void markerWs(String s, int[] pos) {
+        while (pos[0] < s.length()
+                && Character.isWhitespace(s.charAt(pos[0]))) pos[0]++;
+    }
+
+    private static boolean markerWord(String s, int[] pos, String w) {
+        markerWs(s, pos);
+        if (s.startsWith(w, pos[0])) {
+            int end = pos[0] + w.length();
+            if (end >= s.length()
+                    || !Character.isLetterOrDigit(s.charAt(end))) {
+                pos[0] = end;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean markerOr(String s, int[] pos,
+                                    java.util.Set<String> extras) {
+        boolean v = markerAnd(s, pos, extras);
+        while (markerWord(s, pos, "or")) {
+            boolean r = markerAnd(s, pos, extras);
+            v = v || r;
+        }
+        return v;
+    }
+
+    private static boolean markerAnd(String s, int[] pos,
+                                     java.util.Set<String> extras) {
+        boolean v = markerAtom(s, pos, extras);
+        while (markerWord(s, pos, "and")) {
+            boolean r = markerAtom(s, pos, extras);
+            v = v && r;
+        }
+        return v;
+    }
+
+    private static String markerValue(String var,
+                                      java.util.Set<String> extras) {
+        int[] py = pyVer();
+        switch (var) {
+            case "python_version": return py[0] + "." + py[1];
+            case "python_full_version": return BuildConfig.PY_VERSION;
+            case "sys_platform": return "linux";
+            case "platform_system": return "Linux";
+            case "os_name": return "posix";
+            case "platform_machine":
+                return BuildConfig.APP_ABI.contains("arm64")
+                        ? "aarch64" : "armv7l";
+            case "implementation_name": return "cpython";
+            case "platform_python_implementation": return "CPython";
+            case "extra": return null; // handled specially
+            default: return null;
+        }
+    }
+
+    private static boolean markerAtom(String s, int[] pos,
+                                      java.util.Set<String> extras) {
+        markerWs(s, pos);
+        if (pos[0] < s.length() && s.charAt(pos[0]) == '(') {
+            pos[0]++;
+            boolean v = markerOr(s, pos, extras);
+            markerWs(s, pos);
+            if (pos[0] < s.length() && s.charAt(pos[0]) == ')') pos[0]++;
+            return v;
+        }
+        Matcher m = Pattern.compile(
+                "^([A-Za-z_][A-Za-z0-9_]*)\\s*"
+                        + "(===|==|!=|>=|<=|>|<|not\\s+in|in)\\s*"
+                        + "['\"]([^'\"]*)['\"]")
+                .matcher(s.substring(pos[0]));
+        if (!m.find()) {
+            // Unparseable atom: skip it, allow the dep.
+            pos[0] = s.length();
+            return true;
+        }
+        pos[0] += m.end();
+        String var = m.group(1);
+        String op = m.group(2).replaceAll("\\s+", " ");
+        String want = m.group(3);
+        if ("extra".equals(var)) {
+            boolean has = extras != null && extras.contains(
+                    want.trim().toLowerCase(Locale.US));
+            if ("==".equals(op) || "in".equals(op)) return has;
+            if ("!=".equals(op) || "not in".equals(op)) return !has;
+            return true;
+        }
+        String have = markerValue(var, extras);
+        if (have == null) return true;
+        boolean versionVar = var.startsWith("python_");
+        int cmp = versionVar ? compareVersion(have, want)
+                : have.compareTo(want);
+        switch (op) {
+            case "==": case "===": return have.equals(want)
+                    || (versionVar && cmp == 0);
+            case "!=": return !have.equals(want)
+                    && !(versionVar && cmp == 0);
+            case ">=": return cmp >= 0;
+            case "<=": return cmp <= 0;
+            case ">": return cmp > 0;
+            case "<": return cmp < 0;
+            case "in": return want.contains(have);
+            case "not in": return !want.contains(have);
+            default: return true;
+        }
+    }
+
+    private Resolved resolveOfficial(String name, String version,
+                                     String spec) throws Exception {
         JSONObject json = fetchJson(name);
         JSONObject info = json.getJSONObject("info");
         String want = version == null ? "" : version.trim();
@@ -286,10 +839,12 @@ public final class PipCore {
                 JSONObject u = rel.optJSONObject(i);
                 if (u == null || u.optBoolean("yanked")) continue;
                 if ("bdist_wheel".equals(u.optString("packagetype"))
-                        && u.optString("filename", "").endsWith("-none-any.whl")) {
+                        && wheelTagOk(u.optString("filename", ""))
+                        && requiresPythonOk(u.optString("requires_python", ""))) {
                     Resolved r = new Resolved();
                     r.version = want;
                     r.wheelUrl = u.getString("url");
+                    fillHash(r, u);
                     r.depsFromMetadata = true;
                     return r;
                 }
@@ -297,10 +852,12 @@ public final class PipCore {
             for (int i = 0; i < rel.length(); i++) {
                 JSONObject u = rel.optJSONObject(i);
                 if (u == null || u.optBoolean("yanked")) continue;
-                if ("sdist".equals(u.optString("packagetype"))) {
+                if ("sdist".equals(u.optString("packagetype"))
+                        && requiresPythonOk(u.optString("requires_python", ""))) {
                     Resolved r = new Resolved();
                     r.version = want;
                     r.wheelUrl = u.getString("url");
+                    fillHash(r, u);
                     r.sdist = true;
                     r.depsFromMetadata = true;
                     return r;
@@ -309,19 +866,24 @@ public final class PipCore {
             return null;
         }
         JSONObject wheel = findPureWheel(json);
-        if (wheel == null) {
+        boolean specOk = versionSatisfies(
+                info.optString("version", ""), spec);
+        if (wheel == null || !specOk) {
             // Pure-Python sdist-only packages are installable by
             // extracting the source tree; only native extensions
             // are truly unsupported.
             JSONArray urls = json.optJSONArray("urls");
-            if (urls != null) {
+            if (urls != null && specOk) {
                 for (int i = 0; i < urls.length(); i++) {
                     JSONObject u = urls.optJSONObject(i);
                     if (u != null && !u.optBoolean("yanked")
-                            && "sdist".equals(u.optString("packagetype"))) {
+                            && "sdist".equals(u.optString("packagetype"))
+                            && requiresPythonOk(u.optString("requires_python",
+                                    info.optString("requires_python", "")))) {
                         Resolved r = new Resolved();
                         r.version = info.optString("version", "");
                         r.wheelUrl = u.getString("url");
+                    fillHash(r, u);
                         r.sdist = true;
                         JSONArray deps = info.optJSONArray("requires_dist");
                         if (deps != null) {
@@ -333,11 +895,49 @@ public final class PipCore {
                     }
                 }
             }
+            // Latest needs a newer Python (or only ships py3xx
+            // wheels for it): fall back to the newest release
+            // this runtime can actually run instead of failing.
+            JSONObject releases = json.optJSONObject("releases");
+            if (releases != null) {
+                List<String> vers = new ArrayList<>();
+                Iterator<String> keys = releases.keys();
+                while (keys.hasNext()) vers.add(keys.next());
+                vers.sort((a, b) -> compareVersion(b, a));
+                int scanned = 0;
+                for (String ver : vers) {
+                    if (ver.matches(".*(a|b|rc|dev)\\d.*")) continue;
+                    if (!versionSatisfies(ver, spec)) continue;
+                    if (++scanned > 300) break;
+                    JSONArray rel = releases.optJSONArray(ver);
+                    if (rel == null) continue;
+                    for (int i = 0; i < rel.length(); i++) {
+                        JSONObject u = rel.optJSONObject(i);
+                        if (u == null || u.optBoolean("yanked")) continue;
+                        boolean wheelOk = "bdist_wheel".equals(
+                                u.optString("packagetype"))
+                                && wheelTagOk(u.optString("filename", ""));
+                        boolean sdistOk = "sdist".equals(
+                                u.optString("packagetype"));
+                        if ((wheelOk || sdistOk) && requiresPythonOk(
+                                u.optString("requires_python", ""))) {
+                            Resolved r = new Resolved();
+                            r.version = ver;
+                            r.wheelUrl = u.getString("url");
+                    fillHash(r, u);
+                            r.sdist = sdistOk && !wheelOk;
+                            r.depsFromMetadata = true;
+                            return r;
+                        }
+                    }
+                }
+            }
             return null;
         }
         Resolved r = new Resolved();
         r.version = info.optString("version", "");
         r.wheelUrl = wheel.getString("url");
+        fillHash(r, wheel);
         JSONArray deps = info.optJSONArray("requires_dist");
         if (deps != null) {
             for (int i = 0; i < deps.length(); i++) r.deps.add(deps.optString(i, ""));
@@ -346,7 +946,8 @@ public final class PipCore {
     }
 
     /** Tsinghua simple index: parse wheel links, pick newest pure wheel. */
-    private Resolved resolveMirror(String name, String version) throws Exception {
+    private Resolved resolveMirror(String name, String version,
+                                   String spec) throws Exception {
         String url = sourceUrl() + "/"
                 + URLEncoder.encode(normalize(name), "UTF-8") + "/";
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
@@ -358,22 +959,34 @@ public final class PipCore {
         if (code != 200) throw new IllegalStateException(sourceName() + "返回 " + code);
         String html;
         try (InputStream in = conn.getInputStream()) {
-            html = new String(Io.readAll(in), StandardCharsets.UTF_8);
+            html = new String(readAllLimited(in, MAX_INDEX_BYTES),
+                    StandardCharsets.UTF_8);
         } finally {
             conn.disconnect();
         }
         String wantVersion = version == null ? "" : version.trim();
-        Matcher m = Pattern.compile("href=\"([^\"]+\\.whl)(?:#[^\"]*)?\"").matcher(html);
+        Matcher m = Pattern.compile(
+                "<a\\s[^>]*href=\"([^\"]+\\.whl)"
+                        + "(?:#sha256=([0-9a-fA-F]{64}))?\"[^>]*>")
+                .matcher(html);
         String bestUrl = null;
         String bestVersion = null;
+        String bestHash = "";
         while (m.find()) {
             String href = m.group(1);
             String filename = href.substring(href.lastIndexOf('/') + 1);
-            if (!filename.endsWith("-none-any.whl")) continue;
+            if (!wheelTagOk(filename)) continue;
+            if (m.group(0).contains("data-yanked")) continue;
+            Matcher rp = Pattern.compile(
+                    "data-requires-python=\"([^\"]*)\"").matcher(m.group(0));
+            if (rp.find() && !requiresPythonOk(rp.group(1)
+                    .replace("&gt;", ">").replace("&lt;", "<")
+                    .replace("&amp;", "&"))) continue;
             String[] parts = filename.split("-");
             if (parts.length < 2) continue;
             String ver = parts[1];
             if (!wantVersion.isEmpty() && !wantVersion.equals(ver)) continue;
+            if (!versionSatisfies(ver, spec)) continue;
             // Skip pre-releases when a stable wheel exists.
             boolean pre = ver.matches(".*(a|b|rc|dev)\\d.*");
             boolean bestPre = bestVersion != null
@@ -381,6 +994,7 @@ public final class PipCore {
             if (bestVersion == null || (bestPre && !pre)
                     || (pre == bestPre && compareVersion(ver, bestVersion) > 0)) {
                 bestVersion = ver;
+                bestHash = m.group(2) == null ? "" : m.group(2);
                 try {
                     bestUrl = new URL(new URL(url), href).toString();
                 } catch (Exception e) {
@@ -390,11 +1004,19 @@ public final class PipCore {
         }
         if (bestUrl == null) {
             Matcher sm = Pattern.compile(
-                    "href=\"([^\"]+\\.(?:tar\\.gz|zip))(?:#[^\"]*)?\"")
+                    "<a\\s[^>]*href=\"([^\"]+\\.(?:tar\\.gz|zip))"
+                            + "(?:#sha256=([0-9a-fA-F]{64}))?\"[^>]*>")
                     .matcher(html);
             String sdistUrl = null;
             String sdistVersion = null;
+            String sdistHash = "";
             while (sm.find()) {
+                if (sm.group(0).contains("data-yanked")) continue;
+                Matcher rp = Pattern.compile(
+                        "data-requires-python=\"([^\"]*)\"").matcher(sm.group(0));
+                if (rp.find() && !requiresPythonOk(rp.group(1)
+                        .replace("&gt;", ">").replace("&lt;", "<")
+                        .replace("&amp;", "&"))) continue;
                 String href = sm.group(1);
                 String filename = href.substring(href.lastIndexOf('/') + 1);
                 String stem = filename.replaceAll(
@@ -405,9 +1027,11 @@ public final class PipCore {
                 if (!wantVersion.isEmpty() && !wantVersion.equals(ver)) {
                     continue;
                 }
+                if (!versionSatisfies(ver, spec)) continue;
                 if (sdistVersion == null
                         || compareVersion(ver, sdistVersion) > 0) {
                     sdistVersion = ver;
+                    sdistHash = sm.group(2) == null ? "" : sm.group(2);
                     try {
                         sdistUrl = new URL(new URL(url), href).toString();
                     } catch (Exception e) {
@@ -419,6 +1043,7 @@ public final class PipCore {
                 Resolved r = new Resolved();
                 r.version = sdistVersion;
                 r.wheelUrl = sdistUrl;
+                r.sha256 = sdistHash;
                 r.sdist = true;
                 r.depsFromMetadata = true;
                 return r;
@@ -433,20 +1058,82 @@ public final class PipCore {
         Resolved r = new Resolved();
         r.version = bestVersion;
         r.wheelUrl = bestUrl;
+        r.sha256 = bestHash;
         r.depsFromMetadata = true;
         return r;
     }
 
+    /** PEP 440 ordering subset: epoch, release segments,
+     *  pre (dev<a<b<rc<final), post, dev. 1.0rc1 < 1.0 < 1.0.post1,
+     *  1!2.0 > 2.0. Local +segment ignored for ordering. */
     static int compareVersion(String a, String b) {
-        String[] pa = a.split("[^0-9]+");
-        String[] pb = b.split("[^0-9]+");
-        int n = Math.max(pa.length, pb.length);
-        for (int i = 0; i < n; i++) {
-            int va = i < pa.length && !pa[i].isEmpty() ? Integer.parseInt(pa[i]) : 0;
-            int vb = i < pb.length && !pb[i].isEmpty() ? Integer.parseInt(pb[i]) : 0;
-            if (va != vb) return Integer.compare(va, vb);
+        return compareVersionKey(versionKey(a), versionKey(b));
+    }
+
+    private static final class VKey {
+        long epoch; long[] rel; int preRank; long preNum;
+        long post; long dev; // dev = Long.MAX_VALUE when absent
+    }
+
+    private static VKey versionKey(String v) {
+        VKey k = new VKey();
+        k.post = -1; k.dev = Long.MAX_VALUE; k.preRank = 4; k.preNum = 0;
+        String s = v == null ? "" : v.trim().toLowerCase(Locale.US);
+        int plus = s.indexOf('+');
+        if (plus >= 0) s = s.substring(0, plus);
+        int bang = s.indexOf('!');
+        if (bang > 0) {
+            try { k.epoch = Long.parseLong(s.substring(0, bang)); }
+            catch (Exception ignored) { }
+            s = s.substring(bang + 1);
         }
-        return a.compareTo(b);
+        Matcher devM = Pattern.compile("[._-]?dev(\\d*)$").matcher(s);
+        if (devM.find()) {
+            k.dev = devM.group(1).isEmpty() ? 0
+                    : Long.parseLong(devM.group(1));
+            s = s.substring(0, devM.start());
+            if (k.preRank == 4) k.preRank = 0;
+        }
+        Matcher postM = Pattern.compile("[._-]?(?:post|r)(\\d+)$").matcher(s);
+        if (postM.find()) {
+            k.post = Long.parseLong(postM.group(1));
+            s = s.substring(0, postM.start());
+        }
+        Matcher preM = Pattern.compile(
+                "[._-]?(alpha|beta|preview|pre|rc|a|b|c)(\\d*)$").matcher(s);
+        if (preM.find()) {
+            String tag = preM.group(1);
+            k.preRank = (tag.equals("a") || tag.equals("alpha")) ? 1
+                    : (tag.equals("b") || tag.equals("beta")) ? 2 : 3;
+            k.preNum = preM.group(2).isEmpty() ? 0
+                    : Long.parseLong(preM.group(2));
+            s = s.substring(0, preM.start());
+        }
+        String[] parts = s.split("[^0-9]+");
+        java.util.List<Long> rel = new ArrayList<>();
+        for (String part : parts) {
+            if (!part.isEmpty()) {
+                try { rel.add(Long.parseLong(part)); }
+                catch (Exception ignored) { rel.add(0L); }
+            }
+        }
+        k.rel = new long[Math.max(1, rel.size())];
+        for (int i = 0; i < rel.size(); i++) k.rel[i] = rel.get(i);
+        return k;
+    }
+
+    private static int compareVersionKey(VKey a, VKey b) {
+        if (a.epoch != b.epoch) return Long.compare(a.epoch, b.epoch);
+        int n = Math.max(a.rel.length, b.rel.length);
+        for (int i = 0; i < n; i++) {
+            long va = i < a.rel.length ? a.rel[i] : 0;
+            long vb = i < b.rel.length ? b.rel[i] : 0;
+            if (va != vb) return Long.compare(va, vb);
+        }
+        if (a.preRank != b.preRank) return Integer.compare(a.preRank, b.preRank);
+        if (a.preNum != b.preNum) return Long.compare(a.preNum, b.preNum);
+        if (a.post != b.post) return Long.compare(a.post, b.post);
+        return Long.compare(a.dev, b.dev);
     }
 
     /** Pure wheel download size in bytes; 0 builtin, -1 no pure wheel. */
@@ -471,7 +1158,8 @@ public final class PipCore {
             conn.setRequestProperty("User-Agent", "PyNova/" + BuildConfig.VERSION_NAME);
             if (conn.getResponseCode() != 200) throw e;
             try (InputStream in = conn.getInputStream()) {
-                return new JSONObject(new String(Io.readAll(in),
+                return new JSONObject(new String(
+                        readAllLimited(in, MAX_INDEX_BYTES),
                         StandardCharsets.UTF_8)).getJSONObject("info")
                         .optString("version", "");
             } finally {
@@ -499,7 +1187,9 @@ public final class PipCore {
         if (code == 404) throw new IllegalStateException("PyPI 上没有这个包，检查一下名字");
         if (code != 200) throw new IllegalStateException("PyPI 返回 " + code);
         try (InputStream in = conn.getInputStream()) {
-            return new JSONObject(new String(Io.readAll(in), StandardCharsets.UTF_8));
+            return new JSONObject(new String(
+                    readAllLimited(in, MAX_INDEX_BYTES),
+                    StandardCharsets.UTF_8));
         } finally {
             conn.disconnect();
         }
@@ -514,7 +1204,8 @@ public final class PipCore {
             String filename = u.optString("filename", "");
             if (!u.optBoolean("yanked")
                     && "bdist_wheel".equals(u.optString("packagetype"))
-                    && filename.endsWith("-none-any.whl")) {
+                    && wheelTagOk(filename)
+                    && requiresPythonOk(u.optString("requires_python", ""))) {
                 return u;
             }
         }
@@ -570,7 +1261,8 @@ public final class PipCore {
         if (code != 200) throw new IllegalStateException("PyPI 搜索返回 " + code);
         String html;
         try (InputStream in = conn.getInputStream()) {
-            html = new String(Io.readAll(in), StandardCharsets.UTF_8);
+            html = new String(readAllLimited(in, MAX_INDEX_BYTES),
+                    StandardCharsets.UTF_8);
         } finally {
             conn.disconnect();
         }
@@ -600,43 +1292,128 @@ public final class PipCore {
         return install(name, null, progress);
     }
 
+    private volatile boolean forceUpgrade;
+
+    /** pip install --upgrade: bypass the already-installed shortcut. */
+    public List<String> installUpgrade(String name, Progress progress)
+            throws Exception {
+        forceUpgrade = true;
+        try {
+            return install(name, null, progress);
+        } finally {
+            forceUpgrade = false;
+        }
+    }
+
     /** version null/empty installs the latest pure wheel from the source. */
     public List<String> install(String name, String version, Progress progress)
             throws Exception {
-        List<String> notes = new ArrayList<>();
-        installRecursive(name, version, 0, new HashSet<>(), notes, progress);
-        return notes;
+        MUTATION_LOCK.lock();
+        try {
+            List<String> notes = new ArrayList<>();
+            Dep top = parseDep(name == null ? "" : name);
+            if (!top.directUrl.isEmpty()) {
+                throw new Exception("暂不支持直接引用 " + top.name
+                        + " @ " + top.directUrl
+                        + "，请改用包名+版本约束从当前源安装");
+            }
+            // requirements.txt lines carry markers too: a win32-only
+            // line must skip here, not install (deps already did).
+            if (!markerApplies(top.marker, top.extras)) {
+                notes.add((top.name.isEmpty() ? name : top.name)
+                        + " 不适用于当前环境（" + top.marker + "），已跳过");
+                return notes;
+            }
+            String topName = top.name.isEmpty() ? name : top.name;
+            installRecursive(topName, version, top.spec, top.extras,
+                    0, new HashSet<>(), notes, progress);
+            return notes;
+        } finally {
+            MUTATION_LOCK.unlock();
+        }
     }
 
-    private void installRecursive(String name, String version, int depth, Set<String> visiting,
-                                  List<String> notes, Progress progress) throws Exception {
+    private boolean installRecursive(String name, String version,
+            String spec, java.util.Set<String> extras, int depth,
+            Set<String> visiting, List<String> notes,
+            Progress progress) throws Exception {
+        String key0 = normalize(name);
+        if (!visiting.add(key0)) return true; // cycle: already installing
+        try {
+            return installRecursiveInner(name, version, spec, extras,
+                    depth, visiting, notes, progress);
+        } finally {
+            // Stack semantics: a diamond dependency reached again
+            // via another branch is checked against what is now
+            // installed, not silently skipped forever.
+            visiting.remove(key0);
+        }
+    }
+
+    private boolean installRecursiveInner(String name, String version,
+            String spec, java.util.Set<String> extras, int depth,
+            Set<String> visiting, List<String> notes,
+            Progress progress) throws Exception {
         String key = normalize(name);
-        if (BUILTIN.contains(key) && !isBuiltinDisabled(key)) {
+        boolean hasExtras = extras != null && !extras.isEmpty();
+        if (BUILTIN.contains(key) && !isBuiltinDisabled(key)
+                && !hasExtras) {
+            String have = installedVersion(name);
+            String wantB = version != null ? version.trim() : "";
+            if ((!wantB.isEmpty() && !wantB.equals(have))
+                    || !versionSatisfies(have, spec)) {
+                throw new IllegalStateException(name + " " + have
+                        + " 已随 App 预置，不满足要求的 "
+                        + (!wantB.isEmpty() ? wantB : spec)
+                        + "，不能假报已满足");
+            }
             if (depth == 0) notes.add(name + " 已随 App 预置，可直接 import");
-            return;
+            return true;
+        }
+        if (BUILTIN.contains(key) && hasExtras) {
+            // Builtin short-circuit used to swallow extras:
+            // requests[socks] reported success but PySocks never
+            // downloaded. Fall through to a real install, which
+            // records the extras and pulls their dependencies.
+            notes.add(name + " 已预置，继续安装 extras 依赖");
         }
         if (packProvides(name)) {
             String want0 = depth == 0 && version != null ? version.trim() : "";
-            if (!want0.isEmpty() && !want0.equals(installedVersion(name))) {
+            if ((!want0.isEmpty() && !want0.equals(installedVersion(name)))
+                    || !versionSatisfies(installedVersion(name), spec)) {
                 throw new IllegalStateException(name + " " + installedVersion(name)
                         + " 是 GitHub 库包带入的原生依赖，不能单独升级到 "
                         + want0 + "，随库包更新");
             }
             if (depth == 0) notes.add(name + " 已通过 GitHub 库包安装，可直接 import");
-            return;
+            return true;
         }
-        String want = depth == 0 && version != null ? version.trim() : "";
+        String want = version != null ? version.trim() : "";
         JSONObject existing = loadMeta().optJSONObject(key);
-        if (existing != null && (want.isEmpty()
-                || want.equals(existing.optString("version", "")))) {
+        if (existing != null && !(forceUpgrade && depth == 0)
+                && (want.isEmpty()
+                || want.equals(existing.optString("version", "")))
+                && versionSatisfies(
+                        existing.optString("version", ""), spec)
+                && existing.optBoolean("complete", true)
+                && extrasRecorded(existing, extras)
+                && metaFilesIntact(existing)) {
             if (depth == 0) notes.add(name + " 已安装");
-            return;
+            return true;
         }
-        if (!visiting.add(key)) return;
+        if (existing != null
+                && !existing.optBoolean("complete", true)) {
+            notes.add(name + " 上次依赖没装全，重新安装");
+        } else if (existing != null && !extrasRecorded(existing, extras)) {
+            notes.add(name + " 已安装，继续补装 extras 依赖");
+        }
+        if (existing != null && !metaFilesIntact(existing)) {
+            notes.add(name + " 记录在但文件不完整，重新安装");
+        }
         if (progress != null) progress.onProgress("正在从" + sourceName() + "查询 " + name + " …");
         Resolved resolved;
         try {
-            resolved = resolve(name, want);
+            resolved = resolve(name, want, spec);
         } catch (Exception e) {
             throw new IllegalStateException(sourceName() + "查询失败：" + friendlyError(e)
                     + (useMirror() ? "（可切换官方源重试）" : ""));
@@ -651,18 +1428,20 @@ public final class PipCore {
             String alt = nativeAlternative(name);
             notes.add("依赖 " + name + " 是原生包，已跳过，相关功能可能不可用"
                     + (alt.isEmpty() ? "" : "。" + alt));
-            return;
+            return false;
         }
         String resolvedVersion = resolved.version;
         if (progress != null) progress.onProgress("正在下载 " + name + " " + resolvedVersion + " …");
         List<String> files = resolved.sdist
-                ? downloadAndExtractSdist(resolved.wheelUrl, name,
+                ? downloadAndExtractSdist(resolved, name,
                         resolvedVersion, progress)
-                : downloadAndUnzip(resolved.wheelUrl, name, progress);
+                : downloadAndUnzip(resolved, name, progress);
         if (existing != null) {
-            // Version switch: drop files the new version no longer ships.
+            // Version switch: drop files the new version no longer
+            // ships, unless another package/pack references them.
             JSONArray oldFiles = existing.optJSONArray("files");
             Set<String> keep = new HashSet<>(files);
+            keep.addAll(sharedFiles(key, null));
             if (oldFiles != null) {
                 for (int i = 0; i < oldFiles.length(); i++) {
                     String f = oldFiles.optString(i);
@@ -674,40 +1453,80 @@ public final class PipCore {
         JSONObject entry = new JSONObject();
         entry.put("version", resolvedVersion);
         entry.put("files", new JSONArray(files));
+        java.util.Set<String> recordedExtras = new java.util.HashSet<>();
+        if (existing != null) {
+            JSONArray prev = existing.optJSONArray("extras");
+            if (prev != null) {
+                for (int i = 0; i < prev.length(); i++) {
+                    recordedExtras.add(prev.optString(i, ""));
+                }
+            }
+        }
+        if (extras != null) recordedExtras.addAll(extras);
+        entry.put("extras", new JSONArray(recordedExtras));
+        entry.put("complete", false);
         meta.put(key, entry);
         saveMeta(meta);
         notes.add("已安装 " + name + " " + resolvedVersion);
         boolean depFailed = false;
-        if (depth < 3) {
+        if (depth < 12) {
             List<String> deps = resolved.deps;
             if (resolved.depsFromMetadata) deps = readMetadataDeps(files);
             if (deps != null) {
-                for (String dep : deps) {
-                    if (dep.contains("extra ==") || dep.contains("extra==")) continue;
-                    if (dep.contains("sys_platform") && dep.contains("win")) continue;
-                    if (dep.contains("platform_system") && dep.contains("Windows")) continue;
-                    if (dep.contains("sys_platform") && dep.contains("darwin")) continue;
-                    if (dep.contains("sys_platform") && dep.contains("win32")) continue;
-                    Matcher m = Pattern.compile("^\\s*([A-Za-z0-9_.-]+)").matcher(dep);
-                    if (m.find()) {
-                        try {
-                            installRecursive(m.group(1), null, depth + 1, visiting, notes, progress);
-                        } catch (Exception e) {
+                for (String depText : deps) {
+                    Dep dep = parseDep(depText);
+                    if (dep.name.isEmpty()) continue;
+                    if (!dep.directUrl.isEmpty()) {
+                        depFailed = true;
+                        notes.add("依赖 " + dep.name
+                                + " 是直接引用，暂不支持自动安装");
+                        continue;
+                    }
+                    if (!markerApplies(dep.marker, extras)) continue;
+                    try {
+                        if (!installRecursive(dep.name, null, dep.spec,
+                                dep.extras, depth + 1, visiting,
+                                notes, progress)) {
                             depFailed = true;
-                            notes.add("依赖 " + m.group(1) + " 安装失败：" + friendlyError(e));
                         }
+                    } catch (Exception e) {
+                        depFailed = true;
+                        notes.add("依赖 " + dep.name + " 安装失败："
+                                + friendlyError(e));
                     }
                 }
             }
+        } else {
+            depFailed = true;
+            notes.add(name + " 依赖层级过深，更深的依赖未自动安装");
+        }
+        // Keep the entry with complete=false on failure: deleting
+        // it left files+dist-info behind as a ghost package that
+        // listed as installed but could not be uninstalled, and
+        // the parent still claimed success. Retry re-resolves.
+        JSONObject meta2 = loadMeta();
+        JSONObject entry2 = meta2.optJSONObject(key);
+        if (entry2 != null) {
+            entry2.put("complete", !depFailed);
+            saveMeta(meta2);
         }
         if (depFailed) {
-            // Don't mark as installed: retrying must re-resolve deps
-            // instead of reporting "already installed".
-            JSONObject meta2 = loadMeta();
-            meta2.remove(key);
-            saveMeta(meta2);
             notes.add(name + " 本体已下载但依赖没装全，再装一次会重试依赖");
         }
+        return !depFailed;
+    }
+
+    private boolean extrasRecorded(JSONObject entry,
+            java.util.Set<String> extras) {
+        if (extras == null || extras.isEmpty()) return true;
+        JSONArray recorded = entry.optJSONArray("extras");
+        java.util.Set<String> have = new java.util.HashSet<>();
+        if (recorded != null) {
+            for (int i = 0; i < recorded.length(); i++) {
+                have.add(recorded.optString(i, ""));
+            }
+        }
+        return have.containsAll(extras);
     }
 
     /** Requires-Dist lines from the installed wheel's METADATA (mirror path). */
@@ -715,13 +1534,38 @@ public final class PipCore {
         List<String> deps = new ArrayList<>();
         for (String f : files) {
             if (f.endsWith(".dist-info/METADATA")) {
-                try {
-                    String text = Io.read(new File(prefs.sitePackagesDir(), f));
-                    for (String line : text.split("\n")) {
-                        if (line.startsWith("Requires-Dist:")) {
-                            deps.add(line.substring("Requires-Dist:".length()).trim());
+                // Stream with a cap: a wheel may legally carry a
+                // huge METADATA (single-file budget is 256MB) and
+                // reading it whole would OOM after a good install.
+                // Requires-Dist lives in the header block, so
+                // stopping at the cap loses nothing real.
+                try (java.io.BufferedReader reader =
+                             new java.io.BufferedReader(
+                                     new java.io.InputStreamReader(
+                                             new LimitedInputStream(
+                                                     new java.io.FileInputStream(
+                                                             new File(prefs.sitePackagesDir(), f)),
+                                                     MAX_METADATA_BYTES),
+                                             StandardCharsets.UTF_8))) {
+                    String line;
+                    StringBuilder cur = null;
+                    while ((line = reader.readLine()) != null) {
+                        // Header block ends at the first blank
+                        // line; the long description below must
+                        // not yield phantom dependencies.
+                        if (line.isEmpty()) break;
+                        if ((line.startsWith(" ") || line.startsWith("\t"))
+                                && cur != null) {
+                            cur.append(' ').append(line.trim());
+                            continue;
                         }
+                        if (cur != null) deps.add(cur.toString());
+                        cur = line.startsWith("Requires-Dist:")
+                                ? new StringBuilder(line.substring(
+                                        "Requires-Dist:".length()).trim())
+                                : null;
                     }
+                    if (cur != null) deps.add(cur.toString());
                 } catch (Exception ignored) {}
                 break;
             }
@@ -735,29 +1579,50 @@ public final class PipCore {
      * synthesize dist-info from PKG-INFO. Native extensions inside
      * mean it is not pure: refuse instead of half-installing.
      */
-    private List<String> downloadAndExtractSdist(String url, String name,
-            String version, Progress progress) throws Exception {
+    private List<String> downloadAndExtractSdist(Resolved resolved,
+            String name, String version, Progress progress)
+            throws Exception {
+        String url = resolved.wheelUrl;
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(10000);
-        conn.setReadTimeout(30000);
+        conn.setReadTimeout(60000);
         conn.setRequestProperty("User-Agent", "PyNova/" + BuildConfig.VERSION_NAME);
         if (conn.getResponseCode() != 200) {
             throw new IllegalStateException("下载失败 " + conn.getResponseCode());
+        }
+        if (conn.getContentLengthLong() > MAX_DOWNLOAD_BYTES) {
+            conn.disconnect();
+            throw new IllegalStateException(name + " 安装包超过下载上限（"
+                    + (MAX_DOWNLOAD_BYTES / 1024 / 1024) + "MB），已中止");
         }
         File tmpDir = new File(ctx.getCacheDir(),
                 "sdist-" + normalize(name) + "-" + System.currentTimeMillis());
         tmpDir.mkdirs();
         try {
             String lower = url.toLowerCase(Locale.US);
-            try (InputStream in = conn.getInputStream()) {
+            long contentLength = conn.getContentLengthLong();
+            java.security.MessageDigest md =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            LimitedInputStream limited = new LimitedInputStream(
+                    new java.security.DigestInputStream(
+                            conn.getInputStream(), md),
+                    MAX_DOWNLOAD_BYTES);
+            try (InputStream in = limited) {
                 if (lower.contains(".zip")) {
                     extractZip(in, tmpDir);
                 } else {
                     extractTarGz(in, tmpDir);
                 }
+                // Extractors stop before the archive tail (zip
+                // central directory, gzip CRC): drain so the
+                // digest/size cover the whole file, then verify
+                // before anything is copied into place.
+                drainToEof(in);
             } finally {
                 conn.disconnect();
             }
+            verifyDownload(name, resolved, limited.readCount(),
+                    contentLength, md);
             File root = tmpDir;
             File[] top = tmpDir.listFiles();
             if (top != null && top.length == 1 && top[0].isDirectory()) {
@@ -771,8 +1636,11 @@ public final class PipCore {
                         + " 源码包含原生扩展，不是纯 Python 包，暂不支持。"
                         + nativeAlternative(name));
             }
-            File destRoot = prefs.sitePackagesDir();
+            File destRoot = new File(ctx.getCacheDir(),
+                    "pip-stage-sdist-" + normalize(name) + "-"
+                            + System.currentTimeMillis());
             destRoot.mkdirs();
+          try {
             List<String> files = new ArrayList<>();
             File[] children = srcRoot.listFiles();
             if (children != null) {
@@ -806,7 +1674,8 @@ public final class PipCore {
             diDir.mkdirs();
             File pkgInfo = new File(root, "PKG-INFO");
             String metadata;
-            if (pkgInfo.isFile()) {
+            if (pkgInfo.isFile()
+                    && pkgInfo.length() <= MAX_METADATA_BYTES) {
                 metadata = Io.read(pkgInfo);
             } else {
                 metadata = "Metadata-Version: 2.1\nName: " + name
@@ -814,17 +1683,32 @@ public final class PipCore {
             }
             Io.write(new File(diDir, "METADATA"), metadata);
             files.add(distInfo + "/METADATA");
+            commitStaged(destRoot, files);
             return files;
+          } finally {
+            deleteRecursively(destRoot);
+          }
         } finally {
             deleteRecursively(tmpDir);
         }
     }
 
     private static boolean dirHasPython(File dir) {
+        return dirHasPython(dir, 0);
+    }
+
+    /** Recursive: PEP 420 namespace packages have no __init__.py
+     *  at the top and .py only in subpackages. */
+    private static boolean dirHasPython(File dir, int depth) {
+        if (depth > 6) return false;
         File[] kids = dir.listFiles();
         if (kids == null) return false;
         for (File k : kids) {
-            if (k.isFile() && k.getName().endsWith(".py")) return true;
+            String n = k.getName();
+            if (k.isFile() && n.endsWith(".py")) return true;
+            if (k.isDirectory() && !n.equals("tests") && !n.equals("test")
+                    && !n.equals("__pycache__") && !n.startsWith(".")
+                    && dirHasPython(k, depth + 1)) return true;
         }
         return false;
     }
@@ -879,53 +1763,91 @@ public final class PipCore {
     private static void extractZip(InputStream in, File dest)
             throws Exception {
         String rootPath = dest.getCanonicalPath();
+        ExtractBudget budget = new ExtractBudget();
         try (ZipInputStream zip = new ZipInputStream(in)) {
             ZipEntry entry;
             byte[] buf = new byte[8192];
             while ((entry = zip.getNextEntry()) != null) {
+                budget.onEntry(entry.getName());
                 File out = new File(dest, entry.getName());
-                if (!out.getCanonicalPath().startsWith(rootPath)) {
+                String cp = out.getCanonicalPath();
+                if (!cp.equals(rootPath) && !cp.startsWith(rootPath + File.separator)) {
                     throw new IllegalStateException("安装包包含非法路径，已中止");
                 }
                 if (entry.isDirectory()) {
                     out.mkdirs();
+                    drainEntry(zip, budget);
                     continue;
+                }
+                if (cp.equals(rootPath)) {
+                    throw new IllegalStateException("安装包包含非法路径，已中止");
+                }
+                if (entry.getSize() > MAX_EXTRACT_FILE_BYTES) {
+                    budget.onBytes(0, entry.getSize()); // throws
                 }
                 File parent = out.getParentFile();
                 if (parent != null) parent.mkdirs();
+                long fileTotal = 0;
                 try (FileOutputStream fos = new FileOutputStream(out)) {
                     int n;
-                    while ((n = zip.read(buf)) != -1) fos.write(buf, 0, n);
+                    while ((n = zip.read(buf)) != -1) {
+                        fileTotal += n;
+                        budget.onBytes(n, fileTotal);
+                        fos.write(buf, 0, n);
+                    }
                 }
             }
         }
     }
 
-    /** Minimal ustar reader for .tar.gz sdists. */
+    /** Minimal ustar reader for .tar.gz sdists. Symlink/hardlink
+     *  and other non-regular entries are skipped (never created),
+     *  but their payload still counts against the budget. */
     private static void extractTarGz(InputStream in, File dest)
             throws Exception {
         String rootPath = dest.getCanonicalPath();
+        ExtractBudget budget = new ExtractBudget();
         try (java.util.zip.GZIPInputStream gz =
                      new java.util.zip.GZIPInputStream(in)) {
             byte[] header = new byte[512];
             while (true) {
                 int read = readFully(gz, header);
-                if (read < 512) break;
+                if (read == 0) break;
+                if (read < 512) {
+                    throw new IllegalStateException(
+                            "源码包不完整（下载被截断），已中止");
+                }
                 boolean empty = true;
                 for (byte b : header) if (b != 0) { empty = false; break; }
                 if (empty) break;
                 String name = tarString(header, 0, 100);
                 String prefix = tarString(header, 345, 155);
                 if (!prefix.isEmpty()) name = prefix + "/" + name;
+                if ((header[124] & 0x80) != 0) {
+                    // Base-256 size encoding: refuse instead of
+                    // misreading the payload as further headers.
+                    throw new IllegalStateException(
+                            "源码包 tar 格式不受支持，已中止");
+                }
                 long size = tarOctal(header, 124, 12);
                 char type = (char) header[156];
+                budget.onEntry(name);
                 File out = new File(dest, name);
-                if (!out.getCanonicalPath().startsWith(rootPath)) {
+                String cp = out.getCanonicalPath();
+                if (!cp.equals(rootPath) && !cp.startsWith(rootPath + File.separator)) {
                     throw new IllegalStateException("安装包包含非法路径，已中止");
                 }
+                // Count the declared payload up front: oversize
+                // entries abort before a byte is written.
+                budget.onBytes(size, size);
                 if (type == '5') {
                     out.mkdirs();
+                    skipFully(gz, size);
                 } else if (type == '0' || type == '\0') {
+                    if (cp.equals(rootPath)) {
+                        throw new IllegalStateException(
+                                "安装包包含非法路径，已中止");
+                    }
                     File parent = out.getParentFile();
                     if (parent != null) parent.mkdirs();
                     try (FileOutputStream fos = new FileOutputStream(out)) {
@@ -934,7 +1856,10 @@ public final class PipCore {
                         while (left > 0) {
                             int n = gz.read(buf, 0,
                                     (int) Math.min(buf.length, left));
-                            if (n == -1) break;
+                            if (n == -1) {
+                                throw new IllegalStateException(
+                                        "源码包不完整（下载被截断），已中止");
+                            }
                             fos.write(buf, 0, n);
                             left -= n;
                         }
@@ -965,7 +1890,10 @@ public final class PipCore {
         byte[] buf = new byte[8192];
         while (left > 0) {
             int n = in.read(buf, 0, (int) Math.min(buf.length, left));
-            if (n == -1) break;
+            if (n == -1) {
+                throw new IllegalStateException(
+                        "源码包不完整（下载被截断），已中止");
+            }
             left -= n;
         }
     }
@@ -980,26 +1908,113 @@ public final class PipCore {
     private static long tarOctal(byte[] header, int off, int len) {
         String text = tarString(header, off, len).trim();
         if (text.isEmpty()) return 0;
+        // Strict: a negative/invalid size used to return a
+        // negative budget credit (or 0 while payload bytes were
+        // skipped uncounted), bypassing the extract caps.
+        long v;
         try {
-            return Long.parseLong(text, 8);
+            v = Long.parseLong(text, 8);
         } catch (NumberFormatException e) {
-            return 0;
+            throw new IllegalStateException(
+                    "源码包 tar 大小字段非法，已中止");
+        }
+        if (v < 0) {
+            throw new IllegalStateException(
+                    "源码包 tar 大小字段非法，已中止");
+        }
+        return v;
+    }
+
+    /**
+     * Commit staged files into site-packages with rollback: every
+     * overwritten file is first moved to a backup dir, and any
+     * failure restores the previous tree, so a half-downloaded or
+     * corrupt package never leaves a broken half-install behind.
+     */
+    private void commitStaged(File staging, List<String> files)
+            throws Exception {
+        File destRoot = prefs.sitePackagesDir();
+        destRoot.mkdirs();
+        String destRootPath = destRoot.getCanonicalPath();
+        File backup = new File(ctx.getCacheDir(),
+                "pip-backup-" + System.currentTimeMillis());
+        List<String> committed = new ArrayList<>();
+        List<String> backedUp = new ArrayList<>();
+        try {
+            for (String rel : files) {
+                File src = new File(staging, rel);
+                File dst = new File(destRoot, rel);
+                String dstPath = dst.getCanonicalPath();
+                if (!dstPath.startsWith(destRootPath + File.separator)) {
+                    throw new IllegalStateException(
+                            "安装包包含非法路径，已中止，旧版本未受影响");
+                }
+                if (dst.isFile()) {
+                    File bak = new File(backup, rel);
+                    File bp = bak.getParentFile();
+                    if (bp != null) bp.mkdirs();
+                    if (!dst.renameTo(bak)) {
+                        copyFile(dst, bak);
+                        dst.delete();
+                    }
+                    backedUp.add(rel);
+                }
+                File parent = dst.getParentFile();
+                if (parent != null) parent.mkdirs();
+                if (!src.renameTo(dst)) {
+                    copyFile(src, dst);
+                    src.delete();
+                }
+                committed.add(rel);
+            }
+        } catch (Exception e) {
+            for (String rel : committed) {
+                new File(destRoot, rel).delete();
+            }
+            for (String rel : backedUp) {
+                File bak = new File(backup, rel);
+                File dst = new File(destRoot, rel);
+                File parent = dst.getParentFile();
+                if (parent != null) parent.mkdirs();
+                if (!bak.renameTo(dst)) {
+                    try { copyFile(bak, dst); } catch (Exception ignored) {}
+                }
+            }
+            throw e;
+        } finally {
+            deleteRecursively(backup);
         }
     }
 
-    private List<String> downloadAndUnzip(String url, String name, Progress progress) throws Exception {
+    private List<String> downloadAndUnzip(Resolved resolved,
+            String name, Progress progress) throws Exception {
+        String url = resolved.wheelUrl;
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(10000);
-        conn.setReadTimeout(30000);
+        conn.setReadTimeout(60000);
         conn.setRequestProperty("User-Agent", "PyNova/" + BuildConfig.VERSION_NAME);
         if (conn.getResponseCode() != 200) {
             throw new IllegalStateException("下载失败 " + conn.getResponseCode());
         }
         long total = conn.getContentLengthLong();
-        File destRoot = prefs.sitePackagesDir();
+        if (total > MAX_DOWNLOAD_BYTES) {
+            conn.disconnect();
+            throw new IllegalStateException(name + " 安装包超过下载上限（"
+                    + (MAX_DOWNLOAD_BYTES / 1024 / 1024) + "MB），已中止");
+        }
+        // Stage in cache first; site-packages is only touched by
+        // commitStaged after the whole wheel downloaded cleanly.
+        File destRoot = new File(ctx.getCacheDir(),
+                "pip-stage-" + normalize(name) + "-"
+                        + System.currentTimeMillis());
+        destRoot.mkdirs();
         String rootPath = destRoot.getCanonicalPath();
         List<String> files = new ArrayList<>();
-        java.io.InputStream raw = conn.getInputStream();
+        java.security.MessageDigest md =
+                java.security.MessageDigest.getInstance("SHA-256");
+        java.io.InputStream raw = new java.security.DigestInputStream(
+                conn.getInputStream(), md);
+        final long[] downloaded = {0};
         java.io.FilterInputStream counting = new java.io.FilterInputStream(raw) {
             long read;
             long lastReport;
@@ -1008,6 +2023,13 @@ public final class PipCore {
                 int n = super.read(b, off, len);
                 if (n > 0) {
                     read += n;
+                    downloaded[0] = read;
+                    if (read > MAX_DOWNLOAD_BYTES) {
+                        throw new java.io.IOException(name
+                                + " 安装包超过下载上限（"
+                                + (MAX_DOWNLOAD_BYTES / 1024 / 1024)
+                                + "MB），已中止");
+                    }
                     long now = System.currentTimeMillis();
                     if (progress != null && now - lastReport >= 200) {
                         lastReport = now;
@@ -1032,60 +2054,176 @@ public final class PipCore {
                 return n;
             }
         };
+        ExtractBudget budget = new ExtractBudget();
+        java.util.Set<String> seenFiles = new java.util.HashSet<>();
         try (ZipInputStream zip = new ZipInputStream(counting)) {
             ZipEntry entry;
             byte[] buf = new byte[8192];
             while ((entry = zip.getNextEntry()) != null) {
+                budget.onEntry(entry.getName());
                 File out = new File(destRoot, entry.getName());
-                if (!out.getCanonicalPath().startsWith(rootPath)) {
+                String cp = out.getCanonicalPath();
+                if (!cp.equals(rootPath) && !cp.startsWith(rootPath + File.separator)) {
                     throw new IllegalStateException("安装包包含非法路径，已中止");
                 }
                 if (entry.isDirectory()) {
                     out.mkdirs();
+                    drainEntry(zip, budget);
                     continue;
+                }
+                if (cp.equals(rootPath)) {
+                    throw new IllegalStateException("安装包包含非法路径，已中止");
+                }
+                if (entry.getSize() > MAX_EXTRACT_FILE_BYTES) {
+                    budget.onBytes(0, entry.getSize()); // throws
                 }
                 File parent = out.getParentFile();
                 if (parent != null) parent.mkdirs();
+                long fileTotal = 0;
                 try (FileOutputStream fos = new FileOutputStream(out)) {
                     int n;
-                    while ((n = zip.read(buf)) != -1) fos.write(buf, 0, n);
+                    while ((n = zip.read(buf)) != -1) {
+                        fileTotal += n;
+                        budget.onBytes(n, fileTotal);
+                        fos.write(buf, 0, n);
+                    }
                 }
-                files.add(entry.getName());
+                if (seenFiles.add(entry.getName())) {
+                    files.add(entry.getName());
+                }
             }
+            // ZipInputStream stops at the central directory:
+            // drain the tail so size/sha256 cover the whole
+            // wheel, verify before commitStaged below.
+            drainToEof(counting);
+            verifyDownload(name, resolved, downloaded[0],
+                    total, md);
+        } catch (Exception e) {
+            deleteRecursively(destRoot);
+            throw e;
         } finally {
             conn.disconnect();
+        }
+        boolean hasMetadata = false;
+        for (String f : files) {
+            if (f.endsWith(".dist-info/METADATA")) hasMetadata = true;
+        }
+        if (!hasMetadata) {
+            deleteRecursively(destRoot);
+            throw new IllegalStateException(name
+                    + " 安装包不完整（缺 METADATA），已中止，旧版本未受影响");
+        }
+        try {
+            commitStaged(destRoot, files);
+        } finally {
+            deleteRecursively(destRoot);
         }
         return files;
     }
 
     /** Deletes the package files, its dist-info and now-empty folders. */
     public boolean uninstall(String name) {
+        MUTATION_LOCK.lock();
+        try {
+            return uninstallLocked(name);
+        } finally {
+            MUTATION_LOCK.unlock();
+        }
+    }
+
+    /** Files still referenced by other pip entries or GitHub
+     *  packs (namespace-package __init__, shared data files).
+     *  Uninstall / version-switch must never delete these, or the
+     *  other package breaks while its meta still claims installed. */
+    private Set<String> sharedFiles(String excludePipKey,
+            String excludePackId) {
+        Set<String> shared = new HashSet<>();
+        JSONObject meta = loadMeta();
+        Iterator<String> keys = meta.keys();
+        while (keys.hasNext()) {
+            String other = keys.next();
+            if (other.equals(excludePipKey)) continue;
+            JSONObject o = meta.optJSONObject(other);
+            JSONArray f = o == null ? null : o.optJSONArray("files");
+            if (f != null) {
+                for (int i = 0; i < f.length(); i++) {
+                    shared.add(f.optString(i, ""));
+                }
+            }
+        }
+        JSONObject packMeta = loadPackMeta();
+        Iterator<String> packKeys = packMeta.keys();
+        while (packKeys.hasNext()) {
+            String other = packKeys.next();
+            if (other.equals(excludePackId)) continue;
+            JSONObject o = packMeta.optJSONObject(other);
+            JSONArray f = o == null ? null : o.optJSONArray("files");
+            if (f != null) {
+                for (int i = 0; i < f.length(); i++) {
+                    shared.add(f.optString(i, ""));
+                }
+            }
+        }
+        return shared;
+    }
+
+    /** Meta alone is not proof of install: files deleted by hand
+     *  (file manager, cleanup) left a record that made every later
+     *  install skip as "already installed" while import failed. */
+    private boolean metaFilesIntact(JSONObject entry) {
+        JSONArray files = entry == null ? null : entry.optJSONArray("files");
+        if (files == null || files.length() == 0) return false;
+        File root = prefs.sitePackagesDir();
+        int present = 0;
+        for (int i = 0; i < files.length(); i++) {
+            if (new File(root, files.optString(i)).isFile()) present++;
+        }
+        return present * 2 >= files.length();
+    }
+
+    private boolean uninstallLocked(String name) {
         String key = normalize(name);
         JSONObject meta = loadMeta();
         JSONObject entry = meta.optJSONObject(key);
-        if (entry == null) return false;
+        Set<String> shared = sharedFiles(key, null);
         File root = prefs.sitePackagesDir();
         List<File> parents = new ArrayList<>();
-        JSONArray files = entry.optJSONArray("files");
+        JSONArray files = entry == null ? null : entry.optJSONArray("files");
+        if (entry == null) {
+            // Ghost package: dist-info on disk (listed as
+            // installed) but no meta record — dependency-failure
+            // cleanup and lost meta used to make it undeletable.
+            // Rebuild the file list from dist-info/RECORD.
+            files = ghostRecordFiles(key, root);
+            if (files == null) return false;
+        }
         if (files != null) {
             for (int i = 0; i < files.length(); i++) {
+                if (shared.contains(files.optString(i))) continue;
                 File f = new File(root, files.optString(i));
                 if (!insideSitePackages(f)) continue;
                 File parent = f.getParentFile();
                 f.delete();
+                deletePycacheFor(f);
                 if (parent != null) parents.add(parent);
             }
         }
         File[] children = root.listFiles();
         if (children != null) {
-            String dash = key + "-";
-            String under = key.replace('-', '_') + "-";
             for (File child : children) {
-                String n = child.getName().toLowerCase(Locale.US);
-                if (child.isDirectory() && n.endsWith(".dist-info")
-                        && (n.startsWith(dash) || n.startsWith(under))) {
-                    deleteRecursively(child);
+                String n = child.getName();
+                if (!child.isDirectory()
+                        || !n.toLowerCase(Locale.US).endsWith(".dist-info")) continue;
+                String base = n.substring(0, n.length() - ".dist-info".length());
+                int dash = base.lastIndexOf('-');
+                String pkg = dash > 0 ? base.substring(0, dash) : base;
+                if (!normalize(pkg).equals(key)) continue;
+                // A pack may have shipped this same dist-info.
+                boolean referenced = false;
+                for (String s : shared) {
+                    if (s.startsWith(n + "/")) { referenced = true; break; }
                 }
+                if (!referenced) deleteRecursively(child);
             }
         }
         parents.sort((a, b) -> b.getPath().length() - a.getPath().length());
@@ -1099,6 +2237,75 @@ public final class PipCore {
         meta.remove(key);
         saveMeta(meta);
         return true;
+    }
+
+    private JSONArray ghostRecordFiles(String key, File root) {
+        File[] children = root.listFiles();
+        if (children == null) return null;
+        for (File child : children) {
+            String n = child.getName();
+            if (!child.isDirectory()
+                    || !n.toLowerCase(Locale.US).endsWith(".dist-info")) {
+                continue;
+            }
+            String base = n.substring(0, n.length() - ".dist-info".length());
+            int dash = base.lastIndexOf('-');
+            String pkg = dash > 0 ? base.substring(0, dash) : base;
+            if (!normalize(pkg).equals(key)) continue;
+            JSONArray files = new JSONArray();
+            File record = new File(child, "RECORD");
+            if (record.isFile()) {
+                try {
+                    for (String line : Io.read(record).split("\\n")) {
+                        String path = recordFirstField(line);
+                        if (!path.isEmpty() && !path.startsWith("..")) {
+                            files.put(path);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            return files;
+        }
+        return null;
+    }
+
+    /** RECORD is CSV: a path containing a comma is quoted
+     *  ("pkg/a,b.py",hash) — splitting on the first comma left
+     *  that file behind on ghost uninstall (emulator-verified
+     *  132). Parse the first CSV field properly. */
+    private static String recordFirstField(String line) {
+        String s = line.trim();
+        if (!s.startsWith("\"")) {
+            int comma = s.indexOf(',');
+            return (comma >= 0 ? s.substring(0, comma) : s).trim();
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"') {
+                if (i + 1 < s.length() && s.charAt(i + 1) == '"') {
+                    out.append('"');
+                    i++;
+                } else {
+                    break;
+                }
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString().trim();
+    }
+
+    private void deletePycacheFor(File f) {
+        String n = f.getName();
+        if (!n.endsWith(".py") || f.getParentFile() == null) return;
+        File cache = new File(f.getParentFile(), "__pycache__");
+        String stem = n.substring(0, n.length() - 3) + ".";
+        File[] pycs = cache.listFiles((d, name) ->
+                name.startsWith(stem) && name.endsWith(".pyc"));
+        if (pycs != null) for (File pyc : pycs) pyc.delete();
+        cache.delete();
     }
 
     private boolean insideSitePackages(File f) {
@@ -1117,6 +2324,7 @@ public final class PipCore {
     }
 
     private static void deleteRecursively(File f) {
+        if (Io.isSymlink(f)) { f.delete(); return; }
         File[] children = f.listFiles();
         if (children != null) {
             for (File child : children) deleteRecursively(child);
@@ -1165,6 +2373,26 @@ public final class PipCore {
             {"zope-interface", "zope.interface 接口", "pynova-pack-zope-interface.zip", "201350", "23f7a3c481aab688f62835be7cb825ec8314707852c57fe73dc131f971d1413c", "import zope.interface"},
             {"cytoolz", "cytoolz 函数工具", "pynova-pack-cytoolz.zip", "399478", "3f1dd0a3126f9e69fff2076ac465902fa81f061c7849e9b71e95fe69873f6c4c", "import cytoolz"},
             {"ruamel-yaml-clib", "ruamel.yaml.clib YAML 加速", "pynova-pack-ruamel-yaml-clib.zip", "120023", "f0cf32ab4663b9a896c7d5fb2385e9db614ae2323aa1bb60d67926bfc5021af6", "import ruamel.yaml.clib"},
+            {"multidict", "multidict 多值字典", "pynova-pack-multidict.zip", "29875", "c2ed6ac491d5d667414a8341d50a57c77bfbdd7bf86d86422bd24f6c236f7db4", "import multidict"},
+            {"yarl", "yarl URL 处理", "pynova-pack-yarl.zip", "109786", "a35e65c5922de111cea984c2999bd25309213c40482f0411bc80879adfee147d", "import yarl"},
+            {"frozenlist", "frozenlist 冻结列表", "pynova-pack-frozenlist.zip", "13409", "4fc0b1ffbb09139c133dc3405da9b1352ac6b821eacc484c2abc93bd219fb18d", "import frozenlist"},
+            {"cymem", "cymem 内存池", "pynova-pack-cymem.zip", "37165", "63b703b27f7618a08cea0fe0a5052714816a6bc6c18745e38515b17e0aa18a93", "import cymem"},
+            {"preshed", "preshed 哈希表", "pynova-pack-preshed.zip", "174847", "b53d2da79d746ac25542203ef9abc5f79cd046b3e4722d29adbfcdfba63a913b", "import preshed"},
+            {"murmurhash", "murmurhash 哈希", "pynova-pack-murmurhash.zip", "23957", "ae31e77eb512e0abf7f69bfccdfcf269d37393ad8255511fb042441b30386e17", "import murmurhash"},
+            {"srsly", "srsly 序列化工具", "pynova-pack-srsly.zip", "491865", "c2a6a34cf8dd3998d77b650155f5e9bfe2444ab0e9e7b2af70189b5ab1ee5397", "import srsly"},
+            {"astropy", "astropy 天文计算", "pynova-pack-astropy.zip", "13658542", "d76e4145c384b807f8b6a2914160975d25b81ae9043a4d971cb7c3759161a64f", "import astropy"},
+            {"contourpy", "contourpy 等高线", "pynova-pack-contourpy.zip", "5057778", "499224b93f21acfee4ce19cc1ce9dfc935ee4aac8605420eda8f330d714f7f37", "import contourpy"},
+            {"kiwisolver", "kiwisolver 约束求解", "pynova-pack-kiwisolver.zip", "70355", "b2b337562b8cbd972400ec574a28e7dc541127401c29949a454b43c37f007e84", "import kiwisolver"},
+            {"lameenc", "lameenc MP3 编码", "pynova-pack-lameenc.zip", "463316", "5b51d824c5ad3ad6032beaf0afe0ce06c77561efb3a54f14889ff11720b7266d", "import lameenc"},
+            {"lru-dict", "lru-dict LRU 缓存", "pynova-pack-lru-dict.zip", "10204", "5e2f0a51de3e20c6555fb06ca3349001b15cc7f585f3c504edfbfb43e6f3f190", "import lru"},
+            {"miniaudio", "miniaudio 音频", "pynova-pack-miniaudio.zip", "572414", "039c342d610cba4c9faa7523f8fe8a8afca25467e045aefa844f19a5149d8c7e", "import miniaudio"},
+            {"pycocotools", "pycocotools COCO 数据集", "pynova-pack-pycocotools.zip", "6094060", "e5468698d7662d84dd7a8b8139eb99f197ec335c336ee51927cfbcf9521579af", "import pycocotools"},
+            {"pycurl", "pycurl HTTP 客户端", "pynova-pack-pycurl.zip", "520488", "03ef3969fb514e892af67037093a7e2736471751dc1568e94664edbaae983bb9", "import pycurl"},
+            {"pyerfa", "pyerfa 天文历算", "pynova-pack-pyerfa.zip", "5154369", "0a47f7071b36785c3df5cc4097033080e9e4054c61ce203846a455f37b8acd45", "import erfa"},
+            {"soxr", "soxr 音频重采样", "pynova-pack-soxr.zip", "5214275", "7000437fc1101db68a1f910b51dfbaaab1de4521c20223b57523d6c254967436", "import soxr"},
+            {"typed-ast", "typed-ast 类型 AST", "pynova-pack-typed-ast.zip", "185745", "a9a157ffa0e5307125ea51f9be3cac67e711fa6fcd91dce495cea8bd938ee4ca", "import typed_ast"},
+            {"aubio", "aubio 音频分析", "pynova-pack-aubio.zip", "4962689", "464ec3c5a6d059b9247040057a8f614bd2e4162e8ea4209a3ce105d839b8885b", "import aubio"},
+            {"jpegio", "jpegio JPEG 读写", "pynova-pack-jpegio.zip", "5094831", "d86df0727908dab92f1888c1a92187d6e932b2bf5a18535ff0d26ef6789a0216", "import jpegio"},
     };
 
     public File packMetaFile() {
@@ -1180,10 +2408,16 @@ public final class PipCore {
         // run per row and re-read+reparsed the file every time.
         try {
             File f = packMetaFile();
+            if (packMetaCache != null
+                    && f.getAbsolutePath().equals(packMetaPath)
+                    && statValidated(packMetaPath)) {
+                return packMetaCache;
+            }
             long stamp = f.isFile()
                     ? f.lastModified() * 31L + f.length() : -1L;
             if (packMetaCache != null && stamp == packMetaStamp
                     && f.getAbsolutePath().equals(packMetaPath)) {
+                markStatValidated(packMetaPath);
                 return packMetaCache;
             }
             JSONObject parsed = f.isFile()
@@ -1191,6 +2425,7 @@ public final class PipCore {
             packMetaCache = parsed;
             packMetaStamp = stamp;
             packMetaPath = f.getAbsolutePath();
+            markStatValidated(packMetaPath);
             return parsed;
         } catch (Exception ignored) {}
         return new JSONObject();
@@ -1203,6 +2438,7 @@ public final class PipCore {
             packMetaCache = meta;
             packMetaStamp = f.lastModified() * 31L + f.length();
             packMetaPath = f.getAbsolutePath();
+            markStatValidated(packMetaPath);
         } catch (Exception ignored) {}
     }
 
@@ -1234,23 +2470,39 @@ public final class PipCore {
                 && !BUILTIN.contains(normalize(name));
     }
 
-    /** True when a GitHub pack providing this package is installed. */
+    private static java.util.Set<String> packProvidedCache;
+    private static long packProvidedStamp = Long.MIN_VALUE;
+
+    /** True when a GitHub pack providing this package is installed.
+     *  The provided-name set is built once per meta stamp instead
+     *  of rescanning every pack for every library row. */
     public boolean packProvides(String name) {
         String key = normalize(name);
         JSONObject meta = loadPackMeta();
-        Iterator<String> keys = meta.keys();
-        while (keys.hasNext()) {
-            String id = keys.next();
-            if (id.equals(key)) return true;
-            JSONObject entry = meta.optJSONObject(id);
-            JSONArray pkgs = entry == null ? null : entry.optJSONArray("packages");
-            if (pkgs != null) {
-                for (int i = 0; i < pkgs.length(); i++) {
-                    if (key.equals(normalize(pkgs.optString(i, "")))) return true;
+        synchronized (PipCore.class) {
+            if (packProvidedCache == null
+                    || packProvidedStamp != packMetaStamp) {
+                java.util.Set<String> provided =
+                        new java.util.HashSet<>();
+                Iterator<String> keys = meta.keys();
+                while (keys.hasNext()) {
+                    String id = keys.next();
+                    provided.add(normalize(id));
+                    JSONObject entry = meta.optJSONObject(id);
+                    JSONArray pkgs = entry == null ? null
+                            : entry.optJSONArray("packages");
+                    if (pkgs != null) {
+                        for (int i = 0; i < pkgs.length(); i++) {
+                            provided.add(normalize(
+                                    pkgs.optString(i, "")));
+                        }
+                    }
                 }
+                packProvidedCache = provided;
+                packProvidedStamp = packMetaStamp;
             }
+            return packProvidedCache.contains(key);
         }
-        return false;
     }
 
     private static String sha256Hex(byte[] data) throws Exception {
@@ -1262,6 +2514,15 @@ public final class PipCore {
 
     /** Blocking; call off the UI thread. */
     public void installGithubPack(String[] pack, Progress progress) throws Exception {
+        MUTATION_LOCK.lock();
+        try {
+            installGithubPackLocked(pack, progress);
+        } finally {
+            MUTATION_LOCK.unlock();
+        }
+    }
+
+    private void installGithubPackLocked(String[] pack, Progress progress) throws Exception {
         String id = pack[0];
         String url = PACK_BASE_URL + pack[2];
         if (progress != null) progress.onProgress("正在从 GitHub 下载 " + pack[1] + " …");
@@ -1280,8 +2541,19 @@ public final class PipCore {
             conn.disconnect();
             throw new IllegalStateException("GitHub 下载失败，返回 " + code);
         }
+        long declaredSize = -1;
+        try { declaredSize = Long.parseLong(pack[3]); }
+        catch (Exception ignored) {}
+        long downloadCap = declaredSize > 0
+                ? declaredSize + 1024 * 1024 : MAX_DOWNLOAD_BYTES;
+        if (conn.getContentLengthLong() > downloadCap) {
+            conn.disconnect();
+            throw new IllegalStateException(
+                    "库包大小与预期不一致，已丢弃，请重试");
+        }
         byte[] data;
-        try (InputStream in = conn.getInputStream()) {
+        try (InputStream in = new LimitedInputStream(
+                conn.getInputStream(), downloadCap)) {
             // Stream with live progress: percent + MB + speed, so a
             // 10MB pack on slow GitHub never looks stuck.
             long total = conn.getContentLengthLong();
@@ -1330,35 +2602,61 @@ public final class PipCore {
             throw new IllegalStateException("库包校验失败（sha256 不一致），已丢弃，请重试");
         }
         if (progress != null) progress.onProgress("正在解压 " + pack[1] + " …");
-        File root = prefs.sitePackagesDir();
+        File staging = new File(ctx.getCacheDir(),
+                "pip-stage-pack-" + id + "-"
+                        + System.currentTimeMillis());
+        staging.mkdirs();
+        String stagingPath = staging.getCanonicalPath();
         List<String> files = new ArrayList<>();
         List<String> packages = new ArrayList<>();
-        try (ZipInputStream zip = new ZipInputStream(
-                new java.io.ByteArrayInputStream(data))) {
-            ZipEntry entry;
-            byte[] buf = new byte[65536];
-            while ((entry = zip.getNextEntry()) != null) {
-                String name = entry.getName();
-                if (entry.isDirectory() || name.equals("pynova-pack-manifest.json")) {
-                    continue;
-                }
-                File dest = new File(root, name);
-                if (!insideSitePackages(dest)) {
-                    throw new IllegalStateException("库包内有非法路径：" + name);
-                }
-                File parent = dest.getParentFile();
-                if (parent != null) parent.mkdirs();
-                try (java.io.FileOutputStream out = new java.io.FileOutputStream(dest)) {
-                    int n;
-                    while ((n = zip.read(buf)) > 0) out.write(buf, 0, n);
-                }
-                files.add(name);
-                if (name.endsWith(".dist-info/METADATA")) {
-                    String dist = name.substring(0, name.indexOf(".dist-info/"));
-                    int dash = dist.lastIndexOf('-');
-                    if (dash > 0) packages.add(dist.substring(0, dash));
+        try {
+            ExtractBudget budget = new ExtractBudget();
+            java.util.Set<String> seenFiles = new java.util.HashSet<>();
+            try (ZipInputStream zip = new ZipInputStream(
+                    new java.io.ByteArrayInputStream(data))) {
+                ZipEntry entry;
+                byte[] buf = new byte[65536];
+                while ((entry = zip.getNextEntry()) != null) {
+                    String name = entry.getName();
+                    budget.onEntry(name);
+                    if (entry.isDirectory()
+                            || name.equals("pynova-pack-manifest.json")) {
+                        drainEntry(zip, budget);
+                        continue;
+                    }
+                    File dest = new File(staging, name);
+                    String cp = dest.getCanonicalPath();
+                    if (!cp.startsWith(stagingPath + File.separator)) {
+                        throw new IllegalStateException(
+                                "库包内有非法路径：" + name);
+                    }
+                    if (entry.getSize() > MAX_EXTRACT_FILE_BYTES) {
+                        budget.onBytes(0, entry.getSize()); // throws
+                    }
+                    File parent = dest.getParentFile();
+                    if (parent != null) parent.mkdirs();
+                    long fileTotal = 0;
+                    try (java.io.FileOutputStream out =
+                                 new java.io.FileOutputStream(dest)) {
+                        int n;
+                        while ((n = zip.read(buf)) > 0) {
+                            fileTotal += n;
+                            budget.onBytes(n, fileTotal);
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    if (seenFiles.add(name)) files.add(name);
+                    if (name.endsWith(".dist-info/METADATA")) {
+                        String dist = name.substring(
+                                0, name.indexOf(".dist-info/"));
+                        int dash = dist.lastIndexOf('-');
+                        if (dash > 0) packages.add(dist.substring(0, dash));
+                    }
                 }
             }
+            commitStaged(staging, files);
+        } finally {
+            deleteRecursively(staging);
         }
         JSONObject meta = loadPackMeta();
         JSONObject record = new JSONObject();
@@ -1371,20 +2669,19 @@ public final class PipCore {
 
     /** Removes pack files not shared with other installed packs. */
     public boolean uninstallGithubPack(String id) {
+        MUTATION_LOCK.lock();
+        try {
+            return uninstallGithubPackLocked(id);
+        } finally {
+            MUTATION_LOCK.unlock();
+        }
+    }
+
+    private boolean uninstallGithubPackLocked(String id) {
         JSONObject meta = loadPackMeta();
         JSONObject entry = meta.optJSONObject(id);
         if (entry == null) return false;
-        Set<String> shared = new HashSet<>();
-        Iterator<String> keys = meta.keys();
-        while (keys.hasNext()) {
-            String other = keys.next();
-            if (other.equals(id)) continue;
-            JSONObject o = meta.optJSONObject(other);
-            JSONArray f = o == null ? null : o.optJSONArray("files");
-            if (f != null) {
-                for (int i = 0; i < f.length(); i++) shared.add(f.optString(i, ""));
-            }
-        }
+        Set<String> shared = sharedFiles(null, id);
         File root = prefs.sitePackagesDir();
         JSONArray files = entry.optJSONArray("files");
         List<File> parents = new ArrayList<>();
@@ -1414,6 +2711,18 @@ public final class PipCore {
 
     /** Installed packages as [name, version] rows, builtin included. */
     public List<String[]> listInstalled() {
+        // One stat snapshot for the whole scan: isBuiltinDisabled
+        // per builtin plus both meta loads share a single
+        // validation of each file instead of re-statting per row.
+        beginStatSnapshot();
+        try {
+            return listInstalledSnapshot();
+        } finally {
+            endStatSnapshot();
+        }
+    }
+
+    private List<String[]> listInstalledSnapshot() {
         List<String[]> out = new ArrayList<>();
         JSONObject meta = loadMeta();
         List<String> names = new ArrayList<>();
@@ -1483,10 +2792,16 @@ public final class PipCore {
     public synchronized JSONObject loadMeta() {
         try {
             File f = metaFile();
+            if (metaCache != null
+                    && f.getAbsolutePath().equals(metaCachePath)
+                    && statValidated(metaCachePath)) {
+                return metaCache;
+            }
             long stamp = f.isFile()
                     ? f.lastModified() * 31L + f.length() : -1L;
             if (metaCache != null && stamp == metaCacheStamp
                     && f.getAbsolutePath().equals(metaCachePath)) {
+                markStatValidated(metaCachePath);
                 return metaCache;
             }
             JSONObject parsed = f.isFile()
@@ -1494,6 +2809,7 @@ public final class PipCore {
             metaCache = parsed;
             metaCacheStamp = stamp;
             metaCachePath = f.getAbsolutePath();
+            markStatValidated(metaCachePath);
             return parsed;
         } catch (Exception ignored) {}
         return new JSONObject();
@@ -1502,10 +2818,17 @@ public final class PipCore {
     public synchronized void saveMeta(JSONObject meta) {
         try {
             File f = metaFile();
-            Io.write(f, meta.toString());
+            File tmp = new File(f.getParentFile(),
+                    f.getName() + ".tmp");
+            Io.write(tmp, meta.toString());
+            if (!tmp.renameTo(f)) {
+                Io.write(f, meta.toString());
+                tmp.delete();
+            }
             metaCache = meta;
             metaCacheStamp = f.lastModified() * 31L + f.length();
             metaCachePath = f.getAbsolutePath();
+            markStatValidated(metaCachePath);
         } catch (Exception ignored) {}
     }
 

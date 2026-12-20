@@ -1,0 +1,96 @@
+"""PyNova 真窗口 GUI（原生画布）：pygame/Kivy 无 Chaquopy 轮子时的
+最小真窗口路线。坐标为逻辑像素，窗口宽 360、高自适应。
+
+    import pynova_gui as gui
+    w = gui.Window("布局示例")
+    w.label(20, 20, "你好", size=24)
+    count = [0]
+    def tap():
+        count[0] += 1
+        w.set_text("n", f"点了 {count[0]} 次")
+    w.label(20, 70, "点了 0 次", id="n")
+    w.button(20, 120, 140, 48, "点我", on_click=tap)
+    w.show()  # 阻塞到窗口关闭
+"""
+import json
+import threading
+
+_bridge = None
+_current = None
+_closed = threading.Event()
+
+
+def _set_bridge(bridge):
+    global _bridge
+    _bridge = bridge
+
+
+class Window:
+    def __init__(self, title="PyNova GUI", bg="#F7F7F5"):
+        self.title = title
+        self.bg = bg
+        self.items = []
+        self.callbacks = {}
+
+    def _add(self, item):
+        self.items.append(item)
+        return item
+
+    def label(self, x, y, text, size=16, color="#191A18", id=None):
+        return self._add({"type": "label", "x": x, "y": y,
+                          "text": str(text), "size": size,
+                          "color": color, "id": id or ""})
+
+    def button(self, x, y, w, h, text, on_click=None, id=None):
+        bid = id or f"btn{len(self.callbacks)}"
+        if on_click is not None:
+            self.callbacks[bid] = on_click
+        return self._add({"type": "button", "x": x, "y": y, "w": w,
+                          "h": h, "text": str(text), "id": bid})
+
+    def rect(self, x, y, w, h, color="#A18B4E", radius=12):
+        return self._add({"type": "rect", "x": x, "y": y, "w": w,
+                          "h": h, "color": color, "radius": radius})
+
+    def circle(self, cx, cy, r, color="#A18B4E"):
+        return self._add({"type": "circle", "x": cx, "y": cy,
+                          "r": r, "color": color})
+
+    def set_text(self, id, text):
+        for item in self.items:
+            if item.get("id") == id:
+                item["text"] = str(text)
+        if _bridge is not None and _current is self:
+            try:
+                _bridge.updateGui(_state_json())
+            except Exception:
+                pass
+
+    def show(self):
+        global _current
+        if _bridge is None:
+            raise RuntimeError("pynova_gui 只能在 PyNova 运行环境里用")
+        _current = self
+        _closed.clear()
+        _bridge.openGui(_state_json())
+        _closed.wait()
+        _current = None
+
+
+def _state_json():
+    w = _current
+    if w is None:
+        return json.dumps({"title": "PyNova GUI", "bg": "#F7F7F5",
+                           "items": []})
+    return json.dumps({"title": w.title, "bg": w.bg,
+                       "items": w.items}, ensure_ascii=False)
+
+
+def _click(bid):
+    w = _current
+    if w is not None and bid in w.callbacks:
+        w.callbacks[bid]()
+
+
+def _closed_window():
+    _closed.set()

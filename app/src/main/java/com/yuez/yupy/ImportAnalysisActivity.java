@@ -240,6 +240,12 @@ public class ImportAnalysisActivity extends Activity {
     private boolean syntaxBroken;
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        Ui.recreateIfThemeStale(this);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Ui.applyTheme(this);
@@ -248,12 +254,6 @@ public class ImportAnalysisActivity extends Activity {
         projectDir = getIntent().getStringExtra("projectDir");
         if (projectDir == null) projectDir = "";
         String path = getIntent().getStringExtra("codePath");
-        try {
-            if (path != null) code = Io.read(new File(path));
-        } catch (Exception ignored) {}
-        if (code == null) code = "";
-
-        items.addAll(analyze());
 
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
@@ -276,7 +276,7 @@ public class ImportAnalysisActivity extends Activity {
         LinearLayout.LayoutParams half = Ui.lp(0, Ui.dp(this, 48), 1);
         actions.addView(invert, half);
         LinearLayout.LayoutParams half2 = Ui.lp(0, Ui.dp(this, 48), 1);
-        half2.leftMargin = Ui.dp(this, 12);
+        half2.setMarginStart(Ui.dp(this, 12));
         actions.addView(copy, half2);
         root.addView(actions);
 
@@ -292,7 +292,31 @@ public class ImportAnalysisActivity extends Activity {
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
-        render();
+        summary.setText("正在分析…");
+        // File read + full analysis + sibling scan off the UI
+        // thread: a large file/project froze the page on open.
+        new Thread(() -> {
+            try {
+                File f = path == null ? null : new File(path);
+                if (f != null && f.length() <= 4L * 1024 * 1024) {
+                    code = Io.read(f);
+                }
+            } catch (Exception ignored) {}
+            if (code == null) code = "";
+            List<Item> found;
+            try {
+                found = analyze();
+            } catch (Throwable t) {
+                found = new ArrayList<>();
+            }
+            final List<Item> result = found;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                items.clear();
+                items.addAll(result);
+                render();
+            });
+        }, "import-analysis").start();
     }
 
     private void render() {
@@ -336,7 +360,7 @@ public class ImportAnalysisActivity extends Activity {
         box.setTextSize(15);
         box.setContentDescription("选择 " + it.statement);
         LinearLayout.LayoutParams bp = Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28));
-        bp.leftMargin = Ui.dp(this, 12);
+        bp.setMarginStart(Ui.dp(this, 12));
         row.addView(box, bp);
         boxes.add(box);
         styleBox(box, it.checked);
@@ -853,8 +877,11 @@ public class ImportAnalysisActivity extends Activity {
         Pattern top = Pattern.compile(
                 "^(?:async\\s+)?(?:def|class)\\s+(" + IDENT + ")"
                         + "|^(" + IDENT + ")\\s*(?::[^=]+)?=(?!=)");
+        int scanned = 0;
         for (File f : files) {
             if (!f.isFile() || !f.getName().endsWith(".py")) continue;
+            if (f.length() > 2L * 1024 * 1024) continue;
+            if (++scanned > 200) break;
             String mod = f.getName().substring(0, f.getName().length() - 3);
             if (!mod.matches(IDENT)) continue;
             try {

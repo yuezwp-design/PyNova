@@ -282,14 +282,14 @@ public class ConsoleActivity extends Activity {
         status = Ui.text(this, "启动中…", 11, Ui.MUTED, true);
         status.setSingleLine(true);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        status.setMaxWidth(Ui.dp(this, 120));
+        status.setMaxWidth(Ui.dp(this, Ui.isNarrow(this) ? 72 : 120));
         status.setBackground(Ui.bg(Ui.BLUE_SOFT, Ui.R_SELECT, this));
         status.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
         status.setMinHeight(Ui.dp(this, 28));
         status.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams statusP = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusP.rightMargin = Ui.dp(this, 4);
+        statusP.setMarginEnd(Ui.dp(this, 4));
         bar.addView(status, statusP);
         android.widget.ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "更多");
         dots.setOnClickListener(v -> ConsoleMenu.showOverflow(this, dots, console, darkTheme, menuHost));
@@ -355,7 +355,7 @@ public class ConsoleActivity extends Activity {
         TextView close = Ui.text(this, "关闭", 12, theme.barFg, true);
         close.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
                 Ui.dp(this, 12), Ui.dp(this, 5));
-        close.setMinHeight(Ui.dp(this, 36));
+        close.setMinimumHeight(Ui.dp(this, 44));
         close.setMinWidth(Ui.dp(this, 44));
         close.setGravity(Gravity.CENTER);
         close.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
@@ -626,9 +626,9 @@ public class ConsoleActivity extends Activity {
                     theme.barFg, true);
             btn.setGravity(Gravity.CENTER);
             btn.setSingleLine(true);
-            btn.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
-                    Ui.dp(this, 12), Ui.dp(this, 5));
-            btn.setMinHeight(Ui.dp(this, 38));
+            int bp = Ui.dp(this, Ui.isNarrow(this) ? 2 : 12);
+            btn.setPadding(bp, Ui.dp(this, 5), bp, Ui.dp(this, 5));
+            btn.setMinimumHeight(Ui.dp(this, 44));
             btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
             btn.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
             btn.setClickable(true);
@@ -636,7 +636,7 @@ public class ConsoleActivity extends Activity {
             btn.setOnClickListener(v -> sendDebugCommand(command));
             LinearLayout.LayoutParams p = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (buttons.getChildCount() > 0) p.leftMargin = Ui.dp(this, 4);
+            if (buttons.getChildCount() > 0) p.setMarginStart(Ui.dp(this, 4));
             buttons.addView(btn, p);
             if (!"stop".equals(command)) debugStepButtons.add(btn);
         }
@@ -829,8 +829,8 @@ public class ConsoleActivity extends Activity {
                 }));
             }
             if (replMode) {
-                items.add(new Ui.MenuItem(R.drawable.ic_history, "上一条历史", () -> historyStep(-1)));
-                items.add(new Ui.MenuItem(R.drawable.ic_history, "下一条历史", () -> historyStep(1)));
+                items.add(new Ui.MenuItem(R.drawable.ic_chevron_up, "上一条历史", () -> historyStep(-1)));
+                items.add(new Ui.MenuItem(R.drawable.ic_chevron_down, "下一条历史", () -> historyStep(1)));
             }
             return items;
         }
@@ -1074,7 +1074,7 @@ public class ConsoleActivity extends Activity {
         if (s == null || s.isEmpty()) return;
         allOutput.append(s);
         if (allOutput.length() > 512_000) {
-            allOutput.delete(0, allOutput.length() - 400_000);
+            allOutput.delete(0, allOutput.length() - 256_000);
         }
         console.appendOutput(s);
         scheduleConsoleSnapshot();
@@ -1098,7 +1098,7 @@ public class ConsoleActivity extends Activity {
         try {
             JSONObject fields = new JSONObject();
             fields.put("consoleOutput",
-                    AiContextSnapshotWriter.tail(allOutput.toString(), 6000));
+                    allOutput.substring(Math.max(0, allOutput.length() - 6000)));
             fields.put("consoleExit",
                     lastExit != null ? lastExit : JSONObject.NULL);
             fields.put("consoleFile", path != null ? path : "");
@@ -1106,7 +1106,7 @@ public class ConsoleActivity extends Activity {
             fields.put("consoleFileLabel", TempFiles.isTempPath(path)
                     ? TempFiles.labelFor(path) : "原文件");
             fields.put("consoleMode", replMode ? "repl" : debugMode ? "debug" : "run");
-            AiContextSnapshotWriter.merge(this, fields);
+            AiContextSnapshotWriter.mergeAsync(this, fields);
         } catch (Exception ignored) {
         }
     }

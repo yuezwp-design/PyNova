@@ -51,7 +51,7 @@ public class AiSettingsActivity extends Activity {
     private TextView subtitleView;
     private TextView topAction;
     private android.widget.ImageView topAdd;
-    private final ExecutorService exec = Executors.newSingleThreadExecutor();
+    private final ExecutorService exec = Ui.safeExec();
     private boolean busy;
 
     // Current page: home / picker / provider / assistants / assistant /
@@ -72,6 +72,8 @@ public class AiSettingsActivity extends Activity {
     // the list never builds thousands of views at once.
     private static final int MODEL_PAGE_SIZE = 30;
     private int modelRowsShown = MODEL_PAGE_SIZE;
+    private int modelRowsRendered;
+    private TextView modelCountView;
     private int pickerRowsShown = MODEL_PAGE_SIZE;
     private EditText fName;
     private EditText fBaseUrl;
@@ -110,6 +112,8 @@ public class AiSettingsActivity extends Activity {
             page = "permissions";
         } else if ("mcp".equals(getIntent().getStringExtra("focus"))) {
             page = "mcp";
+        } else if ("picker".equals(getIntent().getStringExtra("focus"))) {
+            page = "picker";
         }
         show(page, pageId);
     }
@@ -176,7 +180,7 @@ public class AiSettingsActivity extends Activity {
         LinearLayout bar = Ui.row(this);
         // BG, not CARD: status bar is BG, CARD drew a seam under it.
         bar.setBackgroundColor(Ui.BG);
-        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+        bar.setPaddingRelative(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
         ImageView back = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         back.setOnClickListener(v -> onBackPressed());
         bar.addView(back);
@@ -231,52 +235,53 @@ public class AiSettingsActivity extends Activity {
         topAdd.setOnClickListener(null);
         switch (page) {
             case "providers":
-                titleView.setText("供应商");
-                subtitleView.setText("OpenAI 兼容接口，配置只存本机");
+                titleView.setText(I18n.t(this, "供应商"));
+                subtitleView.setText(I18n.t(this, "OpenAI 兼容接口，配置只存本机"));
                 buildProviders();
                 break;
             case "picker":
-                titleView.setText("默认模型");
-                subtitleView.setText("聊天与代码辅助默认使用");
+                titleView.setText(I18n.t(this, "默认模型"));
+                subtitleView.setText(I18n.t(this, "聊天与代码辅助默认使用"));
                 buildPicker();
                 break;
             case "provider":
+                if (editingProvider == null || !safe(id).equals(safe(editingProvider.id))) providerTab = 0;
                 buildProviderDetail();
                 break;
             case "assistants":
-                titleView.setText("助手");
-                subtitleView.setText("点选设为当前助手");
+                titleView.setText(I18n.t(this, "助手"));
+                subtitleView.setText(I18n.t(this, "点选设为当前助手"));
                 buildAssistants();
                 break;
             case "assistant":
                 buildAssistantEdit();
                 break;
             case "mcp":
-                titleView.setText("MCP 服务器");
-                subtitleView.setText("内置工具与外部服务器");
+                titleView.setText(I18n.t(this, "MCP 服务器"));
+                subtitleView.setText(I18n.t(this, "内置工具与外部服务器"));
                 buildMcpList();
                 break;
             case "mcpEdit":
                 buildMcpEdit();
                 break;
             case "builtinTools":
-                titleView.setText("内置工具");
-                subtitleView.setText("开关控制是否提供给模型");
+                titleView.setText(I18n.t(this, "内置工具"));
+                subtitleView.setText(I18n.t(this, "开关控制是否提供给模型"));
                 buildBuiltinTools();
                 break;
             case "prefs":
-                titleView.setText("偏好设置");
-                subtitleView.setText("外观、联网、上下文与通知");
+                titleView.setText(I18n.t(this, "偏好设置"));
+                subtitleView.setText(I18n.t(this, "外观、联网、上下文与通知"));
                 buildPrefs();
                 break;
             case "permissions":
-                titleView.setText("工具权限");
-                subtitleView.setText("AI 内置工具能做到哪一步，由你决定");
+                titleView.setText(I18n.t(this, "工具权限"));
+                subtitleView.setText(I18n.t(this, "AI 内置工具能做到哪一步，由你决定"));
                 buildPermissions();
                 break;
             case "toollog":
-                titleView.setText("工具调用记录");
-                subtitleView.setText("只存本机，最近 100 条");
+                titleView.setText(I18n.t(this, "工具调用记录"));
+                subtitleView.setText(I18n.t(this, "只存本机，最近 100 条"));
                 if (store.toolLogs().length() > 0) {
                     setTopAction("清空", () -> confirm("清空记录",
                             "删除全部工具调用记录？", "清空", true, () -> {
@@ -288,8 +293,8 @@ public class AiSettingsActivity extends Activity {
                 break;
             default:
                 page = "home";
-                titleView.setText("AI 设置");
-                subtitleView.setText("供应商、模型、助手与 MCP");
+                titleView.setText(I18n.t(this, "AI 设置"));
+                subtitleView.setText(I18n.t(this, "供应商、模型、助手与 MCP"));
                 buildHome();
                 break;
         }
@@ -339,7 +344,9 @@ public class AiSettingsActivity extends Activity {
         profileTexts.addView(profileSub);
         LinearLayout.LayoutParams profileTextP = Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        profileTextP.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
+        profileTextP.setMargins(0, 0, 0, 0);
+        profileTextP.setMarginStart(Ui.dp(this, 12));
+        profileTextP.setMarginEnd(Ui.dp(this, 8));
         profile.addView(profileTexts, profileTextP);
         profile.setClickable(true);
         Ui.addRipple(profile, 8);
@@ -355,7 +362,7 @@ public class AiSettingsActivity extends Activity {
                 () -> show("providers", "")));
 
         Assistant current = store.assistant(store.currentAssistantId());
-        list.addView(entryRow(R.drawable.ic_book, "助手",
+        list.addView(entryRow(R.drawable.ic_sparkle, "助手",
                 current != null ? "当前：" + safe(current.name)
                         : "未选择助手",
                 () -> show("assistants", "")));
@@ -368,7 +375,7 @@ public class AiSettingsActivity extends Activity {
         List<McpServer> servers = store.mcpServers();
         int enabled = 0;
         for (McpServer srv : servers) if (srv.enabled) enabled++;
-        list.addView(entryRow(R.drawable.ic_terminal, "MCP 服务器",
+        list.addView(entryRow(R.drawable.ic_server, "MCP 服务器",
                 servers.isEmpty() ? "内置工具已就绪，可添加外部服务器"
                         : servers.size() + " 个服务器 · " + enabled + " 个已启用",
                 () -> show("mcp", "")));
@@ -416,6 +423,7 @@ public class AiSettingsActivity extends Activity {
                         store.saveProvider(def, null);
                     } else {
                         Ui.notice(this, "先设置默认供应商");
+                        refreshKeepingScroll();
                     }
                 }));
         list.addView(prefGroup);
@@ -469,8 +477,8 @@ public class AiSettingsActivity extends Activity {
         note.setLineSpacing(0, 1.45f);
         LinearLayout.LayoutParams np = matchWrap();
         np.topMargin = Ui.dp(this, 16);
-        np.leftMargin = Ui.dp(this, 4);
-        np.rightMargin = Ui.dp(this, 4);
+        np.setMarginStart(Ui.dp(this, 4));
+        np.setMarginEnd(Ui.dp(this, 4));
         list.addView(note, np);
         TextView openChat = flatButton( "打开 AI 聊天", false);
         openChat.setOnClickListener(v ->
@@ -492,7 +500,7 @@ public class AiSettingsActivity extends Activity {
         String defModel = safe(store.defaultModel());
         String defTitle = defModel.isEmpty() ? "未设置默认模型"
                 : (defProvider != null ? safe(defProvider.name) + " / " : "") + defModel;
-        list.addView(entryRow(R.drawable.ic_bulb, "默认模型：" + defTitle,
+        list.addView(entryRow(R.drawable.ic_model, "默认模型：" + defTitle,
                 defModel.isEmpty() ? "先添加供应商并获取模型，再点这里选择"
                         : "点选切换默认供应商与模型",
                 () -> show("picker", "")));
@@ -502,7 +510,10 @@ public class AiSettingsActivity extends Activity {
                     "点右上角加号，填好 Base URL 和 Key 就能用。"));
             list.addView(spacerH(10));
         } else {
-            for (Provider pr : providers) list.addView(providerRow(pr));
+            for (int i = 0; i < providers.size(); i++) {
+                if (i > 0) list.addView(Ui.divider(this));
+                list.addView(providerRow(providers.get(i)));
+            }
         }
         list.addView(spacerH(24));
     }
@@ -518,8 +529,9 @@ public class AiSettingsActivity extends Activity {
 
     private void buildPermissions() {
         TextView intro = Ui.text(this,
-                "只读：AI 只能读代码、项目、控制台和设置，写文件、跑命令、装包、改设置都会被拒绝。\n"
-                        + "询问用户（默认）：每次写/执行前弹确认卡，你同意才做；改文件看 diff 确认。\n"
+                "只读：AI 只能读项目内代码、控制台和设置；写文件、跑命令、装包、改设置，"
+                        + "以及敏感读取（项目外文件、剪贴板、历史会话、访问网址）都会被拒绝。\n"
+                        + "询问用户（默认）：每次写/执行/敏感读取前弹确认卡，你同意才做；改文件看 diff 确认。\n"
                         + "完全权限：直接执行不询问。危险命令（删系统目录、mkfs、写块设备、关机重启等）"
                         + "任何等级都拒绝。打开页面、运行当前文件按全局等级。",
                 13, Ui.MUTED, false);
@@ -625,7 +637,7 @@ public class AiSettingsActivity extends Activity {
             });
             LinearLayout.LayoutParams chipP = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             chips.addView(chip, chipP);
         }
         LinearLayout.LayoutParams chipsP = matchWrap();
@@ -722,13 +734,20 @@ public class AiSettingsActivity extends Activity {
             TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
             LinearLayout.LayoutParams sp = matchWrap();
             sp.bottomMargin = Ui.dp(this, 8);
-            sp.leftMargin = Ui.dp(this, 4);
+            sp.setMarginStart(Ui.dp(this, 4));
             list.addView(subView, sp);
             List<String> models = p.models == null ? new ArrayList<>() : p.models;
             if (models.isEmpty()) {
-                list.addView(entryRow(R.drawable.ic_download, "暂无模型",
-                        "进供应商详情获取或手动添加模型",
-                        () -> show("provider", safe(p.id))));
+                // One compact line, not a full entry row per empty
+                // provider (repeated 暂无模型 ate the screen).
+                TextView empty = Ui.text(this, "暂无模型 · 点此进详情获取",
+                        12.5f, Ui.MUTED, false);
+                empty.setPadding(Ui.dp(this, 4), Ui.dp(this, 2),
+                        Ui.dp(this, 4), Ui.dp(this, 10));
+                empty.setClickable(true);
+                Ui.addRipple(empty, 8);
+                empty.setOnClickListener(v -> show("provider", safe(p.id)));
+                list.addView(empty, matchWrap());
                 continue;
             }
             for (String model : models) {
@@ -891,10 +910,13 @@ public class AiSettingsActivity extends Activity {
         TextView b = Ui.text(this, label, 14,
                 primary ? Ui.BLUE_DARK : Ui.TEXT, primary);
         b.setGravity(android.view.Gravity.CENTER);
-        b.setMinHeight(Ui.dp(this, 40));
+        b.setMinHeight(Ui.dp(this, 44));
         b.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 12), Ui.dp(this, 8));
         b.setClickable(true);
+        b.setBackground(primary
+                ? Ui.bgStrokeWidth(Ui.TRACK, Ui.BLUE_DARK, 8, 1.5f, this)
+                : Ui.bgStrokeWidth(Ui.panelColor(), Ui.panelBorder(), 8, 1.5f, this));
         Ui.addRipple(b, 8);
         return b;
     }
@@ -906,7 +928,8 @@ public class AiSettingsActivity extends Activity {
         col.addView(Ui.text(this, "压缩对话历史", 14, Ui.TEXT, true));
         TextView sub = Ui.text(this,
                 "附加说明：只影响发送给模型的上下文，完整记录仍在本机；"
-                        + "不限则发送全部历史。",
+                        + "不限条数时仍按当前模型的上下文长度封顶"
+                        + "（未配置的模型默认 1M），切换模型自动跟随。",
                 12, Ui.MUTED, false);
         sub.setLineSpacing(0, 1.35f);
         LinearLayout.LayoutParams subP = matchWrap();
@@ -1035,6 +1058,26 @@ public class AiSettingsActivity extends Activity {
         return s == null ? "" : s;
     }
 
+    /**
+     * Cleartext-with-secret warning. Returns true when the caller
+     * must stop (dialog shown); confirming acks the host and runs
+     * {@code retry}. LAN/localhost http never warns.
+     */
+    private boolean cleartextBlocked(String url, boolean hasSecret,
+                                     Runnable retry) {
+        if (!hasSecret || !AiStore.isCleartextNonLocal(url)
+                || store.cleartextAcked(url)) return false;
+        confirm("明文连接警告",
+                "该地址是 http 明文连接，API Key / 鉴权头与对话内容"
+                        + "将未加密传输，可能被窃听或篡改。\n\n"
+                        + url + "\n\n仍要继续吗？",
+                "仍要继续", false, () -> {
+                    store.ackCleartext(url);
+                    retry.run();
+                });
+        return true;
+    }
+
     private static String summary(String s, int max) {
         String t = safe(s).replaceAll("\\s+", " ").trim();
         if (t.isEmpty()) return "（无系统提示词）";
@@ -1080,40 +1123,29 @@ public class AiSettingsActivity extends Activity {
         box.setGravity(Gravity.TOP);
         box.setBackground(null);
         Ui.addRipple(box, 0);
-        box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        box.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
         box.setClickable(true);
-        box.addView(avatarTile(p.name), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(avatarTile(p.name), Ui.lp(Ui.dp(this, 32), Ui.dp(this, 32)));
         box.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this, safe(p.name), 15, Ui.TEXT, true);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(name);
-        LinearLayout tagRow = Ui.row(this);
-        LinearLayout.LayoutParams tagP = matchWrap();
-        tagP.topMargin = Ui.dp(this, 6);
-        tagRow.addView(tagView(protocolLabel(p.protocol), Ui.TRACK, Ui.MUTED));
-        if (apiKeyOf(p).isEmpty()) {
-            tagRow.addView(Ui.spacer(this, 6, 1));
-            tagRow.addView(tagView("未填 Key", Ui.TRACK, Ui.RED));
-        }
-        if (safe(p.id).equals(safe(store.defaultProviderId()))
-                && !safe(store.defaultModel()).isEmpty()) {
-            tagRow.addView(Ui.spacer(this, 6, 1));
-            tagRow.addView(tagView("默认", Ui.TRACK, Ui.MUTED));
-        }
-        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
-        Ui.hFade(tagScroll);
-        tagScroll.addView(tagRow);
-        texts.addView(tagScroll, tagP);
         int modelCount = p.models == null ? 0 : p.models.size();
         String host = hostOf(p.baseUrl);
-        TextView sub = Ui.text(this, modelCount + " 个模型"
-                + (host.isEmpty() ? "" : " · " + host), 13, Ui.MUTED, false);
+        StringBuilder meta = new StringBuilder();
+        if (safe(p.id).equals(safe(store.defaultProviderId()))
+                && !safe(store.defaultModel()).isEmpty()) meta.append("默认 · ");
+        if (apiKeyOf(p).isEmpty()) meta.append("未填 Key · ");
+        meta.append(protocolLabel(p.protocol));
+        meta.append(" · ").append(modelCount).append(" 个模型");
+        if (!host.isEmpty()) meta.append(" · ").append(host);
+        TextView sub = Ui.text(this, meta.toString(), 12, Ui.MUTED, false);
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sp = matchWrap();
-        sp.topMargin = Ui.dp(this, 4);
+        sp.topMargin = Ui.dp(this, 3);
         texts.addView(sub, sp);
         box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Switch sw = styledSwitch(p.enabled, checked -> {
@@ -1127,7 +1159,6 @@ public class AiSettingsActivity extends Activity {
         // The tag HorizontalScrollView consumes taps; forward them
         // so the whole row opens the provider like RikkaHub.
         texts.setOnClickListener(openProvider);
-        forwardTap(tagScroll, openProvider);
         box.setOnLongClickListener(v -> {
             List<Ui.MenuItem> items = new ArrayList<>();
             items.add(new Ui.MenuItem(R.drawable.ic_edit, "打开详情",
@@ -1235,7 +1266,7 @@ public class AiSettingsActivity extends Activity {
             TextView tab = Ui.text(this, tabNames[i], 14, Ui.MUTED, true);
             tab.setGravity(Gravity.CENTER);
             tab.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-            tab.setMinHeight(Ui.dp(this, 40));
+            tab.setMinHeight(Ui.dp(this, 44));
             tab.setGravity(Gravity.CENTER);
             tab.setClickable(true);
             tab.setOnClickListener(v -> switchProviderTab(index, true));
@@ -1295,6 +1326,7 @@ public class AiSettingsActivity extends Activity {
             pageView.setTranslationX(0f);
             pageView.setAlpha(1f);
         }
+        if (animate && scroll != null) scroll.scrollTo(0, 0);
         if (index == 1) {
             renderModelRows();
             if (animate) autoFetchModels();
@@ -1427,11 +1459,10 @@ public class AiSettingsActivity extends Activity {
         pageView.addView(box);
 
         LinearLayout balanceGroup = group();
-        balanceGroup.addView(switchRow("获取账户余额",
-                "向接口查询余额（部分供应商不支持）", false, checked -> {
-                    if (checked) fetchBalance();
-                    else if (balanceView != null) balanceView.setVisibility(View.GONE);
-                }));
+        TextView balanceBtn = flatButton("获取账户余额", false);
+        balanceBtn.setContentDescription("向接口查询余额，部分供应商不支持");
+        balanceBtn.setOnClickListener(v -> fetchBalance());
+        balanceGroup.addView(balanceBtn, matchWrap());
         balanceView = Ui.text(this, "", 13, Ui.MUTED, false);
         balanceView.setLineSpacing(0, 1.4f);
         balanceView.setVisibility(View.GONE);
@@ -1527,26 +1558,17 @@ public class AiSettingsActivity extends Activity {
 
     private void setModelFetchStatus(String text, boolean error) {
         if (modelFetchStatus == null) return;
-        modelFetchStatus.setText(text);
-        modelFetchStatus.setTextColor(error ? Ui.RED : Ui.MUTED);
-        modelFetchStatus.setVisibility(View.VISIBLE);
+        // No explanatory/status text above the model list (Yue).
+        modelFetchStatus.setVisibility(View.GONE);
     }
 
     private LinearLayout buildProviderModelsTab() {
         LinearLayout pageView = Ui.col(this);
-        TextView hint = Ui.text(this,
-                "这里是已添加的模型，刷新不会覆盖。点行编辑，长按设为默认；新模型点下方勾选添加。",
-                12, Ui.MUTED, false);
-        hint.setLineSpacing(0, 1.4f);
-        LinearLayout.LayoutParams hp = matchWrap();
-        hp.bottomMargin = Ui.dp(this, 10);
-        hp.leftMargin = Ui.dp(this, 4);
-        pageView.addView(hint, hp);
         modelFetchStatus = Ui.text(this, "", 12, Ui.MUTED, false);
         modelFetchStatus.setVisibility(View.GONE);
         LinearLayout.LayoutParams msp = matchWrap();
         msp.bottomMargin = Ui.dp(this, 12);
-        msp.leftMargin = Ui.dp(this, 4);
+        msp.setMarginStart(Ui.dp(this, 4));
         pageView.addView(modelFetchStatus, msp);
         modelListView = Ui.col(this);
         pageView.addView(modelListView, matchWrap());
@@ -1570,7 +1592,7 @@ public class AiSettingsActivity extends Activity {
         LinearLayout protoRow = Ui.row(this);
         protoRow.setBackground(Ui.bg(Ui.TRACK, 10, this));
         Ui.addRipple(protoRow, 10);
-        protoRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+        protoRow.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 10),
                 Ui.dp(this, 6), Ui.dp(this, 10));
         protoRow.setClickable(true);
         protocolValue = Ui.text(this, protocolLabel(formProtocol), 14, Ui.TEXT, false);
@@ -1662,10 +1684,20 @@ public class AiSettingsActivity extends Activity {
 
     // ---------- Model rows ----------
 
+    /** Unusable stored length (0/missing) means the 1M default,
+     *  never a literal 0 window. */
+    private static int normalizedContextLength(int tokens) {
+        return tokens > 0 ? tokens : 1000000;
+    }
+
     private static String contextLabel(int tokens) {
-        if (tokens >= 1000000) return (tokens / 1000000) + "M";
-        if (tokens >= 1000) return (tokens / 1000) + "K";
-        return String.valueOf(tokens);
+        int t = normalizedContextLength(tokens);
+        if (t >= 1000000) {
+            return t % 1000000 == 0 ? (t / 1000000) + "M"
+                    : String.format(Locale.US, "%.1fM", t / 1000000.0);
+        }
+        if (t >= 1000) return (t / 1000) + "K";
+        return String.valueOf(t);
     }
 
     private void addCapabilityTags(LinearLayout row, AiStore.ModelConfig cfg) {
@@ -1711,14 +1743,15 @@ public class AiSettingsActivity extends Activity {
         String defModel = safe(store.defaultModel());
         int total = workingModels.size();
         int shown = Math.min(modelRowsShown, total);
+        modelCountView = null;
         if (total > MODEL_PAGE_SIZE) {
-            TextView count = Ui.text(this,
+            modelCountView = Ui.text(this,
                     "共 " + total + " 个模型，已显示 " + shown + " 个",
                     12, Ui.MUTED, false);
             LinearLayout.LayoutParams cp = matchWrap();
             cp.bottomMargin = Ui.dp(this, 8);
-            cp.leftMargin = Ui.dp(this, 4);
-            modelListView.addView(count, cp);
+            cp.setMarginStart(Ui.dp(this, 4));
+            modelListView.addView(modelCountView, cp);
         }
         for (int i = 0; i < shown; i++) {
             String model = workingModels.get(i);
@@ -1727,17 +1760,41 @@ public class AiSettingsActivity extends Activity {
                     && model.equals(defModel);
             modelListView.addView(modelDetailRow(model, isDefault));
         }
-        if (shown < total) {
-            TextView more = flatButton(
-                    "显示更多（剩余 " + (total - shown) + " 个）", false);
-            more.setOnClickListener(v -> {
-                modelRowsShown += MODEL_PAGE_SIZE;
-                renderModelRows();
-            });
-            LinearLayout.LayoutParams mp = matchWrap();
-            mp.bottomMargin = Ui.dp(this, 12);
-            modelListView.addView(more, mp);
-        }
+        modelRowsRendered = shown;
+        if (shown < total) addModelMoreButton(total);
+    }
+
+    /** Append-only "显示更多": existing rows keep their views
+     *  (and scroll position); only the next page is built. */
+    private void addModelMoreButton(int total) {
+        int shown = modelRowsRendered;
+        TextView more = flatButton(
+                "显示更多（剩余 " + (total - shown) + " 个）", false);
+        more.setOnClickListener(v -> {
+            modelListView.removeView(more);
+            modelRowsShown += MODEL_PAGE_SIZE;
+            String defProviderId = safe(store.defaultProviderId());
+            String defModel = safe(store.defaultModel());
+            int to = Math.min(modelRowsShown, workingModels.size());
+            for (int i = modelRowsRendered; i < to; i++) {
+                String model = workingModels.get(i);
+                boolean isDefault = !providerIsNew
+                        && safe(editingProvider.id).equals(defProviderId)
+                        && model.equals(defModel);
+                modelListView.addView(modelDetailRow(model, isDefault));
+            }
+            modelRowsRendered = to;
+            if (modelCountView != null) {
+                modelCountView.setText("共 " + workingModels.size()
+                        + " 个模型，已显示 " + to + " 个");
+            }
+            if (to < workingModels.size()) {
+                addModelMoreButton(workingModels.size());
+            }
+        });
+        LinearLayout.LayoutParams mp = matchWrap();
+        mp.bottomMargin = Ui.dp(this, 12);
+        modelListView.addView(more, mp);
     }
 
     private View modelDetailRow(String model, boolean isDefault) {
@@ -2038,7 +2095,7 @@ public class AiSettingsActivity extends Activity {
         selectAllIcon.setPadding(saiPad, saiPad, saiPad, saiPad);
         selectRow.addView(selectAllIcon, Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28)));
         TextView selectAll = Ui.text(this, "全选", 13, Ui.BLUE_DARK, true);
-        selectAll.setMinHeight(Ui.dp(this, 36));
+        selectAll.setMinimumHeight(Ui.dp(this, 44));
         selectAll.setGravity(Gravity.CENTER);
         selectAll.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         Ui.addRipple(selectAll, Ui.R_SELECT);
@@ -2054,7 +2111,7 @@ public class AiSettingsActivity extends Activity {
         });
         selectRow.addView(selectAll);
         TextView selectNone = Ui.text(this, "取消全选", 13, Ui.MUTED, false);
-        selectNone.setMinHeight(Ui.dp(this, 36));
+        selectNone.setMinimumHeight(Ui.dp(this, 44));
         selectNone.setGravity(Gravity.CENTER);
         selectNone.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         Ui.addRipple(selectNone, Ui.R_SELECT);
@@ -2069,7 +2126,7 @@ public class AiSettingsActivity extends Activity {
         addedNote.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams anp = Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        anp.leftMargin = Ui.dp(this, 8);
+        anp.setMarginStart(Ui.dp(this, 8));
         selectRow.addView(addedNote, anp);
         for (int i = 0; i < filters.length; i++) {
             final int index = i;
@@ -2091,7 +2148,7 @@ public class AiSettingsActivity extends Activity {
             filterViews[i] = chip;
             LinearLayout.LayoutParams chipP = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             filterRow.addView(chip, chipP);
         }
         final android.os.Handler searchHandler =
@@ -2266,7 +2323,7 @@ public class AiSettingsActivity extends Activity {
             TextView tab = Ui.text(this, tabNames[i], 13, Ui.MUTED, true);
             tab.setGravity(Gravity.CENTER);
             tab.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-            tab.setMinHeight(Ui.dp(this, 40));
+            tab.setMinHeight(Ui.dp(this, 44));
             tab.setClickable(true);
             tab.setOnClickListener(v -> {
                 for (int j = 0; j < 3; j++) {
@@ -2301,7 +2358,7 @@ public class AiSettingsActivity extends Activity {
             typeViews[i] = chip;
             LinearLayout.LayoutParams chipP = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             typeRow.addView(chip, chipP);
         }
         basic.addView(typeRow, matchWrap());
@@ -2330,12 +2387,13 @@ public class AiSettingsActivity extends Activity {
         int[] ctxValues = {128000, 200000, 1000000, 0};
         String[] ctxLabels = {"128K", "200K", "1M", "自定义"};
         TextView[] ctxViews = new TextView[4];
-        final int[] ctxSel = {cfg.contextLength};
-        int ctxIndex = cfg.contextLength == 128000 ? 0
-                : cfg.contextLength == 200000 ? 1
-                : cfg.contextLength == 1000000 ? 2 : 3;
+        int storedContext = normalizedContextLength(cfg.contextLength);
+        final int[] ctxSel = {storedContext};
+        int ctxIndex = storedContext == 128000 ? 0
+                : storedContext == 200000 ? 1
+                : storedContext == 1000000 ? 2 : 3;
         EditText ctxCustom = Ui.input(this, "如 256000",
-                String.valueOf(cfg.contextLength));
+                String.valueOf(storedContext));
         ctxCustom.setInputType(InputType.TYPE_CLASS_NUMBER);
         ctxCustom.setVisibility(ctxIndex == 3 ? View.VISIBLE : View.GONE);
         for (int i = 0; i < 4; i++) {
@@ -2349,7 +2407,7 @@ public class AiSettingsActivity extends Activity {
             ctxViews[i] = chip;
             LinearLayout.LayoutParams chipP = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             ctxRow.addView(chip, chipP);
         }
         basic.addView(ctxRow, matchWrap());
@@ -2454,7 +2512,7 @@ public class AiSettingsActivity extends Activity {
                 } catch (Exception ignored) {
                 }
             }
-            cfg.contextLength = ctxSel[0];
+            cfg.contextLength = normalizedContextLength(ctxSel[0]);
             cfg.baseUrlOverride = override.getText().toString().trim();
             cfg.customHeaders = mHeaders.getText().toString().trim();
             cfg.customBody = body;
@@ -2514,7 +2572,7 @@ public class AiSettingsActivity extends Activity {
             });
             LinearLayout.LayoutParams chipP = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            if (i > 0) chipP.leftMargin = Ui.dp(this, 4);
+            if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             row.addView(chip, chipP);
         }
     }
@@ -2565,6 +2623,25 @@ public class AiSettingsActivity extends Activity {
             fBody.requestFocus();
             return false;
         }
+        // Model baseUrlOverride: scheme required, and the provider
+        // key is sent to the override host, so cleartext warns too.
+        for (AiStore.ModelConfig mc : workingConfigs.values()) {
+            String ov = safe(mc.baseUrlOverride).trim();
+            if (ov.isEmpty()) continue;
+            if (!ov.startsWith("http://") && !ov.startsWith("https://")) {
+                Ui.notice(this, "模型 Base URL 覆盖要以 http:// 或 https:// 开头");
+                return false;
+            }
+            if (cleartextBlocked(ov, true, () -> {
+                if (saveProviderForm()) Ui.notice(this, "已保存");
+            })) return false;
+        }
+        boolean hasSecret = !fApiKey.getText().toString().trim().isEmpty()
+                || providerHasKey
+                || !fHeaders.getText().toString().trim().isEmpty();
+        if (cleartextBlocked(baseUrl, hasSecret, () -> {
+            if (saveProviderForm()) Ui.notice(this, "已保存");
+        })) return false;
         if (chatPath.isEmpty()) chatPath = protocolDefaultPath(formProtocol);
         editingProvider.name = name;
         editingProvider.baseUrl = baseUrl;
@@ -2583,12 +2660,16 @@ public class AiSettingsActivity extends Activity {
         for (java.util.Map.Entry<String, AiStore.ModelConfig> e
                 : workingConfigs.entrySet()) {
             if (workingSet.contains(e.getKey())) {
-                editingProvider.modelConfigs.put(e.getKey(), e.getValue().copy());
+                AiStore.ModelConfig copy = e.getValue().copy();
+                copy.contextLength =
+                        normalizedContextLength(copy.contextLength);
+                editingProvider.modelConfigs.put(e.getKey(), copy);
             }
         }
         String keyInput = fApiKey.getText().toString().trim();
         String keyArg = pendingClearKey ? "" : (keyInput.isEmpty() ? null : keyInput);
-        store.saveProvider(editingProvider, keyArg);
+        boolean keySaved = store.saveProvider(editingProvider, keyArg);
+        if (!keySaved) Ui.notice(this, "供应商已保存，但 API Key 加密保存失败，请重新填写");
         if (safe(editingProvider.id).isEmpty()) {
             for (Provider p : store.providers()) {
                 if (name.equals(safe(p.name)) && baseUrl.equals(safe(p.baseUrl))) {
@@ -2697,7 +2778,7 @@ public class AiSettingsActivity extends Activity {
         List<Assistant> assistants = store.assistants();
         String currentId = safe(store.currentAssistantId());
         if (assistants.isEmpty()) {
-            list.addView(Ui.emptyState(this, R.drawable.ic_book, "还没有助手",
+            list.addView(Ui.emptyState(this, R.drawable.ic_sparkle, "还没有助手",
                     "新建一个助手，写好系统提示词就能用。"));
             list.addView(spacerH(10));
         } else {
@@ -2709,7 +2790,7 @@ public class AiSettingsActivity extends Activity {
                 12, Ui.MUTED, false);
         LinearLayout.LayoutParams np = matchWrap();
         np.topMargin = Ui.dp(this, 12);
-        np.leftMargin = Ui.dp(this, 4);
+        np.setMarginStart(Ui.dp(this, 4));
         list.addView(note, np);
     }
 
@@ -2921,7 +3002,7 @@ public class AiSettingsActivity extends Activity {
             TextView tab = Ui.text(this, tabNames[i], 14, Ui.MUTED, true);
             tab.setGravity(Gravity.CENTER);
             tab.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-            tab.setMinHeight(Ui.dp(this, 40));
+            tab.setMinHeight(Ui.dp(this, 44));
             tab.setGravity(Gravity.CENTER);
             tab.setClickable(true);
             boolean active = i == mcpTab;
@@ -3168,7 +3249,7 @@ public class AiSettingsActivity extends Activity {
         }
         mcpFormEnabled = editingMcp.enabled;
         titleView.setText(mcpIsNew ? "添加 MCP 服务器" : safe(editingMcp.name));
-        subtitleView.setText("HTTP MCP · 配置只存本机");
+        subtitleView.setText(I18n.t(this, "HTTP MCP · 配置只存本机"));
 
         LinearLayout box = group();
         box.addView(switchRow("启用这个服务器", "停用后助手不会调用它的工具",
@@ -3286,6 +3367,10 @@ public class AiSettingsActivity extends Activity {
         if (busy) return;
         McpServer probe = mcpFromForm();
         if (probe == null) return;
+        // Warn before the probe connection sends the auth header.
+        if (cleartextBlocked(probe.url,
+                !safe(probe.authHeader).trim().isEmpty(),
+                this::saveMcpWithConnectionCheck)) return;
         busy = true;
         Ui.notice(this, "正在连接 " + safe(probe.name) + " 验证…");
         exec.execute(() -> {

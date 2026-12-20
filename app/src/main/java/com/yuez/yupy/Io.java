@@ -37,34 +37,117 @@ public final class Io {
         }
     }
 
+    public static String read(File f, long maxBytes) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            return stripBom(new String(readAll(in, maxBytes),
+                    StandardCharsets.UTF_8));
+        }
+    }
+
     public static byte[] readAll(InputStream in) throws IOException {
+        return readAll(in, Long.MAX_VALUE);
+    }
+
+    /** Bounded read for network responses: a hostile or broken
+     *  endpoint must not OOM the app with an endless body. */
+    public static byte[] readAll(InputStream in, long maxBytes)
+            throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+        long total = 0;
+        while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("响应过大（上限 "
+                        + (maxBytes / 1024 / 1024) + "MB）");
+            }
+            out.write(buf, 0, n);
+        }
         return out.toByteArray();
     }
 
-    /** Atomic write: temp file in the same directory, then rename. */
+    /** Read at most maxBytes, silently truncating (search pages). */
+    public static byte[] readUpTo(InputStream in, long maxBytes)
+            throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        long total = 0;
+        int n;
+        while (total < maxBytes
+                && (n = in.read(buf, 0,
+                        (int) Math.min(buf.length, maxBytes - total))) != -1) {
+            out.write(buf, 0, n);
+            total += n;
+        }
+        return out.toByteArray();
+    }
+
     public static void write(File f, String content) throws IOException {
+        write(f, content, StandardCharsets.UTF_8);
+    }
+
+    /** Atomic write: temp file in the same directory, then rename. */
+    public static void write(File f, String content,
+                             java.nio.charset.Charset charset)
+            throws IOException {
         File parent = f.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
         File tmp = new File(parent, f.getName() + ".tmp-" + System.nanoTime());
         try (OutputStream out = new FileOutputStream(tmp)) {
-            out.write(content.getBytes(StandardCharsets.UTF_8));
+            out.write(content.getBytes(charset));
             out.flush();
         }
         if (!tmp.renameTo(f)) {
             try (OutputStream out = new FileOutputStream(f)) {
-                out.write(content.getBytes(StandardCharsets.UTF_8));
+                out.write(content.getBytes(charset));
             } finally {
                 tmp.delete();
             }
         }
     }
 
+    /** Canonical check for app-private stores AI/editor intents must
+     *  never expose. Symlink aliases resolve before comparison;
+     *  files/projects stays allowed. */
+    public static boolean isAppPrivateData(android.content.Context ctx, File f) {
+        if (ctx == null || f == null) return false;
+        try {
+            String path = f.getCanonicalPath();
+            File files = ctx.getFilesDir().getCanonicalFile();
+            File app = files.getParentFile();
+            String[] denied = {
+                new File(app, "shared_prefs").getPath(),
+                new File(app, "databases").getPath(),
+                new File(files, "ai_conversations").getPath(),
+                new File(files, "ai_backups").getPath(),
+                new File(files, "drafts").getPath(),
+                new File(files, "ai_context.json").getPath(),
+                new File(files, "ai_undo.json").getPath(),
+                new File(files, "pending_replace.json").getPath(),
+                new File(files, "editor_reveal.json").getPath(),
+                new File(files, "terminal_history.txt").getPath(),
+            };
+            for (String d : denied) {
+                if (path.equals(d) || path.startsWith(d + File.separator)) return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    public static boolean isSymlink(File f) {
+        try {
+            android.system.StructStat st = android.system.Os.lstat(f.getAbsolutePath());
+            return android.system.OsConstants.S_ISLNK(st.st_mode);
+        } catch (Exception e) { return false; }
+    }
+
     public static boolean deleteRecursive(File f) {
-        if (f == null || !f.exists()) return true;
+        if (f == null) return true;
+        if (isSymlink(f)) return f.delete();
+        if (!f.exists()) return true;
         boolean ok = true;
         if (f.isDirectory()) {
             File[] kids = f.listFiles();

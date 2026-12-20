@@ -118,7 +118,7 @@ public class PipActivity extends Activity {
     private final List<TextView> tabViews = new ArrayList<>();
     private final List<View> actionViews = new ArrayList<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService exec = Executors.newSingleThreadExecutor();
+    private final ExecutorService exec = Ui.safeExec();
     private volatile boolean busy;
     private int currentTab = TAB_LIBRARY;
     private final Map<String, String> latestMap = new HashMap<>();
@@ -126,7 +126,22 @@ public class PipActivity extends Activity {
     private boolean builtinExpanded;
     private boolean builtinAllExpanded;
     private boolean githubExpanded;
+    private String packFilter = "";
+    private EditText packFilterInput;
     private List<String[]> installedCache;
+    private List<String[]> installedMapFor;
+    private Map<String, String> installedMapCache;
+    private int refreshGen;
+    private final Runnable packFilterTask = () -> {
+        if (isFinishing() || isDestroyed()
+                || currentTab != TAB_PACKS) return;
+        render(false);
+        if (packFilterInput != null) {
+            packFilterInput.requestFocus();
+            packFilterInput.setSelection(
+                    packFilterInput.getText().length());
+        }
+    };
 
     private EditText searchInput;
     private EditText installNameInput;
@@ -170,7 +185,7 @@ public class PipActivity extends Activity {
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
         LinearLayout pipBar = Ui.topBar(this, "Pip",
-                "Python 3.12 · 当前源：" + core.sourceName(), true);
+                "Python " + BuildConfig.PY_VERSION + " · 当前源：" + core.sourceName(), true);
         // Subtitle slot of the top bar carries the current source.
         LinearLayout pipTitles = (LinearLayout) pipBar.getChildAt(1);
         sourceView = (TextView) pipTitles.getChildAt(1);
@@ -186,9 +201,11 @@ public class PipActivity extends Activity {
             final int tab = i;
             TextView seg = Ui.text(this, TAB_LABELS[i], 14, Ui.BLUE_DARK, true);
             seg.setGravity(Gravity.CENTER);
-            seg.setSingleLine(true);
-            seg.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-            seg.setMinHeight(Ui.dp(this, 40));
+            seg.setMaxLines(2);
+            seg.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            seg.setContentDescription(TAB_LABELS[i]);
+            seg.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
+            seg.setMinHeight(Ui.dp(this, 44));
             Ui.addRipple(seg, Ui.R_SELECT);
             seg.setClickable(true);
             seg.setOnClickListener(v -> switchTab(tab));
@@ -260,22 +277,32 @@ public class PipActivity extends Activity {
         list.removeAllViews();
         actionViews.clear();
         logView = null;
-        switch (currentTab) {
-            case TAB_SEARCH:
-                buildSearch();
-                break;
-            case TAB_INSTALL:
-                buildInstall();
-                break;
-            case TAB_QUICK:
-                buildQuick();
-                break;
-            case TAB_PACKS:
-                buildPacks();
-                break;
-            default:
-                buildLibrary();
-                break;
+        // One stat snapshot per render: row builders ask
+        // packProvides/isPackInstalled/isUserInstalled/
+        // isBuiltinDisabled per row, and each ask used to
+        // re-stat the same meta files. The snapshot ends with
+        // the build, so click handlers still see fresh state.
+        PipCore.beginStatSnapshot();
+        try {
+            switch (currentTab) {
+                case TAB_SEARCH:
+                    buildSearch();
+                    break;
+                case TAB_INSTALL:
+                    buildInstall();
+                    break;
+                case TAB_QUICK:
+                    buildQuick();
+                    break;
+                case TAB_PACKS:
+                    buildPacks();
+                    break;
+                default:
+                    buildLibrary();
+                    break;
+            }
+        } finally {
+            PipCore.endStatSnapshot();
         }
         applyBusy();
         if (animate) Ui.enterChildren(list, 6);
@@ -297,11 +324,21 @@ public class PipActivity extends Activity {
     }
 
     private Map<String, String> installedMap() {
+        // Keyed by the installed-rows list identity: the cache
+        // list is only ever replaced wholesale (never mutated),
+        // so a new list automatically invalidates the map.
+        // Callers only read the map.
+        List<String[]> rows = installedRows();
+        if (installedMapCache != null && installedMapFor == rows) {
+            return installedMapCache;
+        }
         Map<String, String> map = new HashMap<>();
-        for (String[] row : installedRows()) {
+        for (String[] row : rows) {
             if ("内置".equals(row[1])) continue;
             map.put(PipCore.normalize(row[0]), row[1]);
         }
+        installedMapFor = rows;
+        installedMapCache = map;
         return map;
     }
 
@@ -322,7 +359,11 @@ public class PipActivity extends Activity {
         row.addView(sectionTitle);
         if (count >= 0) {
             row.addView(Ui.spacer(this, 6, 1));
-            row.addView(Ui.text(this, String.valueOf(count), 13, Ui.FAINT, false));
+            TextView countView = Ui.text(this, String.valueOf(count), 12, Ui.MUTED, true);
+        countView.setGravity(Gravity.CENTER);
+        countView.setPadding(Ui.dp(this, 7), Ui.dp(this, 2), Ui.dp(this, 7), Ui.dp(this, 2));
+        countView.setBackground(Ui.bgStrokeWidth(Ui.panelColor(), Ui.panelBorder(), 6, 1.5f, this));
+        row.addView(countView);
         }
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -354,7 +395,7 @@ public class PipActivity extends Activity {
             divider.setBackgroundColor(Ui.BORDER);
             LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     Math.max(1, Ui.dp(this, 1)));
-            p.leftMargin = Ui.dp(this, 46);
+            p.setMarginStart(Ui.dp(this, 46));
             divider.setLayoutParams(p);
             group.addView(divider);
         }
@@ -417,7 +458,7 @@ public class PipActivity extends Activity {
                 Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         row.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
-        TextView title = Ui.text(this, name, 14, Ui.TEXT, true);
+        TextView title = Ui.rawText(this, name, 14, Ui.TEXT, true);
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(title);
@@ -438,8 +479,8 @@ public class PipActivity extends Activity {
         btn.setMinWidth(Ui.dp(this, 48));
         btn.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         btn.setMinHeight(Ui.dp(this, 44));
-        btn.setBackground(null);
-        Ui.addRipple(btn, 0);
+        btn.setBackground(Ui.bgStrokeWidth(Ui.panelColor(), Ui.panelBorder(), 8, 1.5f, this));
+        Ui.addRipple(btn, 8);
         btn.setClickable(true);
         Ui.pressable(btn);
         if (onAction != null) btn.setOnClickListener(v -> onAction.run());
@@ -535,7 +576,7 @@ public class PipActivity extends Activity {
         core.setSourceId(id);
         Ui.notice(this, "已切换到" + core.sourceName());
         if (sourceView != null) {
-            sourceView.setText("Python 3.12 · 当前源：" + core.sourceName());
+            sourceView.setText("Python " + BuildConfig.PY_VERSION + " · 当前源：" + core.sourceName());
         }
         render(false);
     }
@@ -571,13 +612,22 @@ public class PipActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(Ui.dp(this, 44));
         row.addView(Ui.text(this, title, 13, Ui.MUTED, true));
-        row.addView(Ui.spacer(this, 6, 1));
-        row.addView(Ui.text(this, String.valueOf(count), 13, Ui.FAINT, false));
+        if (count >= 0) {
+            row.addView(Ui.spacer(this, 6, 1));
+            TextView countView = Ui.text(this, String.valueOf(count), 12, Ui.MUTED, true);
+            countView.setGravity(Gravity.CENTER);
+            countView.setPadding(Ui.dp(this, 7), Ui.dp(this, 2), Ui.dp(this, 7), Ui.dp(this, 2));
+            countView.setBackground(Ui.bgStrokeWidth(Ui.panelColor(), Ui.panelBorder(), 6, 1.5f, this));
+            row.addView(countView);
+        }
         View flex = new View(this);
         row.addView(flex, Ui.lp(0, 1, 1));
         TextView toggleLabel = Ui.text(this, expanded ? "收起 ‹" : "展开 ›", 13,
                 Ui.BLUE_DARK, true);
-        toggleLabel.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
+        toggleLabel.setGravity(Gravity.CENTER);
+        toggleLabel.setMinHeight(Ui.dp(this, 36));
+        toggleLabel.setPaddingRelative(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        toggleLabel.setBackground(Ui.bgStrokeWidth(Ui.panelColor(), Ui.panelBorder(), 8, 1.5f, this));
         row.addView(toggleLabel);
         Ui.addRipple(row, Ui.R_SELECT);
         row.setClickable(true);
@@ -817,7 +867,7 @@ public class PipActivity extends Activity {
         LinearLayout searchRow = Ui.row(this);
         LinearLayout field = Ui.row(this);
         field.setBackground(Ui.bgStroke(Ui.BG, Ui.BORDER, 12, this));
-        field.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
+        field.setPaddingRelative(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
         ImageView searchIcon = new ImageView(this);
         searchIcon.setImageResource(R.drawable.ic_search);
         searchIcon.setColorFilter(Ui.FAINT);
@@ -831,7 +881,7 @@ public class PipActivity extends Activity {
         searchInput.setTextColor(Ui.TEXT);
         searchInput.setHintTextColor(Ui.FAINT);
         searchInput.setBackground(null);
-        searchInput.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        searchInput.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
         searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         searchInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEARCH
@@ -1020,7 +1070,7 @@ public class PipActivity extends Activity {
             header.addView(clear);
             logBox.addView(header);
             logView = Ui.text(this, TextUtils.join("\n", logLines), 12, Ui.MUTED, false);
-            logView.setTypeface(Typeface.MONOSPACE);
+            logView.setTypeface(Ui.typeface(this, true, false));
             logView.setLineSpacing(0, 1.35f);
             logView.setTextIsSelectable(true);
             LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1051,7 +1101,21 @@ public class PipActivity extends Activity {
             if (hash >= 0) line = line.substring(0, hash);
             cleaned.append(line).append('\n');
         }
-        String[] tokens = cleaned.toString().split("[\\s,;]+");
+        // Split pasted requirements without shredding specifiers:
+        // flask>=2,<3 and markers (; sys_platform==...) stay whole.
+        java.util.List<String> tokenList = new ArrayList<>();
+        for (String line : cleaned.toString().split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            if (t.contains(";") || t.matches(".*[<>=!~].*")) {
+                tokenList.add(t.replaceAll("\\s+", ""));
+            } else {
+                for (String tok : t.split("[\\s,]+")) {
+                    if (!tok.isEmpty()) tokenList.add(tok);
+                }
+            }
+        }
+        String[] tokens = tokenList.toArray(new String[0]);
         java.util.List<String[]> batch = new ArrayList<>();
         java.util.List<String> invalid = new ArrayList<>();
         java.util.Map<String, Integer> seenAt = new java.util.HashMap<>();
@@ -1064,10 +1128,11 @@ public class PipActivity extends Activity {
             for (String tok : tokens) {
                 if (tok.isEmpty()) continue;
                 String n = tok, v = null;
-                int e = tok.indexOf("==");
-                if (e > 0) { n = tok.substring(0, e); v = tok.substring(e + 2); }
-                if (!n.matches("[A-Za-z0-9][A-Za-z0-9_.\\-]*(\\[[A-Za-z0-9_,.\\-]+\\])?")
-                        || (v != null && !v.matches("[A-Za-z0-9][A-Za-z0-9.!+*\\-]*"))) {
+                // Keep the whole spec in n (PipCore parses it);
+                // validate name part + spec charset only.
+                String namePart = tok.split("[<>=!~;\\[]")[0];
+                if (!namePart.matches("[A-Za-z0-9][A-Za-z0-9_.\\-]*")
+                        || !tok.matches("[A-Za-z0-9_.\\[\\],<>=!~;.'\"+*\\-]+")) {
                     // One bad line must not kill the whole batch.
                     invalid.add(tok);
                     continue;
@@ -1092,9 +1157,10 @@ public class PipActivity extends Activity {
             if (batch.size() == 1) raw = batch.get(0)[0]
                     + (batch.get(0)[1] == null ? "" : "==" + batch.get(0)[1]);
         }
-        String name = raw;
+        String name = raw.replaceAll("\\s+", "");
         int eq = name.indexOf("==");
-        if (eq > 0) {
+        if (eq > 0 && !name.substring(eq + 2).contains("*")
+                && !name.contains(";") && !name.contains(",")) {
             if (version.isEmpty()) version = name.substring(eq + 2).trim();
             name = name.substring(0, eq).trim();
         }
@@ -1102,8 +1168,10 @@ public class PipActivity extends Activity {
             Ui.notice(this, "先输入库名称");
             return;
         }
-        if (!name.matches("[A-Za-z0-9][A-Za-z0-9_.\\-]*(\\[[A-Za-z0-9_,.\\-]+\\])?")) {
-            Ui.notice(this, "库名称格式不对，只填包名，如 flask");
+        String namePart = name.split("[<>=!~;\\[]")[0];
+        if (!namePart.matches("[A-Za-z0-9][A-Za-z0-9_.\\-]*")
+                || !name.matches("[A-Za-z0-9_.\\[\\],<>=!~;.'\"+*\\-]+")) {
+            Ui.notice(this, "库名称格式不对，如 flask 或 flask>=2,<3");
             return;
         }
         if (!version.isEmpty() && !version.matches("[A-Za-z0-9][A-Za-z0-9.!+*\\-]*")) {
@@ -1239,19 +1307,88 @@ public class PipActivity extends Activity {
 
     private void buildPacks() {
         list.addView(note("一组库一键装齐，内置的直接就绪，其余按需下载。"));
+        if ("armeabi-v7a".equals(BuildConfig.APP_ABI)) {
+            list.addView(note("32 位兼容版（Python 3.11）：GitHub 原生库包是 64 位"
+                    + " Python 3.12 版，本版装不了，已隐藏；内置 numpy/pillow/"
+                    + "matplotlib 可用，纯 Python 包在「安装」页正常装。"));
+        }
         Map<String, String> installed = installedMap();
         int githubInstalled = 0;
         for (String[] pack : PipCore.GITHUB_PACKS) {
             if (core.isPackInstalled(pack[0])) githubInstalled++;
         }
-        list.addView(collapseHeader("GitHub 库包 · 已装 " + githubInstalled,
-                PipCore.GITHUB_PACKS.length, githubExpanded, () -> {
+        // Count inside the title text: the badge split the
+        // fraction ("已装 0 /" + [49]) and read as broken.
+        list.addView(collapseHeader("GitHub 库包 · 已装 " + githubInstalled
+                        + " / " + PipCore.GITHUB_PACKS.length,
+                -1, githubExpanded, () -> {
                     githubExpanded = !githubExpanded;
                     render(false);
                 }));
+        if (githubExpanded) {
+            LinearLayout field = Ui.row(this);
+            field.setGravity(Gravity.CENTER_VERTICAL);
+            field.setBackground(Ui.bgStrokeWidth(Ui.panelColor(), Ui.panelBorder(), 10, 1.5f, this));
+            field.setPaddingRelative(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(R.drawable.ic_search);
+            icon.setColorFilter(Ui.FAINT);
+            field.addView(icon, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
+            packFilterInput = new EditText(this);
+            packFilterInput.setHint("筛选库包，如 pandas");
+            packFilterInput.setText(packFilter);
+            packFilterInput.setSelection(packFilter.length());
+            packFilterInput.setSingleLine(true);
+            packFilterInput.setTextSize(15);
+            packFilterInput.setTextColor(Ui.TEXT);
+            packFilterInput.setHintTextColor(Ui.FAINT);
+            packFilterInput.setBackground(null);
+            packFilterInput.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 10),
+                    Ui.dp(this, 4), Ui.dp(this, 10));
+            packFilterInput.addTextChangedListener(
+                    new android.text.TextWatcher() {
+                        @Override public void beforeTextChanged(
+                                CharSequence s, int a, int b, int c) {}
+                        @Override public void onTextChanged(
+                                CharSequence s, int a, int b, int c) {}
+                        @Override public void afterTextChanged(
+                                android.text.Editable s) {
+                            String q = s.toString();
+                            if (q.equals(packFilter)) return;
+                            packFilter = q;
+                            ui.removeCallbacks(packFilterTask);
+                            ui.postDelayed(packFilterTask, 250);
+                        }
+                    });
+            field.addView(packFilterInput,
+                    Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            if (!packFilter.isEmpty()) {
+                TextView clear = Ui.text(this, "清空", 13, Ui.BLUE_DARK, true);
+                clear.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 10),
+                        Ui.dp(this, 4), Ui.dp(this, 10));
+                clear.setClickable(true);
+                clear.setOnClickListener(v -> {
+                    packFilter = "";
+                    render(false);
+                });
+                field.addView(clear);
+            }
+            LinearLayout.LayoutParams fp = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            fp.bottomMargin = Ui.dp(this, 8);
+            field.setLayoutParams(fp);
+            list.addView(field);
+        }
         LinearLayout github = group();
+        String packQuery = packFilter.trim()
+                .toLowerCase(java.util.Locale.ROOT);
         for (String[] pack : PipCore.GITHUB_PACKS) {
             if (!githubExpanded && !core.isPackInstalled(pack[0])) continue;
+            if (githubExpanded && !packQuery.isEmpty()
+                    && !(pack[0] + " " + pack[1] + " " + pack[5])
+                            .toLowerCase(java.util.Locale.ROOT)
+                            .contains(packQuery)) continue;
             long parsedSize = 0;
             try { parsedSize = Long.parseLong(pack[3]); } catch (Exception ignored) {}
             final long size = parsedSize;
@@ -1261,7 +1398,8 @@ public class PipActivity extends Activity {
                 grow = pkgRow(pack[1], subtitle + " · 已安装", "卸载",
                         ACT_UNINSTALL, () -> confirmUninstallGithubPack(pack), null);
             } else {
-                grow = pkgRow(pack[1], subtitle, "下载安装",
+                grow = pkgRow(pack[1], subtitle,
+                        "armeabi-v7a".equals(BuildConfig.APP_ABI) ? "32位不可用" : "下载安装",
                         ACT_INSTALL, () -> installGithubPack(pack), null);
             }
             grow.setClickable(true);
@@ -1275,8 +1413,10 @@ public class PipActivity extends Activity {
             addRow(github, grow);
         }
         if (github.getChildCount() == 0) {
-            list.addView(note("还没装库包，点上方「展开」查看全部 "
-                    + PipCore.GITHUB_PACKS.length + " 个。"));
+            list.addView(note(githubExpanded && !packQuery.isEmpty()
+                    ? "没有匹配「" + packFilter.trim() + "」的库包。"
+                    : "还没装库包，点上方「展开」查看全部 "
+                            + PipCore.GITHUB_PACKS.length + " 个。"));
         } else {
             list.addView(github);
         }
@@ -1497,6 +1637,12 @@ public class PipActivity extends Activity {
     }
 
     private void installGithubPack(String[] pack) {
+        if ("armeabi-v7a".equals(BuildConfig.APP_ABI)) {
+            Ui.showDialog(this, pack[1],
+                    "32 位兼容版装不了 64 位原生库包。内置库和纯 Python 包可正常使用。",
+                    "知道了", false, null);
+            return;
+        }
         if (busy) {
             Ui.notice(this, "正在处理，稍等一下");
             return;
@@ -1715,17 +1861,26 @@ public class PipActivity extends Activity {
     }
 
     private void refreshAfterChange() {
-        installedCache = null;
         if (isFinishing() || isDestroyed()) return;
-        if (currentTab == TAB_INSTALL) {
-            if (logView != null) {
-                logView.setText(TextUtils.join("\n", logLines));
-            } else {
-                render(false);
-            }
-        } else {
-            render(false);
-        }
+        // Scan installed packages off-thread (same as onCreate):
+        // rendering with a null cache used to scan dist-info on
+        // the UI thread after every install/uninstall/update.
+        final int gen = ++refreshGen;
+        exec.execute(() -> {
+            List<String[]> rows = core.listInstalled();
+            core.disabledBuiltins();
+            core.loadPackMeta();
+            ui.post(() -> {
+                if (gen != refreshGen || isFinishing()
+                        || isDestroyed()) return;
+                installedCache = rows;
+                if (currentTab == TAB_INSTALL && logView != null) {
+                    logView.setText(TextUtils.join("\n", logLines));
+                } else {
+                    render(false);
+                }
+            });
+        });
     }
 
     // ---------- status / log / busy ----------

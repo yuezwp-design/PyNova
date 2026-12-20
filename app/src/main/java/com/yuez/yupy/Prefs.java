@@ -33,6 +33,17 @@ public final class Prefs {
     public void setThemeMode(String m) {
         sp.edit().putString("theme_mode", m).apply();
     }
+    /** UI language: system/zh/en/ja/ko/es/fr/de/ru/ar/pt/hi/id/vi/th/tr/it/nl/pl/uk/fa/ur. */
+    public String language() { return sp.getString("ui_language", "system"); }
+    public void setLanguage(String v) { sp.edit().putString("ui_language", v).apply(); }
+    /** Colour style: studio/ocean/forest/sunset/violet/rose/mono/mint. */
+    public String styleTheme() { return sp.getString("style_theme", "studio"); }
+    public void setStyleTheme(String v) { sp.edit().putString("style_theme", v).apply(); }
+    /** User-designed themes JSON array; each {name,bg,card,text,accent,keyword,string,number}. */
+    public String customThemes() { return sp.getString("custom_themes", "[]"); }
+    public void setCustomThemes(String v) { sp.edit().putString("custom_themes", v).apply(); }
+    public String activeCustomTheme() { return sp.getString("active_custom_theme", ""); }
+    public void setActiveCustomTheme(String v) { sp.edit().putString("active_custom_theme", v).apply(); }
     /** Resolved whole-app darkness (shell, bars, cards, menus, dialogs). */
     public boolean shellDark() {
         String m = themeMode();
@@ -69,9 +80,71 @@ public final class Prefs {
     }
     /** Signature used to detect a theme change while a page was in background. */
     public String themeSignature() {
-        return themeMode() + "|" + shellDark() + "|" + editorDark();
+        return String.join("|", themeMode(), String.valueOf(shellDark()), String.valueOf(editorDark()), styleTheme(), language(), activeCustomTheme(), customThemes(), shapeStyle(), String.valueOf(cardRadius()), String.valueOf(windowRadius()), String.valueOf(iconCorner()), String.valueOf(shadowLevel()), String.valueOf(borderWidth()), buttonLayout(), uiFont(), codeFont(), customFontPath(), String.valueOf(fontWeight()), String.valueOf(lineHeight()), String.valueOf(landscapeVersion()), String.valueOf(lockRotation()));
     }
     public String fontFamily() { return sp.getString("font_family", "monospace"); }
+    public String uiFont() { return sp.getString("ui_font", "system"); }
+    public void setUiFont(String v) { sp.edit().putString("ui_font", v).apply(); }
+    public String codeFont() { return sp.getString("code_font", fontFamily()); }
+    public void setCodeFont(String v) { sp.edit().putString("code_font", v).putString("font_family", v).apply(); }
+    public int fontWeight() { return sp.getInt("font_weight", 400); }
+    public void setFontWeight(int v) { sp.edit().putInt("font_weight", v).apply(); }
+    public float lineHeight() { return sp.getFloat("line_height", 1.35f); }
+    public void setLineHeight(float v) { sp.edit().putFloat("line_height", v).apply(); }
+    public boolean landscapeVersion() { return sp.getBoolean("landscape_version", false); }
+    public void setLandscapeVersion(boolean v) { sp.edit().putBoolean("landscape_version", v).apply(); }
+    /** Default ON: no auto-rotate until the user turns this off. */
+    public boolean lockRotation() { return sp.getBoolean("lock_rotation", true); }
+    public void setLockRotation(boolean v) { sp.edit().putBoolean("lock_rotation", v).apply(); }
+    public String shapeStyle() { return sp.getString("shape_style", "classic"); }
+    public void setShapeStyle(String v) { sp.edit().putString("shape_style", v).apply(); }
+    public int cardRadius() { return sp.getInt("card_radius", 14); }
+    public int windowRadius() { return sp.getInt("window_radius", 24); }
+    public int iconCorner() { return sp.getInt("icon_corner", 12); }
+    public int shadowLevel() { return 0; }
+    public int borderWidth() { return sp.getInt("border_width", 1); }
+    public String buttonLayout() { return sp.getString("button_layout", "horizontal"); }
+    public void setShape(int card,int win,int icon,int shadow,int border,String buttons) {
+        sp.edit().putInt("card_radius",Math.max(0,Math.min(32,card)))
+            .putInt("window_radius",Math.max(0,Math.min(40,win)))
+            .putInt("icon_corner",Math.max(0,Math.min(24,icon)))
+            .putInt("shadow_level",Math.max(0,Math.min(6,shadow)))
+            .putInt("border_width",Math.max(0,Math.min(3,border)))
+            .putString("button_layout",buttons).apply();
+    }
+    /** Style-pack import: one editor, synchronous commit — either
+     *  every field lands or none does (no half-applied pack if the
+     *  process dies between the old sequential apply() calls). */
+    public boolean applyStylePackAtomic(String language, String style,
+            String themeMode, String customThemesJson, String active,
+            String shape, int card, int win, int icon, int shadow,
+            int border, String buttons, String uiFont, String codeFont,
+            int weight, float line, String editorTheme,
+            boolean landscape, boolean lockRot) {
+        SharedPreferences.Editor e = sp.edit()
+            .putString("ui_language", language)
+            .putString("style_theme", style)
+            .putString("theme_mode", themeMode)
+            .putString("active_custom_theme", active)
+            .putString("shape_style", shape)
+            .putInt("card_radius", card).putInt("window_radius", win)
+            .putInt("icon_corner", icon).putInt("shadow_level", shadow)
+            .putInt("border_width", border)
+            .putString("button_layout", buttons)
+            .putString("ui_font", uiFont)
+            .putString("code_font", codeFont)
+            .putString("font_family", codeFont)
+            .putInt("font_weight", weight)
+            .putFloat("line_height", line)
+            .putBoolean("landscape_version", landscape)
+            .putBoolean("lock_rotation", lockRot);
+        if ("follow".equals(editorTheme)) e.remove("editor_theme");
+        else e.putString("editor_theme", editorTheme);
+        if (customThemesJson != null) e.putString("custom_themes", customThemesJson);
+        return e.commit();
+    }
+    public String customFontPath() { return sp.getString("custom_font_path", ""); }
+    public void setCustomFontPath(String v) { sp.edit().putString("custom_font_path", v).apply(); }
     public void setFontFamily(String v) { sp.edit().putString("font_family", v).apply(); }
     public boolean analysis(String level) {
         return sp.getBoolean("analysis_" + level,
@@ -95,11 +168,14 @@ public final class Prefs {
     public int maxLineLength() { return sp.getInt("max_line_length", 100); }
     public void setMaxLineLength(int v) { sp.edit().putInt("max_line_length", v).apply(); }
     public String interpreterName() {
-        String v = sp.getString("interpreter_name", "PyNova Python 3.12");
+        String v = sp.getString("interpreter_name",
+                "PyNova Python " + BuildConfig.PY_VERSION);
         // Renamed from YuPy in 1.9.8: migrate the old default only,
         // a name the user typed themselves is left alone.
-        if ("YuPy Python 3.12".equals(v)) {
-            v = "PyNova Python 3.12";
+        if ("YuPy Python 3.12".equals(v)
+                || "PyNova Python 3.12".equals(v)
+                        && !"3.12".equals(BuildConfig.PY_VERSION)) {
+            v = "PyNova Python " + BuildConfig.PY_VERSION;
             sp.edit().putString("interpreter_name", v).apply();
         }
         return v;
@@ -196,6 +272,12 @@ public final class Prefs {
     public void setTermFontSize(float v) { sp.edit().putFloat("term_font_size", v).apply(); }
     public int tabWidth() { return sp.getInt("tab_width", 4); }
     public void setTabWidth(int v) { sp.edit().putInt("tab_width", v).apply(); }
+    public boolean findCase() { return sp.getBoolean("find_case", false); }
+    public void setFindCase(boolean v) { sp.edit().putBoolean("find_case", v).apply(); }
+    public boolean findWord() { return sp.getBoolean("find_word", false); }
+    public void setFindWord(boolean v) { sp.edit().putBoolean("find_word", v).apply(); }
+    public boolean findRegex() { return sp.getBoolean("find_regex", false); }
+    public void setFindRegex(boolean v) { sp.edit().putBoolean("find_regex", v).apply(); }
     public boolean lineNumbers() { return sp.getBoolean("line_numbers", true); }
     public void setLineNumbers(boolean v) { sp.edit().putBoolean("line_numbers", v).apply(); }
     public boolean indentGuides() { return sp.getBoolean("indent_guides", true); }

@@ -69,6 +69,204 @@ public class MainActivity extends Activity {
     private static final int REQ_LEARN = 18;
     private static final int REQ_IMPORT_ANALYSIS = 19;
 
+    // ---- Editor large-file limits (one set for every entry) ----
+    // Previously each entry invented its own rule: the file
+    // manager and SAF refused >2MiB (SAF only after buffering the
+    // whole file), while openFile/project/restore/reimport had
+    // no cap at all, so the same 100MB file was refused in one
+    // place and OOM/froze the editor from another. Now:
+    //  * EDITOR_MAX_BYTES caps every disk/SAF read that enters
+    //    the editor, enforced while streaming; oversize files
+    //    are refused whole, never truncated into the editor
+    //    (a truncated buffer saved back would destroy data).
+    //  * EDITOR_MAX_CHARS caps growth inside the editor
+    //    (typing/paste/snippet/AI insert): the insert is
+    //    refused whole with a notice, never partially applied.
+    //  * Past the degrade tiers, expensive work turns off
+    //    instead of janking: realtime analysis above
+    //    EDITOR_ANALYSIS_MAX_CHARS, UI-thread whole-text scans
+    //    (occurrences, function-window name analysis) above
+    //    EDITOR_UI_SCAN_MAX_CHARS (matches Analyzer's own
+    //    findOccurrences cap), jedi completion above
+    //    EDITOR_JEDI_MAX_CHARS. Highlighting is windowed at any
+    //    size (Highlight.applyAround/applyWindow).
+    //  * Saving is never refused or truncated for size: content
+    //    already in the editor is always written whole (with a
+    //    warning when it passes the reopen cap). Draft/snapshot
+    //    recovery likewise uses a higher cap
+    //    (EDITOR_DRAFT_MAX_BYTES) so unsaved user edits are not
+    //    dropped by the open cap.
+    private static final long EDITOR_MAX_BYTES = 2L * 1024 * 1024;
+    private static final int EDITOR_MAX_CHARS = 2 * 1024 * 1024;
+    private static final int EDITOR_ANALYSIS_MAX_CHARS = 1_500_000;
+    private static final int EDITOR_UI_SCAN_MAX_CHARS = 400_000;
+    private static final int EDITOR_JEDI_MAX_CHARS = 200_000;
+    private static final long EDITOR_DRAFT_MAX_BYTES = 8L * 1024 * 1024;
+    private long lastEditorCapNoticeAt;
+
+    /** Read text with a hard byte cap enforced while streaming. */
+    private static String readCappedText(InputStream in, long maxBytes)
+            throws Exception {
+        java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        long total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IllegalStateException(
+                        "文件太大，无法在编辑器打开（上限 "
+                                + (maxBytes / 1024 / 1024) + "MB）");
+            }
+            out.write(buf, 0, n);
+        }
+        return decodeEditorBytes(out.toByteArray());
+    }
+
+    /** Encoding-aware decode: BOM, then coding cookie, then
+     *  strict UTF-8, then GB18030. A GBK script from Windows used
+     *  to open as replacement chars and saving destroyed it;
+     *  now it opens correctly and (cookie case) saves back GBK. */
+    static String decodeEditorBytes(byte[] bytes) {
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF
+                && (bytes[1] & 0xFF) == 0xBB
+                && (bytes[2] & 0xFF) == 0xBF) {
+            return new String(bytes, 3, bytes.length - 3,
+                    StandardCharsets.UTF_8);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF
+                && (bytes[1] & 0xFF) == 0xFE) {
+            return Io.stripBom(new String(bytes,
+                    StandardCharsets.UTF_16LE));
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE
+                && (bytes[1] & 0xFF) == 0xFF) {
+            return Io.stripBom(new String(bytes,
+                    StandardCharsets.UTF_16BE));
+        }
+        String cookie = codingCookie(bytes);
+        if (cookie != null) {
+            try {
+                return new String(bytes,
+                        java.nio.charset.Charset.forName(cookie));
+            } catch (Exception ignored) { }
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(
+                            java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(
+                            java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        } catch (Exception notUtf8) {
+            try {
+                return new String(bytes,
+                        java.nio.charset.Charset.forName("GB18030"));
+            } catch (Exception e) {
+                return Io.stripBom(new String(bytes,
+                        StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    private static String codingCookie(byte[] bytes) {
+        int limit = Math.min(bytes.length, 512);
+        String head = new String(bytes, 0, limit,
+                StandardCharsets.ISO_8859_1);
+        String[] lines = head.split("\n", 3);
+        for (int i = 0; i < Math.min(2, lines.length); i++) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("coding[:=]\\s*([-\\w.]+)")
+                    .matcher(lines[i]);
+            if (m.find()) {
+                String enc = m.group(1).toLowerCase(java.util.Locale.US);
+                if (enc.startsWith("gb") || enc.equals("cp936")) {
+                    return "GB18030";
+                }
+                if (enc.contains("utf")) return "UTF-8";
+                return enc;
+            }
+        }
+        return null;
+    }
+
+    /** Save encoding follows a gbk coding cookie in the content
+     *  (runner decodes by cookie, so UTF-8 bytes would break);
+     *  everything else saves UTF-8 (GBK-no-cookie converts). */
+    static java.nio.charset.Charset saveCharset(String content) {
+        String head = content.length() > 512
+                ? content.substring(0, 512) : content;
+        String[] lines = head.split("\n", 3);
+        for (int i = 0; i < Math.min(2, lines.length); i++) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("coding[:=]\\s*([-\\w.]+)")
+                    .matcher(lines[i]);
+            if (m.find()) {
+                String enc = m.group(1).toLowerCase(java.util.Locale.US);
+                if (enc.startsWith("gb") || enc.equals("cp936")) {
+                    try {
+                        return java.nio.charset.Charset
+                                .forName("GB18030");
+                    } catch (Exception ignored) { }
+                }
+                break;
+            }
+        }
+        return StandardCharsets.UTF_8;
+    }
+
+    private static String readEditorText(File f) throws Exception {
+        if (f.length() > EDITOR_MAX_BYTES) {
+            throw new IllegalStateException(
+                    "文件太大，无法在编辑器打开（上限 "
+                            + (EDITOR_MAX_BYTES / 1024 / 1024) + "MB）");
+        }
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            return readCappedText(in, EDITOR_MAX_BYTES);
+        }
+    }
+
+    private static String readEditorText(InputStream in)
+            throws Exception {
+        return readCappedText(in, EDITOR_MAX_BYTES);
+    }
+
+    /** Draft recovery: higher cap, see limit notes above. */
+    private static String readDraftText(File f) throws Exception {
+        if (f.length() > EDITOR_DRAFT_MAX_BYTES) {
+            throw new IllegalStateException("草稿太大，未恢复");
+        }
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            return readCappedText(in, EDITOR_DRAFT_MAX_BYTES);
+        }
+    }
+
+    private static boolean isEditorTooLarge(Exception e) {
+        String m = e == null ? null : e.getMessage();
+        return m != null && m.startsWith("文件太大");
+    }
+
+    /** True (with a throttled notice) when a programmatic insert
+     *  would grow the editor past EDITOR_MAX_CHARS. Callers must
+     *  refuse the whole insert; partial application would be
+     *  silent truncation. Shrinking edits always pass. */
+    private boolean editorInsertTooLarge(int resultLength) {
+        if (resultLength <= EDITOR_MAX_CHARS
+                || (editor != null
+                        && resultLength < editor.getText().length())) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastEditorCapNoticeAt > 3000) {
+            lastEditorCapNoticeAt = now;
+            Ui.notice(this, "内容超过编辑器上限（"
+                    + (EDITOR_MAX_CHARS / 1024 / 1024)
+                    + "MB），已整段拒绝，未截断");
+        }
+        return true;
+    }
+
     private Prefs prefs;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -90,7 +288,11 @@ public class MainActivity extends Activity {
     private LinearLayout findBar;
     private EditText findInput;
     private TextView findCount;
+    private String findPatKey;
+    private java.util.regex.Pattern findPat;
+    private final Runnable findCountTask = this::doUpdateFindCount;
     private EditText replaceInput;
+    private TextView findCaseChip, findWordChip, findRegexChip;
     private HorizontalScrollView tabScroll;
     private LinearLayout analysisBar;
     private LinearLayout topBarView;
@@ -385,6 +587,7 @@ public class MainActivity extends Activity {
     private ImageView redoBtn;
     private FrameLayout drawerScrim;
     private LinearLayout drawerPanel;
+    private boolean wideRail;
     private boolean drawerOpen;
     private LinearLayout drawerMenu;
     private int drawerWidth;
@@ -399,6 +602,7 @@ public class MainActivity extends Activity {
     private String projectName;   // external folder project display name
     private String displayName = "新建.py";
     private String savedContent = "";
+    private Boolean dirtyCache;
     private boolean applyingEdit;
     private boolean loadingFile;
     private int lastInsertStart = -1;
@@ -420,19 +624,51 @@ public class MainActivity extends Activity {
         int selStart;
         int selEnd;
         int scrollY;
+        // Clean file tab restored without reading its body;
+        // materialized on first activation.
+        boolean lazy;
+        boolean loadFailed;
         UndoHistory history = new UndoHistory();
+        private String dirtyContentRef;
+        private String dirtySavedRef;
+        private boolean dirtyUnsavedRef;
+        private boolean dirtyValue;
         boolean dirty() {
-            // Unsaved snapshot tab with any content is dirty even
-            // when it matches its (never-saved) baseline.
+            if (lazy) return false;
+            // Cache by string identity: renderTabs runs per
+            // keystroke and non-active tabs do not change while
+            // typing, so full-text equals per tab per key was
+            // O(tabs x file size).
+            boolean unsaved = filePath == null && fileUri == null;
+            if (content == dirtyContentRef
+                    && savedContent == dirtySavedRef
+                    && unsaved == dirtyUnsavedRef) return dirtyValue;
+            boolean value;
             if (filePath == null && fileUri == null
-                    && !content.trim().isEmpty()) return true;
-            return content.length() != savedContent.length()
-                    || !content.equals(savedContent);
+                    && hasNonWhitespace(content)) {
+                value = true;
+            } else {
+                value = content.length() != savedContent.length()
+                        || !content.equals(savedContent);
+            }
+            dirtyContentRef = content;
+            dirtySavedRef = savedContent;
+            dirtyUnsavedRef = unsaved;
+            dirtyValue = value;
+            return value;
+        }
+        private static boolean hasNonWhitespace(String s) {
+            for (int i = 0; i < s.length(); i++) {
+                if (!Character.isWhitespace(s.charAt(i))) return true;
+            }
+            return false;
         }
     }
     private final List<Tab> tabs = new ArrayList<>();
     private int activeTab = -1;
     private String lastTabSignature = "";
+    private String cachedProjectPath;
+    private String cachedProjectName;
     private Runnable highlightTask;
     private Runnable visibleHighlightTask;
     private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -465,6 +701,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        lastConfigKey = getResources().getConfiguration().orientation * 2
+                + (Ui.isWide(this) ? 1 : 0);
         Ui.applyTheme(this);
         prefs = new Prefs(this);
         // Crash/kill detection: clean_exit is cleared here and set in
@@ -483,7 +721,8 @@ public class MainActivity extends Activity {
         String start = getIntent().getStringExtra("path");
         if (handleIncomingIntent(getIntent())) {
             // Opened from another app / document provider (.py association)
-        } else if (start != null && !start.isEmpty() && new File(start).isFile()) {
+        } else if (start != null && !start.isEmpty() && new File(start).isFile()
+                && !Io.isAppPrivateData(this, new File(start))) {
             openFile(new File(start), true);
         } else if (!restored) {
             String last = prefs.lastFile();
@@ -516,6 +755,7 @@ public class MainActivity extends Activity {
         int line = Math.max(1, intent.getIntExtra("reveal_line", 1));
         int endLine = intent.getIntExtra("reveal_end_line", line);
         File f = new File(path);
+        if (Io.isAppPrivateData(this, f)) return true;
         if (f.isFile()) openFile(f, true);
         editor.postDelayed(() -> {
             String text = editor.getText().toString();
@@ -558,6 +798,10 @@ public class MainActivity extends Activity {
         if (uri == null) return false;
         if ("file".equals(uri.getScheme())) {
             File f = new File(uri.getPath() == null ? "" : uri.getPath());
+            if (Io.isAppPrivateData(this, f)) {
+                Ui.notice(this, "打开失败：不能打开 App 私有数据");
+                return true;
+            }
             if (f.isFile()) {
                 openSingleProjectFile(f, f.getParentFile());
                 return true;
@@ -573,6 +817,22 @@ public class MainActivity extends Activity {
         }
         openPickedFileAsProject(uri, queryDisplayName(uri));
         return true;
+    }
+
+    private int lastConfigKey = -1;
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Split-screen drags / keyboard changes fire this constantly;
+        // full recreate loses undo/scroll/find state. Only rebuild
+        // when orientation or wide-split category actually flips.
+        int key = newConfig.orientation * 2 + (Ui.isWide(this) ? 1 : 0);
+        if (lastConfigKey != -1 && key == lastConfigKey) {
+            if (editor != null) editor.requestLayout();
+            return;
+        }
+        lastConfigKey = key;
+        Ui.recreateForTheme(this);
     }
 
     @Override
@@ -624,14 +884,14 @@ public class MainActivity extends Activity {
         LinearLayout bar = Ui.row(this);
         topBarView = bar;
         bar.setBackgroundColor(Ui.BG); // same as status bar
-        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         ImageView menu = Ui.iconBtn(this, R.drawable.ic_menu, "菜单");
         menu.setOnClickListener(v -> setDrawer(true));
         bar.addView(menu);
         LinearLayout titles = Ui.col(this);
         titleView = Ui.text(this, "新建.py", 18, Ui.TEXT, true);
         titleView.setSingleLine(true);
-        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         titles.addView(titleView);
         subtitleView = Ui.text(this, "PyNova", 12, Ui.MUTED, false);
         subtitleView.setSingleLine(true);
@@ -642,6 +902,11 @@ public class MainActivity extends Activity {
         titles.setMinimumHeight(Ui.dp(this, 44));
         titles.setGravity(Gravity.CENTER_VERTICAL);
         titles.setContentDescription("当前文件");
+        titles.setClickable(true);
+        Ui.addRipple(titles, 8);
+        titles.setOnClickListener(v -> Ui.showInfoDialog(this,
+                titleView.getText().toString(),
+                subtitleView.getText().toString()));
         bar.addView(titles, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         undoBtn = Ui.iconBtn(this, R.drawable.ic_undo, "撤销");
         undoBtn.setOnClickListener(v -> doUndo());
@@ -651,6 +916,9 @@ public class MainActivity extends Activity {
         bar.addView(redoBtn);
         ImageView bulb = Ui.iconBtn(this, R.drawable.ic_plus, "代码库");
         bulb.setOnClickListener(v -> showSnippets(v));
+        // Narrow: filename was squeezed to nothing (320dp shot);
+        // code library moves into the overflow menu instead.
+        if (Ui.isNarrow(this)) bulb.setVisibility(View.GONE);
         bar.addView(bulb);
         ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "更多");
         dots.setOnClickListener(v -> showOverflow(v));
@@ -709,6 +977,8 @@ public class MainActivity extends Activity {
         // EditText itself scrolls both axes and the gutter mirrors
         // its scrollY. Nothing else in the column can move.
         editorArea = Ui.row(this);
+        // Gutter+editor always LTR: RTL UI must not mirror line numbers.
+        editorArea.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         editorArea.setGravity(Gravity.FILL_VERTICAL);
         gutter = new GutterView(this);
         gutter.setClickable(true);
@@ -754,6 +1024,23 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         editor = new EditText(this) {
+            private final android.view.ScaleGestureDetector pinch =
+                    new android.view.ScaleGestureDetector(MainActivity.this,
+                    new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                        @Override public boolean onScale(
+                                android.view.ScaleGestureDetector d) {
+                            float cur = prefs.fontSize();
+                            float next = Math.max(10f, Math.min(28f,
+                                    cur * d.getScaleFactor()));
+                            if (Math.abs(next - cur) >= 0.05f) {
+                                prefs.setFontSize(next);
+                                setTextSize(next);
+                                if (gutter != null) gutter.setGutterTextSize(next);
+                                setLineSpacing(0, prefs.lineHeight());
+                            }
+                            return true;
+                        }
+                    });
             @Override
             protected void onSelectionChanged(int selStart, int selEnd) {
                 super.onSelectionChanged(selStart, selEnd);
@@ -893,6 +1180,8 @@ public class MainActivity extends Activity {
              */
             @Override
             public boolean onTouchEvent(android.view.MotionEvent ev) {
+                pinch.onTouchEvent(ev);
+                if (pinch.isInProgress()) return true;
                 int action = ev.getActionMasked();
                 if (editorScroller == null) {
                     editorScroller = new android.widget.OverScroller(
@@ -1013,7 +1302,10 @@ public class MainActivity extends Activity {
             }
         };
         editor.setTypeface(Typeface.MONOSPACE);
-        editor.setGravity(Gravity.TOP | Gravity.START);
+        editor.setGravity(Gravity.TOP | Gravity.LEFT);
+        // Code area always LTR even under RTL UI languages.
+        editor.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        editor.setTextDirection(View.TEXT_DIRECTION_LTR);
         editor.setBackground(null);
         // FABs float directly over the editor (root FrameLayout
         // overlay). No avoidance padding on right/bottom: uniform
@@ -1074,7 +1366,7 @@ public class MainActivity extends Activity {
 
         // Real-time analysis strip (tap to list issues and jump)
         analysisBar = Ui.row(this);
-        analysisBar.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
+        analysisBar.setPaddingRelative(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
         analysisBar.setMinimumHeight(Ui.dp(this, 44));
         analysisBar.setGravity(Gravity.CENTER_VERTICAL);
         analysisBar.setVisibility(View.GONE);
@@ -1131,7 +1423,7 @@ public class MainActivity extends Activity {
         analysisBar.addView(analysisText, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         cursorPos = Ui.text(this, "", 11, Ui.FAINT, false);
         cursorPos.setSingleLine(true);
-        cursorPos.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 8), 0);
+        cursorPos.setPaddingRelative(Ui.dp(this, 6), 0, Ui.dp(this, 8), 0);
         cursorPos.setMinHeight(Ui.dp(this, 44));
         cursorPos.setGravity(Gravity.CENTER);
         cursorPos.setContentDescription("光标位置，点按跳转到行");
@@ -1154,7 +1446,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams aiP = Ui.lp(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        aiP.leftMargin = 0;
+        aiP.setMarginStart(0);
         analysisBar.addView(analysisAiBtn, aiP);
         analysisBar.setOnClickListener(v -> showIssues());
         content.addView(analysisBar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1190,7 +1482,7 @@ public class MainActivity extends Activity {
                 : android.graphics.Color.WHITE);
         fab.setScaleType(ImageView.ScaleType.CENTER);
         fab.setBackground(Ui.bg(Ui.BLUE, 999, this));
-        fab.setElevation(Ui.dp(this, 6));
+        Ui.roundedShadow(fab, 999, 6);
         fab.setContentDescription("运行");
         Ui.pressable(fab);
         fab.setOnClickListener(v -> runCurrent());
@@ -1203,7 +1495,7 @@ public class MainActivity extends Activity {
         });
         FrameLayout.LayoutParams fabP = new FrameLayout.LayoutParams(Ui.dp(this, 52), Ui.dp(this, 52));
         fabP.gravity = Gravity.BOTTOM | Gravity.END;
-        fabP.rightMargin = Ui.dp(this, 16);
+        fabP.setMarginEnd(Ui.dp(this, 16));
         // Clear of the symbol bar (and completion bar when it shows).
         fabP.bottomMargin = Ui.dp(this, 76);
         root.addView(fab, fabP);
@@ -1216,20 +1508,37 @@ public class MainActivity extends Activity {
         fabTools.setScaleType(ImageView.ScaleType.CENTER);
         int ftp = Ui.dp(this, 11);
         fabTools.setPadding(ftp, ftp, ftp, ftp);
-        fabTools.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER, 999, this));
-        fabTools.setElevation(Ui.dp(this, 6));
+        fabTools.setBackground(Ui.bgStrokeWidth(Ui.panelColor(),
+                Ui.panelBorder(), 999, 1.5f, this));
+        Ui.roundedShadow(fabTools, 999, 6);
         fabTools.setContentDescription("功能窗口");
         Ui.pressable(fabTools);
         fabTools.setOnClickListener(v -> showFunctionWindow());
         FrameLayout.LayoutParams ftp2 = new FrameLayout.LayoutParams(
                 Ui.dp(this, 44), Ui.dp(this, 44));
         ftp2.gravity = Gravity.BOTTOM | Gravity.END;
-        ftp2.rightMargin = Ui.dp(this, 76);
+        ftp2.setMarginEnd(Ui.dp(this, 76));
         ftp2.bottomMargin = Ui.dp(this, 80);
         root.addView(fabTools, ftp2);
 
         buildDrawer(root);
         buildSidePanels(root);
+        if (Ui.isWide(this)) {
+            // Tablet/landscape: permanent navigation rail + editor
+            // split. Margin must equal the actual rail width, and
+            // rail items must not hide it (setDrawer(false) used to
+            // leave a 300dp blank column where the rail had been).
+            wideRail = true;
+            FrameLayout.LayoutParams cp = (FrameLayout.LayoutParams) content.getLayoutParams();
+            if (I18n.rtl(this)) cp.rightMargin = drawerWidth;
+            else cp.leftMargin = drawerWidth;
+            content.setLayoutParams(cp);
+            drawerPanel.setVisibility(View.VISIBLE);
+            drawerPanel.setTranslationX(0f);
+            drawerOpen = true;
+            if (drawerScrim != null) drawerScrim.setVisibility(View.GONE);
+            updateDrawerInfo();
+        }
         Ui.safeBottom(root);
         setContentView(root);
         setupEditorWatcher();
@@ -1337,11 +1646,11 @@ public class MainActivity extends Activity {
             Ui.showMenu(this, selectionBar, "选中代码", Arrays.asList(
                     new Ui.MenuItem(R.drawable.ic_comment, "注释 / 取消注释",
                             this::toggleComment),
-                    new Ui.MenuItem(R.drawable.ic_select, "全选",
+                    new Ui.MenuItem(R.drawable.ic_select_all, "全选",
                             () -> editor.setSelection(0, editor.getText().length())),
                     new Ui.MenuItem(R.drawable.ic_share, "分享", this::shareSelection),
                     new Ui.MenuItem(R.drawable.ic_play, "运行选中", this::runSelection),
-                    new Ui.MenuItem(R.drawable.ic_code, "跳转到定义",
+                    new Ui.MenuItem(R.drawable.ic_goto, "跳转到定义",
                             this::gotoDefinition),
                     new Ui.MenuItem(R.drawable.ic_code, "名称菜单",
                             () -> showNameMenu(selectionBar))
@@ -1447,6 +1756,8 @@ public class MainActivity extends Activity {
         int end = Math.max(start, editor.getSelectionEnd());
         if (editor.getText().subSequence(start, end).toString()
                 .equals(t.toString())) return;
+        if (editorInsertTooLarge(editor.getText().length()
+                - (end - start) + t.length())) return;
         pushUndoSnapshot();
         applyingEdit = true;
         try {
@@ -1521,7 +1832,7 @@ public class MainActivity extends Activity {
     private void buildFindBar(LinearLayout content) {
         findBar = Ui.col(this);
         findBar.setBackgroundColor(Ui.BG);
-        findBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+        findBar.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         findBar.setVisibility(View.GONE);
         LinearLayout row1 = Ui.row(this);
         ImageView findIcon = new ImageView(this);
@@ -1529,12 +1840,13 @@ public class MainActivity extends Activity {
         findIcon.setColorFilter(Ui.MUTED);
         int ip = Ui.dp(this, 8);
         findIcon.setPadding(ip, ip, ip, ip);
+        if (Ui.isNarrow(this)) findIcon.setVisibility(View.GONE);
         row1.addView(findIcon, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         findInput = smallInput("查找");
         row1.addView(findInput, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         findCount = Ui.text(this, "0/0", 13, Ui.MUTED, true);
         findCount.setGravity(Gravity.CENTER);
-        findCount.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
+        findCount.setPaddingRelative(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
         findCount.setMinWidth(Ui.dp(this, 44));
         row1.addView(findCount);
         findInput.addTextChangedListener(new android.text.TextWatcher() {
@@ -1562,21 +1874,42 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams r2 = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         r2.topMargin = Ui.dp(this, 2);
-        r2.leftMargin = Ui.dp(this, 40);
+        r2.setMarginStart(Ui.isNarrow(this) ? 0 : Ui.dp(this, 40));
+        findCaseChip = findOptionChip("Aa", "区分大小写",
+                prefs.findCase(), v -> prefs.setFindCase(v));
+        row2.addView(findCaseChip);
+        findWordChip = findOptionChip("全词", "全词匹配",
+                prefs.findWord(), v -> prefs.setFindWord(v));
+        row2.addView(findWordChip);
+        findRegexChip = findOptionChip(".*", "正则表达式",
+                prefs.findRegex(), v -> prefs.setFindRegex(v));
+        row2.addView(findRegexChip);
+        LinearLayout replaceRow = row2;
+        if (Ui.isNarrow(this)) {
+            findBar.addView(row2, r2);
+            replaceRow = Ui.row(this);
+            LinearLayout.LayoutParams r3 = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            r3.topMargin = Ui.dp(this, 2);
+            findBar.addView(replaceRow, r3);
+        } else {
+            row2.addView(Ui.spacer(this, 4, 1));
+        }
         replaceInput = smallInput("替换为");
-        row2.addView(replaceInput, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        row2.addView(Ui.spacer(this, 6, 1));
+        replaceRow.addView(replaceInput, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        replaceRow.addView(Ui.spacer(this, 6, 1));
         TextView rep = flatTextBtn("替换", false);
         rep.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         rep.setOnClickListener(v -> replaceOne());
-        row2.addView(rep);
-        row2.addView(Ui.spacer(this, 6, 1));
+        replaceRow.addView(rep);
+        replaceRow.addView(Ui.spacer(this, 6, 1));
         TextView repAll = flatTextBtn("全部替换", true);
         repAll.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         repAll.setOnClickListener(v -> replaceAll());
-        row2.addView(repAll);
-        row2.addView(Ui.spacer(this, 4, 1));
-        findBar.addView(row2, r2);
+        replaceRow.addView(repAll);
+        replaceRow.addView(Ui.spacer(this, 4, 1));
+        if (!Ui.isNarrow(this)) findBar.addView(row2, r2);
         content.addView(findBar, Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
@@ -1642,6 +1975,7 @@ public class MainActivity extends Activity {
     }
 
     private void runShortcut(String type, String value) {
+        if (!"copy".equals(value)) finishComposing();
         if ("insert".equals(type)) { insertTemplate(value); return; }
         if (!"action".equals(type)) return;
         switch (value == null ? "" : value) {
@@ -1677,6 +2011,7 @@ public class MainActivity extends Activity {
     /** Insert template: $$ cursor, $S..$E selection span, $T tab.
      *  $S also expands to the selected text when no $E follows. */
     private void insertTemplate(String tpl) {
+        finishComposing();
         if (tpl == null || tpl.isEmpty()) return;
         int start = Math.max(0, editor.getSelectionStart());
         int end = Math.max(start, editor.getSelectionEnd());
@@ -1764,25 +2099,41 @@ public class MainActivity extends Activity {
         return new int[]{s, e};
     }
 
-    /** 0 copy line, 1 cut line, 2 duplicate, 3 delete line. */
+    /** 0 copy, 1 cut, 2 duplicate, 3 delete. A multi-line
+     *  selection acts on every touched line as one undo step;
+     *  a caret (or single-line selection) keeps line behaviour. */
     private void lineOp(int op) {
         int pos = Math.max(0, editor.getSelectionStart());
+        int selEnd = Math.max(pos, editor.getSelectionEnd());
         int[] r = lineRange(pos);
-        String line = editor.getText().subSequence(r[0], r[1]).toString();
+        int[] rEnd = lineRange(selEnd > pos && selEnd > 0
+                && editor.getText().charAt(selEnd - 1) == '\n'
+                ? selEnd - 1 : selEnd);
+        int blockStart = r[0];
+        int blockEnd = rEnd[1];
+        String line = editor.getText()
+                .subSequence(blockStart, blockEnd).toString();
         if (op == 0 || op == 1) setClipboard(line);
-        if (op == 0) { Ui.notice(this, "已复制行"); return; }
+        if (op == 0) {
+            Ui.notice(this, blockEnd > r[1] ? "已复制选中行" : "已复制行");
+            return;
+        }
+        if (op == 2 && editorInsertTooLarge(
+                editor.getText().length() + line.length() + 1)) return;
         pushUndoSnapshot();
         applyingEdit = true;
         try {
             if (op == 2) {
-                editor.getText().insert(r[1], "\n" + line);
+                editor.getText().insert(blockEnd, "\n" + line);
                 editor.setSelection(Math.min(editor.getText().length(),
-                        pos + line.length() + 1));
+                        pos + line.length() + 1),
+                        Math.min(editor.getText().length(),
+                                selEnd + line.length() + 1));
             } else {
-                int delEnd = r[1] < editor.getText().length()
-                        ? r[1] + 1 : r[1];
-                int delStart = r[0];
-                if (delEnd == r[1] && delStart > 0) delStart--;
+                int delEnd = blockEnd < editor.getText().length()
+                        ? blockEnd + 1 : blockEnd;
+                int delStart = blockStart;
+                if (delEnd == blockEnd && delStart > 0) delStart--;
                 editor.getText().delete(delStart, delEnd);
                 editor.setSelection(Math.min(delStart,
                         editor.getText().length()));
@@ -1809,6 +2160,8 @@ public class MainActivity extends Activity {
         if (cs == null) return;
         int s0 = Math.max(0, editor.getSelectionStart());
         int e0 = Math.max(s0, editor.getSelectionEnd());
+        if (editorInsertTooLarge(editor.getText().length()
+                - (e0 - s0) + cs.length())) return;
         pushUndoSnapshot();
         applyingEdit = true;
         try {
@@ -1836,27 +2189,64 @@ public class MainActivity extends Activity {
 
     private void shiftIndent(boolean in) {
         int s = Math.max(0, editor.getSelectionStart());
-        int[] r = lineRange(s);
-        StringBuilder tab = new StringBuilder();
-        for (int i = 0; i < prefs.tabWidth(); i++) tab.append(' ');
+        int e = Math.max(s, editor.getSelectionEnd());
+        CharSequence t = editor.getText();
+        int firstLine = lineRange(s)[0];
+        int lastPos = e > s && e > 0 && t.charAt(e - 1) == '\n' ? e - 1 : e;
+        int lastLine = lineRange(lastPos)[0];
+        StringBuilder tabB = new StringBuilder();
+        for (int i = 0; i < prefs.tabWidth(); i++) tabB.append(' ');
+        String tab = tabB.toString();
+        // Collect every touched line start first; editing from the
+        // last line backwards keeps earlier offsets valid. One undo
+        // step for the whole block (multi-line indent used to move
+        // only the first line and break the block).
+        java.util.ArrayList<Integer> starts = new java.util.ArrayList<>();
+        for (int p = firstLine; p <= lastLine; ) {
+            starts.add(p);
+            int nl = p;
+            while (nl < t.length() && t.charAt(nl) != '\n') nl++;
+            if (nl >= t.length()) break;
+            p = nl + 1;
+        }
+        if (in && editorInsertTooLarge(t.length()
+                + starts.size() * tab.length())) return;
         pushUndoSnapshot();
         applyingEdit = true;
+        int firstDelta = 0;
+        int totalDelta = 0;
         try {
-            if (in) {
-                editor.getText().insert(r[0], tab.toString());
-                editor.setSelection(s + tab.length());
-            } else {
-                CharSequence t = editor.getText();
-                int remove = 0;
-                while (remove < tab.length() && r[0] + remove < t.length()
-                        && t.charAt(r[0] + remove) == ' ') remove++;
-                if (remove == 0 && r[0] < t.length()
-                        && t.charAt(r[0]) == '\t') remove = 1;
-                if (remove > 0) {
-                    editor.getText().delete(r[0], r[0] + remove);
-                    editor.setSelection(Math.max(r[0], s - remove));
+            for (int i = starts.size() - 1; i >= 0; i--) {
+                int ls = starts.get(i);
+                if (in) {
+                    // Blank lines stay blank (no trailing spaces).
+                    int le = ls;
+                    while (le < editor.getText().length()
+                            && editor.getText().charAt(le) != '\n') le++;
+                    if (editor.getText().subSequence(ls, le)
+                            .toString().trim().isEmpty()
+                            && starts.size() > 1) continue;
+                    editor.getText().insert(ls, tab);
+                    totalDelta += tab.length();
+                    if (i == 0) firstDelta = tab.length();
+                } else {
+                    CharSequence cur = editor.getText();
+                    int remove = 0;
+                    while (remove < tab.length() && ls + remove < cur.length()
+                            && cur.charAt(ls + remove) == ' ') remove++;
+                    if (remove == 0 && ls < cur.length()
+                            && cur.charAt(ls) == '\t') remove = 1;
+                    if (remove > 0) {
+                        editor.getText().delete(ls, ls + remove);
+                        totalDelta -= remove;
+                        if (i == 0) firstDelta = -remove;
+                    }
                 }
             }
+            int ns = Math.max(firstLine, s + firstDelta);
+            int ne = Math.max(ns, e + totalDelta);
+            editor.setSelection(Math.min(ns, editor.getText().length()),
+                    Math.min(ne, editor.getText().length()));
         } finally { applyingEdit = false; }
         afterEdit(true);
     }
@@ -1927,10 +2317,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         drawerPanel = Ui.col(this);
-        drawerPanel.setBackgroundColor(Ui.CARD);
+        drawerPanel.setBackgroundColor(Ui.panelColor());
         drawerPanel.setVisibility(View.GONE);
+        // Wide split: rail capped at 38% so a 600dp landscape phone
+        // keeps a usable editor column (320dp rail left only 280dp).
         drawerWidth = Math.min(Ui.dp(this, 320),
-                (int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
+                (int) (getResources().getDisplayMetrics().widthPixels
+                        * (Ui.isWide(this) ? 0.38f : 0.82f)));
         FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
                 drawerWidth, ViewGroup.LayoutParams.MATCH_PARENT);
         p.gravity = Gravity.START;
@@ -1991,18 +2384,17 @@ public class MainActivity extends Activity {
             setDrawer(false);
             openMainAiChat();
         }));
-        menu.addView(drawerItem(R.drawable.ic_book, "示例",
+        menu.addView(drawerItem(R.drawable.ic_code, "示例",
                 () -> {
                     setDrawer(false);
                     startActivityForResult(new Intent(this, ExamplesActivity.class), REQ_EXAMPLES);
                 }));
 
-        menu.addView(drawerItem(R.drawable.ic_bulb, "学习",
+        menu.addView(drawerItem(R.drawable.ic_book, "学习",
                 () -> {
                     setDrawer(false);
                     startActivityForResult(new Intent(this, LearnActivity.class), REQ_LEARN);
                 }));
-        menu.addView(drawerSection("设置"));
         menu.addView(drawerItem(R.drawable.ic_gear, "设置",
                 () -> { setDrawer(false); startActivity(new Intent(this, SettingsActivity.class)); }));
     }
@@ -2013,14 +2405,14 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = Ui.dp(this, 14);
         p.bottomMargin = Ui.dp(this, 4);
-        p.leftMargin = Ui.dp(this, 4);
+        p.setMarginStart(Ui.dp(this, 4));
         t.setLayoutParams(p);
         return t;
     }
 
     private View drawerItem(int iconRes, String label, Runnable action) {
         LinearLayout row = Ui.row(this);
-        row.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
+        row.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
         row.setMinimumHeight(Ui.dp(this, 44));
         row.setBackground(Ui.ripple(this, 12));
         row.setClickable(true);
@@ -2066,6 +2458,20 @@ public class MainActivity extends Activity {
     }
 
     private void setDrawer(boolean open) {
+        if (wideRail) {
+            // Permanent rail: never hide, never scrim, FAB stays.
+            drawerOpen = true;
+            if (drawerPanel != null) {
+                drawerPanel.animate().cancel();
+                drawerPanel.setTranslationX(0f);
+                drawerPanel.setVisibility(View.VISIBLE);
+            }
+            if (drawerScrim != null) drawerScrim.setVisibility(View.GONE);
+            if (runFab != null) runFab.setVisibility(View.VISIBLE);
+            if (fabToolsBtn != null) fabToolsBtn.setVisibility(View.VISIBLE);
+            if (open) updateDrawerInfo();
+            return;
+        }
         drawerOpen = open;
         if (open) {
             // The two left panels are mutually exclusive.
@@ -2093,7 +2499,7 @@ public class MainActivity extends Activity {
             drawerScrim.setVisibility(View.VISIBLE);
             drawerPanel.setVisibility(View.VISIBLE);
             drawerScrim.setAlpha(0f);
-            drawerPanel.setTranslationX(-drawerWidth);
+            drawerPanel.setTranslationX(I18n.rtl(this) ? drawerWidth : -drawerWidth);
             drawerScrim.animate().alpha(1f).setDuration(220)
                     .setInterpolator(Ui.easeOut())
                     .start();
@@ -2109,7 +2515,7 @@ public class MainActivity extends Activity {
                     .withEndAction(() -> {
                         if (!drawerOpen) drawerScrim.setVisibility(View.GONE);
                     }).start();
-            drawerPanel.animate().translationX(-drawerWidth).setDuration(220)
+            drawerPanel.animate().translationX(I18n.rtl(this) ? drawerWidth : -drawerWidth).setDuration(220)
                     .setInterpolator(Ui.easeOut())
                     .withEndAction(() -> {
                         if (!drawerOpen) drawerPanel.setVisibility(View.GONE);
@@ -2195,9 +2601,8 @@ public class MainActivity extends Activity {
         editor.setTextSize(prefs.fontSize());
         scheduleEditorBottomPadding();
         gutter.setGutterTextSize(prefs.fontSize());
-        Typeface face = "serif".equals(prefs.fontFamily()) ? Typeface.SERIF
-                : "sans".equals(prefs.fontFamily()) ? Typeface.SANS_SERIF
-                : Typeface.MONOSPACE;
+        Typeface face = Ui.typeface(this, true, false);
+        editor.setLineSpacing(0, prefs.lineHeight());
         editor.setTypeface(face);
         gutter.setGutterTypeface(face);
         if (analysisBar != null) {
@@ -2224,6 +2629,10 @@ public class MainActivity extends Activity {
         }
         if (completionScroll.getVisibility() == View.VISIBLE) scheduleCompletion();
         scheduleHighlight();
+        // Palette changed: repaint the visible window too, not
+        // just the cursor window, or most of the screen keeps
+        // the old light/dark colours until the next scroll.
+        scheduleVisibleHighlight();
         lastGutterMarkSig = "";
         updateGutter();
         renderAnalysisBar();
@@ -2232,7 +2641,10 @@ public class MainActivity extends Activity {
 
     private void updateTitle() {
         if (titleView == null) return;
-        titleView.setText(displayName + (isDirty() ? "  *" : ""));
+        String title = displayName + (isDirtyFast() ? "  *" : "");
+        if (!title.contentEquals(titleView.getText())) {
+            titleView.setText(title);
+        }
         String sub;
         if (treeUri != null) {
             sub = (projectName != null ? projectName : "外部项目") + " / " + displayName;
@@ -2247,7 +2659,9 @@ public class MainActivity extends Activity {
         if (filePath == null && fileUri == null) {
             sub = sub + " · 临时副本";
         }
-        subtitleView.setText(sub);
+        if (!sub.contentEquals(subtitleView.getText())) {
+            subtitleView.setText(sub);
+        }
         titleView.setContentDescription(displayName);
         subtitleView.setContentDescription(sub);
     }
@@ -2257,6 +2671,19 @@ public class MainActivity extends Activity {
      *  not the immediate parent folder); cache temp copies are
      *  labelled 临时运行. */
     private String projectNameFor(File f) {
+        // updateTitle runs per keystroke; canonical path is a
+        // filesystem call, cache by absolute path.
+        String abs = f.getAbsolutePath();
+        if (abs.equals(cachedProjectPath) && cachedProjectName != null) {
+            return cachedProjectName;
+        }
+        String result = projectNameForUncached(f);
+        cachedProjectPath = abs;
+        cachedProjectName = result;
+        return result;
+    }
+
+    private String projectNameForUncached(File f) {
         try {
             String path = f.getCanonicalPath();
             String root = prefs.projectsDir().getCanonicalPath();
@@ -2295,6 +2722,26 @@ public class MainActivity extends Activity {
         return base;
     }
 
+    /** Title/tab marker path: never scans the whole file per
+     *  keystroke. Provisional true on same-length edits; the
+     *  debounced draft pass and every save/close exact check
+     *  (isDirty) settle it. */
+    private boolean isDirtyFast() {
+        if (editor == null) return false;
+        if (dirtyCache != null) return dirtyCache;
+        if (filePath == null && fileUri == null) {
+            return editor.getText().length() > 0;
+        }
+        if (editor.getText().length() != savedContent.length()) {
+            dirtyCache = true;
+            return true;
+        }
+        // Same length, unknown: keep the last known state; the
+        // debounced draft pass settles it within 800ms. Default
+        // clean so a freshly opened file shows no false *.
+        return false;
+    }
+
     private boolean isDirty() {
         if (editor == null) return false;
         if (filePath == null && fileUri == null
@@ -2302,10 +2749,17 @@ public class MainActivity extends Activity {
             return true;
         }
         CharSequence text = editor.getText();
-        if (text.length() != savedContent.length()) return true;
-        for (int i = 0; i < text.length(); i++) {
-            if (text.charAt(i) != savedContent.charAt(i)) return true;
+        if (text.length() != savedContent.length()) {
+            dirtyCache = true;
+            return true;
         }
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != savedContent.charAt(i)) {
+                dirtyCache = true;
+                return true;
+            }
+        }
+        dirtyCache = false;
         return false;
     }
 
@@ -2327,6 +2781,10 @@ public class MainActivity extends Activity {
     private void updateGutter() {
         if (gutter == null || editor == null) return;
         int lines = lineCount();
+        if (currentIssues.isEmpty() && lines == lastGutterLines
+                && lastGutterMarkSig.equals("#" + breakpoints)) {
+            return;
+        }
         // Worst level per line, for the line-number marks.
         java.util.Map<Integer, String> marks = new java.util.HashMap<>();
         for (Analyzer.Issue issue : currentIssues) {
@@ -2363,12 +2821,41 @@ public class MainActivity extends Activity {
     // ---------- Editor behaviour ----------
 
     private void setupEditorWatcher() {
+        // Growth cap for typing/IME/system paste: an insert that
+        // would pass EDITOR_MAX_CHARS is refused whole (returning
+        // ""), never truncated to fit. Programmatic edits set
+        // applyingEdit/loadingFile and do their own cap check
+        // (editorInsertTooLarge) so they can report precisely;
+        // setText loads are not filtered. Shrinking edits always
+        // pass, so an over-cap restored draft can still be cut
+        // down. Without this, one huge paste froze the editor
+        // in layout/span work with no way back.
+        editor.setFilters(new android.text.InputFilter[]{
+                (source, start, end, dest, dstart, dend) -> {
+                    if (applyingEdit || loadingFile) return null;
+                    int result = dest.length() - (dend - dstart)
+                            + (end - start);
+                    if (result <= EDITOR_MAX_CHARS
+                            || result < dest.length()) {
+                        return null;
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastEditorCapNoticeAt > 3000) {
+                        lastEditorCapNoticeAt = now;
+                        ui.post(() -> Ui.notice(this,
+                                "内容超过编辑器上限（"
+                                        + (EDITOR_MAX_CHARS / 1024 / 1024)
+                                        + "MB），已整段拒绝，未截断"));
+                    }
+                    return "";
+                }});
         editor.addTextChangedListener(new TextWatcher() {
             private String deletedText = "";
             private int editStart;
             private int insertedLen;
             private int beforeSel;
             private int beforeSelEnd;
+            private boolean composingBefore;
 
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -2383,6 +2870,9 @@ public class MainActivity extends Activity {
                         Math.min(s.length(), start + count)).toString();
                 editStart = start;
                 insertedLen = 0;
+                composingBefore = android.view.inputmethod
+                        .BaseInputConnection.getComposingSpanStart(
+                                editor.getText()) != -1;
                 beforeSel = editor.getSelectionStart();
                 beforeSelEnd = editor.getSelectionEnd();
                 lastInsertStart = start;
@@ -2407,6 +2897,13 @@ public class MainActivity extends Activity {
             @Override
             public void afterTextChanged(Editable s) {
                 if (loadingFile || applyingEdit) return;
+                if (editorComposing()) {
+                    // Mid-composition pinyin is not an edit yet: no
+                    // undo snapshot (undo would resurrect pinyin),
+                    // no auto-pair; commit re-enters here.
+                    afterEdit(true);
+                    return;
+                }
                 long now = System.currentTimeMillis();
                 if (history.beginTypingEdit(now, lastInsert, deletedText)) {
                     // Rebuild the pre-edit text by reversing this one edit
@@ -2414,8 +2911,12 @@ public class MainActivity extends Activity {
                     String cur = s.toString();
                     int from = Math.max(0, Math.min(editStart, cur.length()));
                     int to = Math.max(from, Math.min(editStart + insertedLen, cur.length()));
-                    String beforeText = cur.substring(0, from) + deletedText
-                            + cur.substring(to);
+                    // Commit step: deletedText is the raw pinyin,
+                    // which must not enter the undo snapshot.
+                    String beforeText = composingBefore
+                            ? cur.substring(0, from) + cur.substring(to)
+                            : cur.substring(0, from) + deletedText
+                                    + cur.substring(to);
                     history.commitTypingSnapshot(beforeText, beforeSel, beforeSelEnd);
                 }
                 handleAutoInsert();
@@ -2424,20 +2925,69 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** True while an IME composition (拼音/手写候选) is in flight.
+     *  Mutating spans/selection or auto-pairing mid-composition makes
+     *  IMEs drop or duplicate the composed text, so highlight,
+     *  completion, analysis and auto-insert all defer until commit. */
+    private boolean editorComposing() {
+        return editor != null && editor.getText() != null
+                && android.view.inputmethod.BaseInputConnection
+                        .getComposingSpanStart(editor.getText()) != -1;
+    }
+
+    /** End any IME composition before a programmatic edit so the
+     *  composed text is committed as-is, never merged into it. */
+    private void finishComposing() {
+        if (!editorComposing()) return;
+        // Keep the composing span: if the IME still sends a commit,
+        // it must replace the composition region, not insert the raw
+        // pinyin at the new cursor. restartInput ends composition.
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.restartInput(editor);
+    }
+
+    /** Scan one line up to {@code upto}: returns 1 inside a
+     *  string, 2 inside a comment, 0 in code. Auto-pair used to
+     *  insert closers inside string literals, changing their
+     *  content ("a|" + '(' became "a()|"). */
+    private static int lineContext(CharSequence line, int upto) {
+        char quote = 0;
+        for (int i = 0; i < upto && i < line.length(); i++) {
+            char ch = line.charAt(i);
+            if (quote != 0) {
+                if (ch == '\\') { i++; continue; }
+                if (ch == quote) quote = 0;
+            } else if (ch == '\'' || ch == '"') {
+                quote = ch;
+            } else if (ch == '#') {
+                return 2;
+            }
+        }
+        return quote != 0 ? 1 : 0;
+    }
+
     private void handleAutoInsert() {
+        if (editorComposing()) return;
         if (lastInsert.length() != 1) return;
         char c = lastInsert.charAt(0);
         int pos = lastInsertStart + 1;
         Editable text = editor.getText();
         if (pos > text.length()) return;
+        int lineStart0 = lastInsertStart;
+        while (lineStart0 > 0 && text.charAt(lineStart0 - 1) != '\n') lineStart0--;
+        int ctx = lineContext(
+                text.subSequence(lineStart0, lastInsertStart),
+                lastInsertStart - lineStart0);
+        // Inside a string/comment, brackets and quotes are literal
+        // content: never pair, never step over.
+        if (ctx != 0 && c != '\n') return;
+        if (ctx == 1 && c == '\n') return; // unterminated string line
         applyingEdit = true;
         try {
             if ((c == ')' || c == ']' || c == '}' || c == '\'' || c == '"')
                     && pos < text.length() && text.charAt(pos) == c) {
-                // Typed the closing bracket that auto-pair already
-                // put there: step over it instead of doubling it
-                // (cursor ended up buried between "))" and looked
-                // gone).
                 text.delete(lastInsertStart, pos);
                 editor.setSelection(pos);
             } else if (c == '(' || c == '[' || c == '{') {
@@ -2454,31 +3004,55 @@ public class MainActivity extends Activity {
                     editor.setSelection(pos);
                 }
             } else if (c == '\n') {
-                int lineStart = lastInsertStart;
-                while (lineStart > 0 && text.charAt(lineStart - 1) != '\n') lineStart--;
-                String prevLine = text.subSequence(lineStart, lastInsertStart).toString();
-                int indent = 0;
-                while (indent < prevLine.length() && prevLine.charAt(indent) == ' ') indent++;
-                String trimmed = prevLine.trim();
-                if (trimmed.endsWith(":")) {
-                    indent += prefs.tabWidth();
-                } else if (trimmed.equals("pass") || trimmed.equals("break")
-                        || trimmed.equals("continue") || trimmed.startsWith("return")
-                        || trimmed.startsWith("raise")) {
-                    indent = Math.max(0, indent - prefs.tabWidth());
+                String prevLine = text.subSequence(lineStart0, lastInsertStart).toString();
+                // Preserve the exact leading whitespace (tabs too);
+                // counting only spaces dropped tab indentation.
+                int ws = 0;
+                while (ws < prevLine.length()
+                        && (prevLine.charAt(ws) == ' '
+                                || prevLine.charAt(ws) == '\t')) ws++;
+                String indentStr = prevLine.substring(0, ws);
+                String code = prevLine.substring(ws);
+                // Strip a trailing comment before the colon test so
+                // "if x:  # note" still indents the block.
+                int hash = -1;
+                char q = 0;
+                for (int i = 0; i < code.length(); i++) {
+                    char ch = code.charAt(i);
+                    if (q != 0) {
+                        if (ch == '\\') i++;
+                        else if (ch == q) q = 0;
+                    } else if (ch == '\'' || ch == '"') q = ch;
+                    else if (ch == '#') { hash = i; break; }
                 }
-                if (indent > 0) {
-                    StringBuilder spaces = new StringBuilder();
-                    for (int i = 0; i < indent; i++) spaces.append(' ');
-                    text.insert(pos, spaces.toString());
-                    editor.setSelection(pos + indent);
+                String trimmed = (hash >= 0
+                        ? code.substring(0, hash) : code).trim();
+                if (trimmed.endsWith(":")) {
+                    if (indentStr.indexOf('\t') >= 0) {
+                        indentStr += "\t";
+                    } else {
+                        for (int i = 0; i < prefs.tabWidth(); i++) indentStr += " ";
+                    }
+                } else if (trimmed.equals("pass") || trimmed.equals("break")
+                        || trimmed.equals("continue")
+                        || trimmed.equals("return") || trimmed.startsWith("return ")
+                        || trimmed.equals("raise") || trimmed.startsWith("raise ")) {
+                    // Word-boundary: return_value = 1 must not dedent.
+                    if (indentStr.endsWith("\t")) {
+                        indentStr = indentStr.substring(0, indentStr.length() - 1);
+                    } else {
+                        int cut = Math.min(prefs.tabWidth(), indentStr.length());
+                        indentStr = indentStr.substring(0, indentStr.length() - cut);
+                    }
+                }
+                if (!indentStr.isEmpty()) {
+                    text.insert(pos, indentStr);
+                    editor.setSelection(pos + indentStr.length());
                 }
             }
         } finally {
             applyingEdit = false;
         }
-        // Auto-pair setSelection inside the watcher can leave the
-        // cursor hidden (scroll-settle guard); bring it back now.
         editorScrolling = false;
         editor.post(() -> {
             if (editor.hasFocus()) editor.setCursorVisible(true);
@@ -2493,6 +3067,10 @@ public class MainActivity extends Activity {
     }
 
     private void afterEdit(boolean userTyping) {
+        if (editor != null
+                && editor.getText().length() != savedContent.length()) {
+            dirtyCache = true;
+        }
         scheduleEditorBottomPadding();
         updateGutter();
         updateTitle();
@@ -2527,6 +3105,12 @@ public class MainActivity extends Activity {
 
     private void runAnalysis() {
         if (editor == null || analysisBar == null) return;
+        if (editorComposing()) {
+            if (analysisTask != null) ui.removeCallbacks(analysisTask);
+            analysisTask = this::runAnalysis;
+            ui.postDelayed(analysisTask, 300);
+            return;
+        }
         String ext = currentExt();
         boolean isPy = ext.isEmpty() || ext.equals("py")
                 || ext.equals("pyw");
@@ -2553,11 +3137,26 @@ public class MainActivity extends Activity {
             return;
         }
         final int gen = analysisGen;
-        if (editor.getText().length() > 1_500_000) {
+        if (editor.getText().length() > EDITOR_ANALYSIS_MAX_CHARS) {
             // Huge file (tens/hundreds of thousands of lines):
             // realtime analysis off, highlight stays windowed.
+            // Clear stale issue spans too: leaving old waves on
+            // text that is no longer checked misleads.
             currentIssues = new ArrayList<>();
             analysisRan = true;
+            Editable text = editor.getText();
+            if (text != null) {
+                for (IssueSpan span : text.getSpans(0, text.length(),
+                        IssueSpan.class)) text.removeSpan(span);
+                for (IssueLineSpan span : text.getSpans(0,
+                        text.length(), IssueLineSpan.class)) {
+                    text.removeSpan(span);
+                }
+                for (IssueTextSpan span : text.getSpans(0,
+                        text.length(), IssueTextSpan.class)) {
+                    text.removeSpan(span);
+                }
+            }
             if (analysisText != null) {
                 analysisText.setText("大文件降级：已停实时检查，高亮按可见区增量");
             }
@@ -2574,6 +3173,8 @@ public class MainActivity extends Activity {
                 prefs.analysis(Analyzer.WARNING),
                 prefs.analysis(Analyzer.CONVENTION),
                 prefs.analysis(Analyzer.REFACTOR)};
+        if (isFinishing() || isDestroyed() || analysisExec.isShutdown()) return;
+        try {
         analysisExec.execute(() -> {
           try {
             if (gen != analysisGen) return; // superseded while queued
@@ -2592,13 +3193,19 @@ public class MainActivity extends Activity {
                 // Generation check: a stale result never overwrites a
                 // newer edit, tab switch or settings change.
                 if (isFinishing() || isDestroyed() || gen != analysisGen) return;
-                if (!source.equals(editor.getText().toString())) return;
+                // Length + generation, not a whole-text copy and
+                // compare on the UI thread: every edit path bumps
+                // analysisGen via scheduleAnalysis.
+                if (editor.getText().length() != source.length()) return;
                 applyIssues(filtered, source);
             });
           } catch (Throwable ignored) {
             // Background analysis failure must never crash the app.
           }
         });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // Activity recreated (rotation/tablet) after scheduling.
+        }
     }
 
     private void applyIssues(List<Analyzer.Issue> issues, String source) {
@@ -2619,12 +3226,14 @@ public class MainActivity extends Activity {
                 : text.getSpans(0, text.length(), IssueTextSpan.class)) {
             text.removeSpan(span);
         }
-        String[] lines = source.split("\n", -1);
-        int[] starts = new int[lines.length];
-        int pos = 0;
-        for (int i = 0; i < lines.length; i++) {
-            starts[i] = pos;
-            pos += lines[i].length() + 1;
+        int lineTotal = 1;
+        for (int i = 0; i < source.length(); i++) {
+            if (source.charAt(i) == '\n') lineTotal++;
+        }
+        int[] starts = new int[lineTotal];
+        int lineIdx = 1;
+        for (int i = 0; i < source.length() && lineIdx < lineTotal; i++) {
+            if (source.charAt(i) == '\n') starts[lineIdx++] = i + 1;
         }
         boolean dark = prefs.editorDark();
         java.util.Set<Integer> tinted = new java.util.HashSet<>();
@@ -2634,9 +3243,10 @@ public class MainActivity extends Activity {
         }
         for (Analyzer.Issue issue : issues) {
             int line0 = issue.line - 1;
-            if (line0 < 0 || line0 >= lines.length) continue;
+            if (line0 < 0 || line0 >= starts.length) continue;
             int lineStart = starts[line0];
-            int lineEnd = lineStart + lines[line0].length();
+            int lineEnd = line0 + 1 < starts.length
+                    ? starts[line0 + 1] - 1 : source.length();
             int from = Math.min(lineEnd, lineStart + Math.max(0, issue.col - 1));
             int to = Math.min(lineEnd, lineStart + Math.max(0, issue.endCol - 1));
             if (to <= from) to = Math.min(text.length(), from + 1);
@@ -2883,12 +3493,15 @@ public class MainActivity extends Activity {
             // Both counts always show together (警告 0 included):
             // an undefined-name-only file must still display its
             // warning count, not hide the segment entirely.
-            analysisErrors.setText("错误 " + errors);
+            boolean narrowBar = Ui.isTightText(this);
+            analysisErrors.setText(narrowBar
+                    ? "错 " + errors : "错误 " + errors);
             analysisErrors.setTextColor(errors > 0
                     ? issueColor(Analyzer.ERROR)
                     : (dark ? 0xFF718096 : 0xFF9AA6B5));
             analysisErrors.setVisibility(View.VISIBLE);
-            analysisWarnings.setText("警告 " + warnings);
+            analysisWarnings.setText(narrowBar
+                    ? "警 " + warnings : "警告 " + warnings);
             analysisWarnings.setTextColor(warnings > 0
                     ? issueColor(Analyzer.WARNING)
                     : (dark ? 0xFF718096 : 0xFF9AA6B5));
@@ -2921,8 +3534,21 @@ public class MainActivity extends Activity {
         boolean pyFile = ext.isEmpty() || ext.equals("py")
                 || ext.equals("pyw");
         if (analysisFormatBtn != null) {
+            // 320dp: format + counts + message + cursor + AI
+            // overflowed and squeezed the message to 0 width.
+            // Narrow keeps counts/message/AI; format stays in
+            // the editor menu, cursor pos in goto-line.
             analysisFormatBtn.setVisibility(pyFile
+                    && !Ui.isTightText(this)
                     ? View.VISIBLE : View.GONE);
+            if (analysisDiv0 != null) {
+                analysisDiv0.setVisibility(
+                        analysisFormatBtn.getVisibility());
+            }
+            if (cursorPos != null) {
+                cursorPos.setVisibility(Ui.isTightText(this)
+                        ? View.GONE : View.VISIBLE);
+            }
         }
         if (analysisDiv0 != null) {
             analysisDiv0.setVisibility(pyFile
@@ -3022,10 +3648,11 @@ public class MainActivity extends Activity {
         }
         LinearLayout panel = Ui.col(this);
         panel.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER, 16, this));
+        Ui.roundedShadow(panel, 16, 6);
         panel.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
                 Ui.dp(this, 8), Ui.dp(this, 8));
         LinearLayout header = Ui.row(this);
-        header.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
+        header.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         TextView title = Ui.text(this, "问题", 15, Ui.TEXT, true);
         header.addView(title, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -3071,20 +3698,32 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        issuesPopup = new PopupWindow(panel, screenW - Ui.dp(this, 16),
+        // Shadow margin inside the popup window (see Ui dialogs).
+        int shadowPad = Ui.dp(this, 14);
+        android.widget.FrameLayout issuesWrap =
+                new android.widget.FrameLayout(this);
+        issuesWrap.setPadding(shadowPad, shadowPad, shadowPad, shadowPad);
+        issuesWrap.addView(panel, new android.widget.FrameLayout.LayoutParams(
+                screenW - Ui.dp(this, 16) - shadowPad * 2,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        issuesPopup = new PopupWindow(issuesWrap,
+                screenW - Ui.dp(this, 16),
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
         issuesPopup.setBackgroundDrawable(
                 new android.graphics.drawable.ColorDrawable(
                         android.graphics.Color.TRANSPARENT));
-        issuesPopup.setElevation(Ui.dp(this, 12));
+        issuesPopup.setElevation(0);
         issuesPopup.setOutsideTouchable(true);
         close.setOnClickListener(v -> issuesPopup.dismiss());
         panel.measure(View.MeasureSpec.makeMeasureSpec(
-                        screenW - Ui.dp(this, 16), View.MeasureSpec.EXACTLY),
+                        screenW - Ui.dp(this, 16) - shadowPad * 2,
+                        View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0,
                         View.MeasureSpec.UNSPECIFIED));
         int maxH = (int) (screenH * 0.55f);
-        if (panel.getMeasuredHeight() > maxH) issuesPopup.setHeight(maxH);
+        if (panel.getMeasuredHeight() > maxH) {
+            issuesPopup.setHeight(maxH + shadowPad * 2);
+        }
         View root = getWindow().getDecorView();
         issuesPopup.showAtLocation(root, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
                 0, Ui.dp(this, 8));
@@ -3099,7 +3738,7 @@ public class MainActivity extends Activity {
 
     private View issueRow(Analyzer.Issue issue) {
         LinearLayout row = Ui.row(this);
-        row.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+        row.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 8), Ui.dp(this, 8));
         row.setGravity(Gravity.TOP);
         Ui.addRipple(row, 10);
@@ -3146,7 +3785,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams fixP = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            fixP.leftMargin = Ui.dp(this, 8);
+            fixP.setMarginStart(Ui.dp(this, 8));
             row.addView(fix, fixP);
         }
         row.setOnClickListener(v -> {
@@ -3194,7 +3833,7 @@ public class MainActivity extends Activity {
             }
         }
         if (!codeLine.isEmpty()) {
-            TextView code = Ui.text(this, codeLine, 13, Ui.TEXT, false);
+            TextView code = Ui.rawText(this, codeLine, 13, Ui.TEXT, false);
             code.setSingleLine(true);
             code.setEllipsize(android.text.TextUtils.TruncateAt.END);
             code.setContentDescription(codeLine);
@@ -3506,15 +4145,15 @@ public class MainActivity extends Activity {
                 name + " · " + Analyzer.nameKind(text, name),
                 () -> copyName(name)));
         if (assign != null) {
-            items.add(new Ui.MenuItem(R.drawable.ic_edit, "跳转到赋值",
+            items.add(new Ui.MenuItem(R.drawable.ic_goto, "跳转到赋值",
                     "第 " + assign.line + " 行",
                     () -> gotoLineCol(assign.line, assign.col,
                             assign.col + name.length())));
         } else {
-            items.add(Ui.MenuItem.disabled(R.drawable.ic_edit, "跳转到赋值",
+            items.add(Ui.MenuItem.disabled(R.drawable.ic_goto, "跳转到赋值",
                     "没找到赋值"));
         }
-        items.add(new Ui.MenuItem(R.drawable.ic_code, "跳转到定义",
+        items.add(new Ui.MenuItem(R.drawable.ic_goto, "跳转到定义",
                 def != null ? "第 " + def.line + " 行 · jedi 跨文件"
                         : "jedi 跨文件查找",
                 this::gotoDefinition));
@@ -3587,6 +4226,12 @@ public class MainActivity extends Activity {
 
     private void applyOccurrences() {
         if (editor == null || editor.getText() == null) return;
+        if (editorComposing()) {
+            if (occurrenceTask != null) ui.removeCallbacks(occurrenceTask);
+            occurrenceTask = this::applyOccurrences;
+            ui.postDelayed(occurrenceTask, 300);
+            return;
+        }
         if (editorScrolling) {
             // Scope scan + span churn mid-fling = jank.
             if (occurrenceTask != null) ui.removeCallbacks(occurrenceTask);
@@ -3595,6 +4240,16 @@ public class MainActivity extends Activity {
             return;
         }
         Editable text = editor.getText();
+        if (text.length() > EDITOR_UI_SCAN_MAX_CHARS) {
+            // Large-file degrade: no whole-text scan per tap.
+            occurrenceName = "";
+            for (OccurrenceSpan span
+                    : text.getSpans(0, text.length(),
+                            OccurrenceSpan.class)) {
+                text.removeSpan(span);
+            }
+            return;
+        }
         // PyCharm-style: only a click on a variable identifier
         // triggers, and only references resolving to the same
         // binding light up (Analyzer.findOccurrences). Clicks on
@@ -3608,6 +4263,13 @@ public class MainActivity extends Activity {
                     editor.getSelectionStart());
             if (!occ.isEmpty()) {
                 StringBuilder kb = new StringBuilder();
+                // Key must not collide across files/theme: same
+                // positions in another tab or after dark switch
+                // previously suppressed re-highlighting.
+                kb.append(System.identityHashCode(text)).append(':')
+                        .append(text.length()).append(':')
+                        .append(prefs != null && prefs.editorDark())
+                        .append(':');
                 for (Analyzer.Occurrence o : occ) {
                     kb.append(o.start).append(o.definition ? 'd' : 'u')
                             .append(',');
@@ -3643,6 +4305,10 @@ public class MainActivity extends Activity {
         if (highlightTask != null) ui.removeCallbacks(highlightTask);
         highlightTask = () -> {
             if (editor == null) return;
+            if (editorComposing()) {
+                ui.postDelayed(highlightTask, 300);
+                return;
+            }
             if (editorScrolling) {
                 ui.postDelayed(highlightTask, 320);
                 return;
@@ -3668,6 +4334,10 @@ public class MainActivity extends Activity {
         if (visibleHighlightTask != null) ui.removeCallbacks(visibleHighlightTask);
         visibleHighlightTask = () -> {
             if (editor == null || editor.getLayout() == null) return;
+            if (editorComposing()) {
+                ui.postDelayed(visibleHighlightTask, 300);
+                return;
+            }
             Layout layout = editor.getLayout();
             int scrollY = editor.getScrollY();
             int first = Math.max(0, layout.getLineForVertical(scrollY) - 2);
@@ -3675,9 +4345,20 @@ public class MainActivity extends Activity {
                     layout.getLineForVertical(scrollY + editor.getHeight()) + 2);
             int selStart = editor.getSelectionStart();
             int selEnd = editor.getSelectionEnd();
+            int winFrom = layout.getLineStart(first);
+            int winTo = layout.getLineEnd(last);
+            if (winTo - winFrom > 24000) {
+                // Single huge line (minified/data): colour a
+                // bounded window around the cursor instead of
+                // regex-scanning the whole line on the UI thread.
+                int center = selStart >= winFrom && selStart <= winTo
+                        ? selStart : winFrom;
+                winFrom = Math.max(winFrom, center - 12000);
+                winTo = Math.min(winTo, winFrom + 24000);
+            }
             Highlight.applyWindow(editor.getText(),
                     Ui.EditorTheme.of(prefs.editorDark()),
-                    layout.getLineStart(first), layout.getLineEnd(last));
+                    winFrom, winTo);
             editor.invalidate();
             int len = editor.getText().length();
             if (selStart >= 0 && selEnd >= selStart && selEnd <= len) {
@@ -3689,43 +4370,182 @@ public class MainActivity extends Activity {
 
     private final java.util.Map<String, Runnable> draftTasks = new java.util.HashMap<>();
 
+    // Draft / tabs.json writes run on one background thread: the
+    // debounced draft pass used to serialize + write the draft
+    // (and the whole tabs snapshot, content included) on the UI
+    // thread 800ms after every typing pause. Ordering is kept by
+    // a per-path generation: every enqueue and every synchronous
+    // flush bumps the path's generation, and a queued write whose
+    // generation is no longer current is skipped, so a stale
+    // async write can never land after a newer flush/save state.
+    // The actual file write holds DRAFT_WRITE_LOCK so it cannot
+    // interleave with flushDraftsNow's synchronous writes (the
+    // onPause safety net, unchanged). Static so activity
+    // recreation keeps one FIFO queue.
+    private static final java.util.concurrent.ExecutorService DRAFT_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "yupy-draft-io");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final Object DRAFT_WRITE_LOCK = new Object();
+    private static final java.util.Map<String, Long> draftWriteGen =
+            new java.util.HashMap<>();
+    private static long draftWriteSeq;
+
+    private static long bumpDraftGen(String path) {
+        synchronized (DRAFT_WRITE_LOCK) {
+            long gen = ++draftWriteSeq;
+            draftWriteGen.put(path, gen);
+            return gen;
+        }
+    }
+
+    /** Queue a draft-file write (content null = delete). The
+     *  optional callback runs on the UI thread only when the
+     *  write actually landed (not superseded, no IO error). */
+    private void enqueueDraftWrite(File target, String content,
+                                   Runnable onWrittenUi) {
+        final String path = target.getAbsolutePath();
+        final long gen = bumpDraftGen(path);
+        DRAFT_IO.execute(() -> {
+            boolean wrote = false;
+            synchronized (DRAFT_WRITE_LOCK) {
+                Long current = draftWriteGen.get(path);
+                if (current != null && current == gen) {
+                    try {
+                        if (content == null) target.delete();
+                        else {
+                            Io.write(target, content);
+                            wrote = true;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            if (wrote && onWrittenUi != null) ui.post(onWrittenUi);
+        });
+    }
+
+    /** Synchronous draft write/delete for flushDraftsNow: bumps
+     *  the generation first so any queued async write for the
+     *  same path is skipped, then writes under the same lock. */
+    private static void syncDraftWrite(File target, String content)
+            throws Exception {
+        bumpDraftGen(target.getAbsolutePath());
+        synchronized (DRAFT_WRITE_LOCK) {
+            if (content == null) target.delete();
+            else Io.write(target, content);
+        }
+    }
+
     private void scheduleDraft() {
-        // Bind the snapshot to the tab being edited now; switching tabs
-        // before the delay must not write this content into another draft.
+        // Bind to the tab being edited now; switching tabs before
+        // the delay must not write this content into another draft.
+        // Snapshot is taken when the debounce fires, not per
+        // keystroke (a 100KB file used to be copied + compared
+        // on every character).
         final File target = draftFile();
-        final String snapshot = editor.getText().toString();
-        // Debounce per file, so editing tab B never cancels tab A's draft.
         Runnable previous = draftTasks.remove(target.getAbsolutePath());
         if (previous != null) ui.removeCallbacks(previous);
-        final boolean clean = snapshot.equals(savedContent)
-                && (filePath != null || fileUri != null
-                        || snapshot.trim().isEmpty());
         final Tab editedTab = activeTab >= 0 && activeTab < tabs.size()
                 ? tabs.get(activeTab) : null;
         final String editedPath = filePath;
+        final boolean editedHasFile = filePath != null || fileUri != null;
+        final String editedSaved = savedContent;
+        final Runnable[] draftSelf = new Runnable[1];
         Runnable task = () -> {
+            if (editorComposing()) {
+                // Never persist uncommitted pinyin to draft/file.
+                ui.postDelayed(draftSelf[0], 300);
+                return;
+            }
             draftTasks.remove(target.getAbsolutePath());
+            final String snapshot;
+            if (editedTab != null && activeTab >= 0
+                    && activeTab < tabs.size()
+                    && tabs.get(activeTab) == editedTab) {
+                snapshot = editor.getText().toString();
+            } else if (editedTab != null && tabs.contains(editedTab)) {
+                snapshot = editedTab.content;
+            } else {
+                return;
+            }
+            final boolean clean = snapshot.equals(editedSaved)
+                    && (editedHasFile || snapshot.trim().isEmpty());
+            if (editedTab != null && activeTab >= 0
+                    && activeTab < tabs.size()
+                    && tabs.get(activeTab) == editedTab) {
+                dirtyCache = !clean;
+                updateTitle();
+                lastTabSignature = "";
+                renderTabs();
+            }
             try {
-                if (clean) target.delete();
-                else if (prefs.autoSave() && editedPath != null) {
+                if (clean) {
+                    enqueueDraftWrite(target, null, null);
+                } else if (prefs.autoSave() && editedPath != null) {
+                    // Autosave stays synchronous: it writes the
+                    // user's real file, and an async write could
+                    // land after a manual save of newer content.
+                    // The draft delete still bumps the generation
+                    // so a queued older draft write cannot
+                    // resurrect the draft afterwards.
                     Io.write(new File(editedPath), snapshot);
-                    target.delete();
+                    syncDraftWrite(target, null);
                     if (editedTab != null) {
                         editedTab.savedContent = snapshot;
                         editedTab.content = snapshot;
                     }
                     if (editedPath.equals(filePath)) {
                         savedContent = snapshot;
+                        dirtyCache = false;
                         updateTitle();
                     }
                     lastTabSignature = "";
                     renderTabs();
-                } else Io.write(target, snapshot);
+                } else {
+                    enqueueDraftWrite(target, snapshot, () -> {
+                        // The write landed after the user may have
+                        // saved (draft deleted) or closed the tab:
+                        // a resurrected stale draft would win over
+                        // disk on restore, so drop it again when
+                        // the tab is gone or clean now. Still dirty
+                        // means a newer draft pass is pending or
+                        // queued and will overwrite this one.
+                        if (editedTab == null
+                                || !tabs.contains(editedTab)) {
+                            enqueueDraftWrite(target, null, null);
+                            return;
+                        }
+                        boolean active = activeTab >= 0
+                                && activeTab < tabs.size()
+                                && tabs.get(activeTab) == editedTab;
+                        String saved = active ? savedContent
+                                : editedTab.savedContent;
+                        int currentLen = active
+                                ? editor.getText().length()
+                                : editedTab.content.length();
+                        if (currentLen != saved.length()) return;
+                        String current = active
+                                ? editor.getText().toString()
+                                : editedTab.content;
+                        boolean hasFile = editedTab.filePath != null
+                                || editedTab.fileUri != null;
+                        if (current.equals(saved)
+                                && (hasFile
+                                        || current.trim().isEmpty())) {
+                            enqueueDraftWrite(target, null, null);
+                        }
+                    });
+                }
             } catch (Exception ignored) {}
             persistTabs();
         };
+        draftSelf[0] = task;
         draftTasks.put(target.getAbsolutePath(), task);
-        ui.postDelayed(task, 800);
+        ui.postDelayed(task, editor != null
+                && editor.getText().length() > 512_000 ? 2500 : 800);
     }
 
     private File draftFile() {
@@ -3755,6 +4575,7 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleCompletion() {
+        if (editorComposing()) { hideCompletion(); return; }
         if (!prefs.completion()) {
             hideCompletion();
             return;
@@ -3776,6 +4597,12 @@ public class MainActivity extends Activity {
      */
     private void showCompletion(int gen) {
         if (gen != completionGen) return;
+        if (editorComposing()) {
+            // Pinyin letters are not a code prefix; hide stale chips,
+            // commit's afterEdit reschedules completion.
+            hideCompletion();
+            return;
+        }
         CharSequence full = editor.getText();
         int cursor = Math.max(0, Math.min(editor.getSelectionStart(), full.length()));
         int start = cursor;
@@ -3786,7 +4613,7 @@ public class MainActivity extends Activity {
         }
         String prefix = full.subSequence(start, cursor).toString();
         boolean afterDot = start > 0 && full.charAt(start - 1) == '.';
-        if ((!afterDot && prefix.length() < 2)
+        if ((!afterDot && prefix.isEmpty())
                 || (prefix.length() > 0 && Character.isDigit(prefix.charAt(0)))) {
             completionScroll.setVisibility(View.GONE);
             updateFabMargin();
@@ -3795,7 +4622,7 @@ public class MainActivity extends Activity {
         int winFrom = Math.max(0, cursor - 20000);
         int winTo = Math.min(full.length(), cursor + 20000);
         String window = full.subSequence(winFrom, winTo).toString();
-        List<String> local = prefix.length() >= 2
+        List<String> local = !prefix.isEmpty()
                 ? Highlight.complete(prefix, window) : new ArrayList<>();
         final int wordStart = start;
         final int wordEnd = cursor;
@@ -3810,7 +4637,8 @@ public class MainActivity extends Activity {
         }
         if (completionFallback != null) ui.removeCallbacks(completionFallback);
         completionFallback = () -> {
-            if (gen != completionGen || rendered[0]) return;
+            if (gen != completionGen || rendered[0]
+                    || editorComposing()) return;
             rendered[0] = true;
             renderCompletionChips(local, Collections.emptyList(),
                     wordStart, wordEnd);
@@ -3825,10 +4653,18 @@ public class MainActivity extends Activity {
                                         int wordEnd, List<String> local,
                                         boolean[] rendered) {
         if (!ideResumed || editor == null) return false;
+        if (editor.getText().length() > EDITOR_JEDI_MAX_CHARS) {
+            return false;
+        }
         final String code = editor.getText().toString();
-        if (code.length() > 200000) return false;
         final int cursor = wordEnd;
-        final String key = code.hashCode() + ":" + cursor + ":" + prefix;
+        // Window hash, not whole-file: code.hashCode() scanned
+        // the entire buffer on every keystroke.
+        int winFrom = Math.max(0, cursor - 200);
+        int winTo = Math.min(code.length(), cursor + 200);
+        final String key = code.length() + ":"
+                + code.substring(winFrom, winTo).hashCode()
+                + ":" + cursor + ":" + prefix;
         if (key.equals(lastJediKey)) return false;
         final int gen = ++jediGen;
         if (jediTask != null) ui.removeCallbacks(jediTask);
@@ -3918,7 +4754,14 @@ public class MainActivity extends Activity {
             chip.setClickable(true);
             Ui.pressable(chip);
             chip.setOnClickListener(v -> {
+                finishComposing();
                 if (wordEnd > editor.getText().length()) return;
+                String curWord = editor.getText()
+                        .subSequence(wordStart, wordEnd).toString();
+                if (!cand.startsWith(curWord) && !curWord.isEmpty()) {
+                    hideCompletion();
+                    return;
+                }
                 if (!cand.equals(editor.getText()
                         .subSequence(wordStart, wordEnd).toString())) {
                     pushUndoSnapshot();
@@ -3940,7 +4783,10 @@ public class MainActivity extends Activity {
         updateFabMargin();
     }
 
-    /** 1-based line, 0-based col for an editor offset (jedi convention). */
+    /** 1-based line, 0-based col for an editor offset (jedi convention).
+     *  Jedi/Python columns count code points, Java offsets count
+     *  UTF-16 units: an emoji before the cursor must count once,
+     *  not twice, or jedi looks at the token after the cursor. */
     private int[] lineColOf(int offset) {
         CharSequence text = editor.getText();
         int at = Math.max(0, Math.min(offset, text.length()));
@@ -3952,7 +4798,32 @@ public class MainActivity extends Activity {
                 lineStart = i + 1;
             }
         }
-        return new int[]{line, at - lineStart};
+        return new int[]{line,
+                Character.codePointCount(text, lineStart, at)};
+    }
+
+    /** Jump to a jedi target: line 1-based, col 0-based code points.
+     *  Converts to a UTF-16 offset inside the target line so the
+     *  selection lands on the name even after emoji on that line. */
+    private void gotoLineCpCol(int lineNumber, int cpCol, String name) {
+        String text = editor.getText().toString();
+        int line = 1;
+        int offset = 0;
+        while (line < lineNumber && offset < text.length()) {
+            if (text.charAt(offset) == '\n') line++;
+            offset++;
+        }
+        int lineEnd = text.indexOf('\n', offset);
+        if (lineEnd < 0) lineEnd = text.length();
+        int maxCp = Character.codePointCount(text, offset, lineEnd);
+        int cp = Math.max(0, Math.min(cpCol, maxCp));
+        int from = Character.offsetByCodePoints(text, offset, cp);
+        int nameLen = name != null && !name.isEmpty() ? name.length() : 1;
+        int to = Math.min(lineEnd, from + nameLen);
+        editor.requestFocus();
+        editor.setSelection(from, Math.max(from, to));
+        stabilizeEditorLayout(from);
+        flashRange(from, Math.max(from, to));
     }
 
     private void updateUndoButtons() {
@@ -3991,6 +4862,7 @@ public class MainActivity extends Activity {
     }
 
     private void restoreSnapshot(String[] snap) {
+        finishComposing();
         applyingEdit = true;
         loadingFile = true;
         try {
@@ -4015,6 +4887,7 @@ public class MainActivity extends Activity {
     private void captureActiveTab() {
         if (activeTab < 0 || activeTab >= tabs.size() || editor == null) return;
         Tab t = tabs.get(activeTab);
+        if (t.lazy) return;
         t.filePath = filePath;
         t.fileUri = fileUri;
         t.treeUri = treeUri;
@@ -4028,18 +4901,64 @@ public class MainActivity extends Activity {
         t.history = history;
     }
 
-    private void activateTab(int index) {
-        if (index < 0 || index >= tabs.size()) return;
+    private boolean materializeTab(Tab t) {
+        if (t == null || !t.lazy) return true;
+        try {
+            if (t.filePath != null) {
+                String disk = readEditorText(new File(t.filePath));
+                t.savedContent = disk;
+                t.content = disk;
+                File draft = draftFileFor(t);
+                if (draft.isFile()) {
+                    try {
+                        t.content = convergeContent(disk, null,
+                                readDraftText(draft));
+                    } catch (Exception ignored) {}
+                }
+            } else if (t.fileUri != null) {
+                try (InputStream in = getContentResolver()
+                        .openInputStream(t.fileUri)) {
+                    if (in == null) throw new IllegalStateException("无法读取");
+                    String fresh = readEditorText(in);
+                    String snap = t.content;
+                    t.savedContent = fresh;
+                    t.content = convergeContent(fresh,
+                            snap.equals(fresh) ? null : snap, null);
+                    File draft = draftFileFor(t);
+                    if (draft.isFile()) {
+                        try {
+                            t.content = convergeContent(fresh,
+                                    t.content.equals(fresh) ? null : t.content,
+                                    readDraftText(draft));
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+            t.lazy = false;
+            t.loadFailed = false;
+            return true;
+        } catch (Exception e) {
+            t.loadFailed = true;
+            Ui.notice(this, "打开失败：" + e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean activateTab(int index) {
+        if (index < 0 || index >= tabs.size()) return false;
+        finishComposing();
         hideCompletion();
+        Tab t = tabs.get(index);
+        if (index != activeTab && !materializeTab(t)) return false;
         captureActiveTab();
         activeTab = index;
-        Tab t = tabs.get(index);
         filePath = t.filePath;
         fileUri = t.fileUri;
         treeUri = t.treeUri;
         projectName = t.projectName;
         displayName = t.displayName;
         savedContent = t.savedContent;
+        dirtyCache = t.dirty();
         history = t.history;
         loadBreakpoints();
         setEditorContent(t.content);
@@ -4064,6 +4983,7 @@ public class MainActivity extends Activity {
         renderTabs();
         persistTabs();
         followFmToCurrentTab();
+        return true;
     }
 
     /** Switching editor tabs moves the file manager with it: same
@@ -4152,7 +5072,7 @@ public class MainActivity extends Activity {
         sig.append(activeTab);
         for (int i = 0; i < tabs.size(); i++) {
             Tab t = tabs.get(i);
-            boolean dirty = i == activeTab ? isDirty() : t.dirty();
+            boolean dirty = i == activeTab ? isDirtyFast() : t.dirty();
             sig.append('|').append(tabLabel(t)).append(dirty ? "*" : "");
         }
         if (sig.toString().equals(lastTabSignature)) return;
@@ -4162,9 +5082,9 @@ public class MainActivity extends Activity {
             final int index = i;
             Tab t = tabs.get(i);
             boolean active = i == activeTab;
-            boolean dirty = active ? isDirty() : t.dirty();
+            boolean dirty = active ? isDirtyFast() : t.dirty();
             LinearLayout tab = Ui.col(this);
-            tab.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 4), 0);
+            tab.setPaddingRelative(Ui.dp(this, 12), 0, Ui.dp(this, 4), 0);
             tab.setMinimumHeight(Ui.dp(this, 44));
             tab.setBackground(Ui.ripple(this));
             tab.setClickable(true);
@@ -4208,7 +5128,7 @@ public class MainActivity extends Activity {
         add.setLayoutParams(Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         add.setOnClickListener(v -> newUntitled("", "新建.py"));
         LinearLayout.LayoutParams ap = Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44));
-        ap.leftMargin = Ui.dp(this, 4);
+        ap.setMarginStart(Ui.dp(this, 4));
         tabBar.addView(add, ap);
     }
 
@@ -4216,6 +5136,7 @@ public class MainActivity extends Activity {
     private void captureActiveTabQuiet() {
         if (activeTab < 0 || activeTab >= tabs.size() || editor == null) return;
         Tab t = tabs.get(activeTab);
+        if (t.lazy) return;
         t.content = editor.getText().toString();
         t.savedContent = savedContent;
         t.displayName = displayName;
@@ -4245,6 +5166,7 @@ public class MainActivity extends Activity {
             Ui.notice(this, "已关闭其他未修改标签");
         }));
         items.add(new Ui.MenuItem(R.drawable.ic_copy, "克隆标签", () -> {
+            materializeTab(t);
             Tab clone = new Tab();
             clone.displayName = t.displayName;
             clone.content = t.content;
@@ -4289,17 +5211,20 @@ public class MainActivity extends Activity {
         try {
             String fresh;
             if (t.filePath != null) {
-                fresh = Io.read(new File(t.filePath));
+                fresh = readEditorText(new File(t.filePath));
             } else if (t.fileUri != null) {
                 try (java.io.InputStream in = getContentResolver()
                         .openInputStream(t.fileUri)) {
-                    fresh = new String(Io.readAll(in),
-                            java.nio.charset.StandardCharsets.UTF_8);
+                    if (in == null) {
+                        throw new IllegalStateException("无法读取");
+                    }
+                    fresh = readEditorText(in);
                 }
             } else {
                 Ui.notice(this, "未保存文件没有可重新导入的内容");
                 return;
             }
+            t.lazy = false;
             t.content = fresh;
             t.savedContent = fresh;
             try { draftFileFor(t).delete(); } catch (Exception ignored) {}
@@ -4381,32 +5306,91 @@ public class MainActivity extends Activity {
         return new File(prefs.draftsDir(), "tabs.json");
     }
 
+    /** Immutable per-tab snapshot rows for persistTabs: strings
+     *  are shared, never copied, so capturing on the UI thread is
+     *  O(tabs) and the JSON serialization can run in background. */
+    private List<String[]> captureTabsSnapshot() {
+        captureActiveTabQuiet();
+        List<String[]> rows = new ArrayList<>(tabs.size());
+        for (Tab t : tabs) {
+            boolean keepContent = (t.filePath == null || t.dirty())
+                    && t.content.length() <= 512_000
+                    && t.savedContent.length() <= 512_000;
+            // Keep a content snapshot so unsaved edits survive
+            // a restart even if the draft write has not fired.
+            // Over-cap content stays only in the draft file,
+            // so tabs.json cannot grow without bound.
+            rows.add(new String[]{
+                    t.filePath,
+                    t.fileUri != null ? t.fileUri.toString() : null,
+                    t.treeUri, t.projectName, t.displayName, t.aiId,
+                    Integer.toString(t.selStart),
+                    Integer.toString(t.selEnd),
+                    keepContent ? t.content : null,
+                    keepContent ? t.savedContent : null});
+        }
+        return rows;
+    }
+
+    private static String buildTabsJson(List<String[]> rows, int active)
+            throws Exception {
+        JSONArray arr = new JSONArray();
+        for (String[] r : rows) {
+            JSONObject o = new JSONObject();
+            if (r[0] != null) o.put("path", r[0]);
+            if (r[1] != null) o.put("uri", r[1]);
+            if (r[2] != null) o.put("treeUri", r[2]);
+            if (r[3] != null) o.put("projectName", r[3]);
+            o.put("name", r[4]);
+            if (r[5] != null) o.put("aiId", r[5]);
+            o.put("sel", Integer.parseInt(r[6]));
+            o.put("selEnd", Integer.parseInt(r[7]));
+            if (r[8] != null) {
+                o.put("content", r[8]);
+                o.put("saved", r[9]);
+            }
+            arr.put(o);
+        }
+        JSONObject root = new JSONObject();
+        root.put("active", active);
+        root.put("tabs", arr);
+        return root.toString();
+    }
+
     private void persistTabs() {
         try {
-            captureActiveTabQuiet();
-            JSONArray arr = new JSONArray();
-            for (Tab t : tabs) {
-                JSONObject o = new JSONObject();
-                if (t.filePath != null) o.put("path", t.filePath);
-                if (t.fileUri != null) o.put("uri", t.fileUri.toString());
-                if (t.treeUri != null) o.put("treeUri", t.treeUri);
-                if (t.projectName != null) o.put("projectName", t.projectName);
-                o.put("name", t.displayName);
-                if (t.aiId != null) o.put("aiId", t.aiId);
-                o.put("sel", t.selStart);
-                o.put("selEnd", t.selEnd);
-                if (t.filePath == null || t.dirty()) {
-                    // Keep a content snapshot so unsaved edits survive
-                    // a restart even if the draft write has not fired.
-                    o.put("content", t.content);
-                    o.put("saved", t.savedContent);
+            // Capture on the UI thread, serialize + write in
+            // background: tabs.json can hold 512k of content per
+            // tab and this ran synchronously on every tab switch
+            // and every debounced draft pass. Generation guard
+            // (see DRAFT_IO) keeps a queued snapshot from landing
+            // after flushDraftsNow's synchronous one.
+            final List<String[]> rows = captureTabsSnapshot();
+            final int active = activeTab;
+            final File target = tabsStateFile();
+            final String path = target.getAbsolutePath();
+            final long gen = bumpDraftGen(path);
+            DRAFT_IO.execute(() -> {
+                try {
+                    String json = buildTabsJson(rows, active);
+                    synchronized (DRAFT_WRITE_LOCK) {
+                        Long current = draftWriteGen.get(path);
+                        if (current != null && current == gen) {
+                            Io.write(target, json);
+                        }
+                    }
+                } catch (Exception ignored) {
                 }
-                arr.put(o);
-            }
-            JSONObject root = new JSONObject();
-            root.put("active", activeTab);
-            root.put("tabs", arr);
-            Io.write(tabsStateFile(), root.toString());
+            });
+        } catch (Exception ignored) {}
+    }
+
+    /** Synchronous persistTabs for flushDraftsNow (onPause). */
+    private void persistTabsSync() {
+        try {
+            List<String[]> rows = captureTabsSnapshot();
+            syncDraftWrite(tabsStateFile(),
+                    buildTabsJson(rows, activeTab));
         } catch (Exception ignored) {}
     }
 
@@ -4414,12 +5398,22 @@ public class MainActivity extends Activity {
         try {
             File state = tabsStateFile();
             if (!state.isFile()) return false;
-            JSONObject root = new JSONObject(Io.read(state));
+            JSONObject root;
+            try (InputStream in = new java.io.FileInputStream(state)) {
+                root = new JSONObject(readCappedText(in,
+                        64L * 1024 * 1024));
+            }
             JSONArray arr = root.optJSONArray("tabs");
             if (arr == null || arr.length() == 0) return false;
             List<Tab> restored = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
+            int skippedLarge = 0;
+            for (int i = 0; i < arr.length() && restored.size() < 32; i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                // One corrupt/oversize tab must not abort recovery
+                // of every other tab, and startup must stay bounded.
+                if (o.optString("content", "").length() > 2_100_000
+                        || o.optString("saved", "").length() > 2_100_000) continue;
                 Tab t = new Tab();
                 String aiId = o.optString("aiId", "");
                 if (!aiId.isEmpty()) t.aiId = aiId;
@@ -4433,13 +5427,84 @@ public class MainActivity extends Activity {
                     if (!f.isFile()) continue;
                     t.filePath = f.getAbsolutePath();
                     t.displayName = f.getName();
-                    t.savedContent = Io.read(f);
                     String snapshot = o.optString("content", null);
+                    String savedSnap = o.optString("saved", null);
+                    boolean cleanSnap = snapshot == null
+                            || snapshot.equals(savedSnap)
+                            || (snapshot.isEmpty()
+                                    && savedSnap != null
+                                    && !savedSnap.isEmpty());
+                    if (cleanSnap && f.length() <= EDITOR_MAX_BYTES
+                            && !draftFileFor(t).isFile()) {
+                        // Lazy restore: startup used to read every
+                        // tab body + draft; clean tabs load on
+                        // first activation instead.
+                        t.lazy = true;
+                        t.content = "";
+                        t.savedContent = "";
+                        restored.add(t);
+                        continue;
+                    }
+                    if (cleanSnap && f.length() > EDITOR_MAX_BYTES
+                            && !draftFileFor(t).isFile()) {
+                        skippedLarge++;
+                        continue;
+                    }
+                    // Draft is read lazily: convergeContent lets a
+                    // dirty snapshot win outright, and the oversize
+                    // branch only needs the draft when the snapshot
+                    // is empty — reading up to 8MB of draft per tab
+                    // on the startup path was wasted IO otherwise.
                     String draftContent = null;
-                    File draft = draftFileFor(t);
-                    if (draft.isFile()) draftContent = Io.read(draft);
-                    t.content = convergeContent(t.savedContent,
-                            snapshot, draftContent);
+                    boolean draftRead = false;
+                    try {
+                        t.savedContent = readEditorText(f);
+                        boolean snapshotWins = snapshot != null
+                                && !snapshot.equals(t.savedContent)
+                                && !(snapshot.isEmpty()
+                                        && !t.savedContent.isEmpty());
+                        if (!snapshotWins) {
+                            draftRead = true;
+                            File draft = draftFileFor(t);
+                            if (draft.isFile()) {
+                                try {
+                                    draftContent = readDraftText(draft);
+                                } catch (Exception ignored) {
+                                    // Draft file kept; snapshot/disk
+                                    // still apply.
+                                }
+                            }
+                        }
+                        t.content = convergeContent(t.savedContent,
+                                snapshot, draftContent);
+                    } catch (Exception e) {
+                        if (!isEditorTooLarge(e)) throw e;
+                        if (!draftRead
+                                && (snapshot == null
+                                        || snapshot.isEmpty())) {
+                            File draft = draftFileFor(t);
+                            if (draft.isFile()) {
+                                try {
+                                    draftContent = readDraftText(draft);
+                                } catch (Exception ignored) {
+                                    // Draft file kept untouched.
+                                }
+                            }
+                        }
+                        // Disk file grew past the editor cap. Keep
+                        // the tab only when unsaved user content
+                        // exists (snapshot/draft); never load or
+                        // truncate the oversize disk content.
+                        String kept = snapshot != null
+                                && !snapshot.isEmpty()
+                                ? snapshot : draftContent;
+                        if (kept == null || kept.isEmpty()) {
+                            skippedLarge++;
+                            continue;
+                        }
+                        t.savedContent = o.optString("saved", "");
+                        t.content = kept;
+                    }
                 } else if (!uri.isEmpty()) {
                     t.fileUri = Uri.parse(uri);
                     String tree = o.optString("treeUri", "");
@@ -4448,9 +5513,18 @@ public class MainActivity extends Activity {
                     if (!proj.isEmpty()) t.projectName = proj;
                     t.savedContent = o.optString("saved", "");
                     t.content = o.optString("content", "");
+                    if (t.content.equals(t.savedContent)
+                            && !draftFileFor(t).isFile()) {
+                        t.lazy = true;
+                        restored.add(t);
+                        continue;
+                    }
                     try (InputStream in = getContentResolver().openInputStream(t.fileUri)) {
                         if (in != null) {
-                            String fresh = new String(Io.readAll(in), StandardCharsets.UTF_8);
+                            // Oversize external content throws and
+                            // is caught below: snapshot content is
+                            // kept, nothing is truncated in.
+                            String fresh = readEditorText(in);
                             if (t.content.equals(t.savedContent)
                                     || (t.content.isEmpty()
                                             && !fresh.isEmpty())) {
@@ -4459,41 +5533,82 @@ public class MainActivity extends Activity {
                             }
                         }
                     } catch (Exception ignored) {}
+                    // URI tabs converge the editor draft too:
+                    // without this, flush on pause deleted the
+                    // draft of a clean-looking restored tab and
+                    // the newest edits were lost.
+                    File uriDraft = draftFileFor(t);
+                    if (uriDraft.isFile()) {
+                        try {
+                            String dc = readDraftText(uriDraft);
+                            if (!dc.isEmpty()
+                                    && !dc.equals(t.content)) {
+                                t.content = dc;
+                            }
+                        } catch (Exception ignored) {
+                            // Draft file kept untouched.
+                        }
+                    }
                 } else {
                     t.content = o.optString("content", "");
                     t.savedContent = o.optString("saved", t.content);
                     File draft = draftFileFor(t);
                     if (draft.isFile()) {
-                        String draftContent = Io.read(draft);
-                        if (!draftContent.isEmpty()
-                                && !draftContent.equals(t.content)) {
-                            t.content = draftContent;
+                        try {
+                            String draftContent = readDraftText(draft);
+                            if (!draftContent.isEmpty()
+                                    && !draftContent.equals(t.content)) {
+                                t.content = draftContent;
+                            }
+                        } catch (Exception ignored) {
+                            // Draft file kept untouched.
                         }
                     }
                 }
                 restored.add(t);
             }
-            if (restored.isEmpty()) return false;
+            if (restored.isEmpty()) {
+                if (skippedLarge > 0) {
+                    Ui.notice(this, skippedLarge
+                            + " 个文件超过编辑器上限（"
+                            + (EDITOR_MAX_BYTES / 1024 / 1024)
+                            + "MB），未恢复打开");
+                }
+                return false;
+            }
             // Dedupe restored tabs: same canonical path / same uri merges
             // into one tab (dirty snapshot wins), active index remapped.
             List<Tab> deduped = new ArrayList<>();
             int[] remap = new int[restored.size()];
+            // Canonical paths resolved once per tab, not once per
+            // pair: getCanonicalPath hits the filesystem and the
+            // dedupe loop is O(n^2) on the startup path.
+            String[] canonical = new String[restored.size()];
+            for (int i = 0; i < restored.size(); i++) {
+                canonical[i] = canonicalPath(restored.get(i).filePath);
+            }
+            List<String> dedupedCanonical = new ArrayList<>();
             for (int i = 0; i < restored.size(); i++) {
                 Tab t = restored.get(i);
                 int found = -1;
                 for (int j = 0; j < deduped.size(); j++) {
                     Tab d = deduped.get(j);
                     boolean samePath = t.filePath != null && d.filePath != null
-                            && canonicalPath(t.filePath).equals(canonicalPath(d.filePath));
+                            && canonical[i] != null
+                            && canonical[i].equals(dedupedCanonical.get(j));
                     boolean sameUri = t.fileUri != null && t.fileUri.equals(d.fileUri);
                     if (samePath || sameUri) { found = j; break; }
                 }
                 if (found >= 0) {
-                    if (t.dirty() && !deduped.get(found).dirty()) deduped.set(found, t);
+                    if (t.dirty() && !deduped.get(found).dirty()) {
+                        deduped.set(found, t);
+                        dedupedCanonical.set(found, canonical[i]);
+                    }
                     remap[i] = found;
                 } else {
                     remap[i] = deduped.size();
                     deduped.add(t);
+                    dedupedCanonical.add(canonical[i]);
                 }
             }
             tabs.clear();
@@ -4501,7 +5616,19 @@ public class MainActivity extends Activity {
             int active = root.optInt("active", 0);
             if (active < 0 || active >= remap.length) active = 0;
             activeTab = -1;
-            activateTab(remap[active]);
+            if (!activateTab(remap[active])) {
+                boolean any = false;
+                for (int i = 0; i < tabs.size() && !any; i++) {
+                    any = activateTab(i);
+                }
+                if (!any) return false;
+            }
+            if (skippedLarge > 0) {
+                Ui.notice(this, skippedLarge
+                        + " 个文件超过编辑器上限（"
+                        + (EDITOR_MAX_BYTES / 1024 / 1024)
+                        + "MB），未恢复打开");
+            }
             return true;
         } catch (Exception e) {
             return false;
@@ -4572,18 +5699,54 @@ public class MainActivity extends Activity {
             activateTab(existing);
             return;
         }
+        if (f.length() > EDITOR_MAX_BYTES) {
+            Ui.notice(this, "文件太大，无法在编辑器打开："
+                    + f.getName() + "（上限 "
+                    + (EDITOR_MAX_BYTES / 1024 / 1024) + "MB）");
+            return;
+        }
         if (f.length() > 512 * 1024) {
             Ui.notice(this, "正在打开大文件…");
             new Thread(() -> {
                 try {
-                    String content = Io.read(f);
+                    String content = readEditorText(f);
+                    Tab t = new Tab();
+                    t.filePath = canonicalPath(f.getAbsolutePath());
+                    t.displayName = f.getName();
+                    t.savedContent = content;
+                    t.content = content;
+                    boolean[] draftRestored = {false};
+                    boolean[] draftFailed = {false};
+                    if (checkDraft) {
+                        File draft = draftFileFor(t);
+                        if (draft.isFile()) {
+                            try {
+                                String draftContent =
+                                        readDraftText(draft);
+                                t.content = convergeContent(
+                                        content, null, draftContent);
+                                draftRestored[0] =
+                                        !t.content.equals(content);
+                            } catch (Exception e) {
+                                // Keep the draft file untouched;
+                                // only this recovery attempt fails.
+                                draftFailed[0] = true;
+                            }
+                        }
+                    }
                     ui.post(() -> {
-                        Tab t = new Tab();
-                        t.filePath = canonicalPath(f.getAbsolutePath());
-                        t.displayName = f.getName();
-                        t.savedContent = content;
-                        t.content = content;
+                        int dup = findTabByPath(f.getAbsolutePath());
+                        if (dup >= 0) {
+                            activateTab(dup);
+                            return;
+                        }
                         addTab(t);
+                        if (draftRestored[0]) {
+                            Ui.notice(this, "已恢复未保存草稿");
+                        } else if (draftFailed[0]) {
+                            Ui.notice(this,
+                                    "草稿太大或已损坏，未恢复（草稿文件未删除）");
+                        }
                     });
                 } catch (Exception e) {
                     ui.post(() -> Ui.notice(this,
@@ -4593,7 +5756,7 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            String content = Io.read(f);
+            String content = readEditorText(f);
             Tab t = new Tab();
             t.filePath = canonicalPath(f.getAbsolutePath());
             t.displayName = f.getName();
@@ -4602,10 +5765,16 @@ public class MainActivity extends Activity {
             if (checkDraft) {
                 File draft = draftFileFor(t);
                 if (draft.isFile()) {
-                    String draftContent = Io.read(draft);
-                    t.content = convergeContent(content, null, draftContent);
-                    if (!t.content.equals(content)) {
-                        Ui.notice(this, "已恢复未保存草稿");
+                    try {
+                        String draftContent = readDraftText(draft);
+                        t.content = convergeContent(content, null,
+                                draftContent);
+                        if (!t.content.equals(content)) {
+                            Ui.notice(this, "已恢复未保存草稿");
+                        }
+                    } catch (Exception e) {
+                        Ui.notice(this,
+                                "草稿太大或已损坏，未恢复（草稿文件未删除）");
                     }
                 }
             }
@@ -4618,6 +5787,11 @@ public class MainActivity extends Activity {
     private boolean emptyOverwriteConfirmed;
 
     private boolean saveCurrent(boolean toast) {
+        if (activeTab >= 0 && activeTab < tabs.size()
+                && tabs.get(activeTab).loadFailed) {
+            Ui.notice(this, "文件读取失败，未保存以免覆盖原文件");
+            return false;
+        }
         String content = editor.getText().toString();
         // 防空覆盖: empty editor over non-empty saved/disk content
         // needs explicit confirmation, never a silent wipe (a
@@ -4639,11 +5813,11 @@ public class MainActivity extends Activity {
         }
         try {
             if (filePath != null) {
-                Io.write(new File(filePath), content);
+                Io.write(new File(filePath), content, saveCharset(content));
             } else if (fileUri != null) {
                 try (OutputStream out = getContentResolver().openOutputStream(fileUri, "wt")) {
                     if (out == null) throw new IllegalStateException("无法写入该文件");
-                    out.write(content.getBytes(StandardCharsets.UTF_8));
+                    out.write(content.getBytes(saveCharset(content)));
                 }
             } else {
                 // Untitled file: 保存 must not be a dead button.
@@ -4658,7 +5832,16 @@ public class MainActivity extends Activity {
             scheduleDrawerInfo();
             renderTabs();
             persistTabs();
-            if (toast) Ui.notice(this, "已保存");
+            if (toast) {
+                boolean overCap = content.length() > EDITOR_MAX_CHARS
+                        || content.getBytes(StandardCharsets.UTF_8).length
+                                > EDITOR_MAX_BYTES;
+                Ui.notice(this, overCap
+                        ? "已保存（超过 "
+                                + (EDITOR_MAX_BYTES / 1024 / 1024)
+                                + "MB，下次无法在编辑器打开）"
+                        : "已保存");
+            }
             return true;
         } catch (SecurityException e) {
             showReauthDialog();
@@ -4806,7 +5989,11 @@ public class MainActivity extends Activity {
                 ? "" : editor.getText().toString();
         String ext = currentExt();
         boolean py = ext.isEmpty() || ext.equals("py") || ext.equals("pyw");
-        String name = py ? wordAtCursor() : null;
+        // Name analysis masks/scans the whole text on the UI
+        // thread; past the scan cap it degrades off (the other
+        // actions stay available).
+        boolean scanOk = text.length() <= EDITOR_UI_SCAN_MAX_CHARS;
+        String name = py && scanOk ? wordAtCursor() : null;
         boolean inLiteral = name != null && nameInStringOrComment(text);
         String kind = name != null ? Analyzer.nameKind(text, name) : "";
         boolean keyword = "关键字".equals(kind);
@@ -4841,9 +6028,9 @@ public class MainActivity extends Activity {
         int blankCount = countBlankLines(text);
 
         int[] icons = {
-                R.drawable.ic_copy, R.drawable.ic_edit, R.drawable.ic_code,
-                R.drawable.ic_comment, R.drawable.ic_find, R.drawable.ic_layers,
-                R.drawable.ic_comment, R.drawable.ic_text};
+                R.drawable.ic_copy, R.drawable.ic_goto, R.drawable.ic_goto,
+                R.drawable.ic_comment, R.drawable.ic_find, R.drawable.ic_context,
+                R.drawable.ic_uncomment, R.drawable.ic_blank_lines};
         String[] labels = {
                 "获取名称", "跳转到赋值", "跳转到定义", "注释/取消",
                 "查找替换", "跳转到行", "去除注释", "去除空行"};
@@ -4860,11 +6047,14 @@ public class MainActivity extends Activity {
                 commentCount > 0,
                 blankCount > 0};
         String[] subs = {
-                nameOk ? name + " · " + kind : nameReason,
-                !nameOk ? (name == null && py ? "光标不在变量上" : nameReason)
+                !scanOk && py ? "大文件降级，已停名称分析"
+                        : nameOk ? name + " · " + kind : nameReason,
+                !scanOk && py ? "大文件降级"
+                        : !nameOk ? (name == null && py ? "光标不在变量上" : nameReason)
                         : assign != null ? "第 " + assign.line + " 行赋值"
                         : "没找到赋值",
-                !nameOk ? nameReason
+                !scanOk && py ? "大文件降级"
+                        : !nameOk ? nameReason
                         : def != null ? "第 " + def.line + " 行"
                         : defOk ? "跨文件查找" : "未定义，找不到定义",
                 !py ? "非 Python 文件"
@@ -4880,14 +6070,15 @@ public class MainActivity extends Activity {
         LinearLayout grid = Ui.col(this);
         grid.setPadding(0, Ui.dp(this, 4), 0, 0);
         final Dialog[] ref = new Dialog[1];
-        for (int i = 0; i < labels.length; i += 2) {
+        int cols = Ui.isNarrow(this) ? 1 : 2;
+        for (int i = 0; i < labels.length; i += cols) {
             LinearLayout row = Ui.row(this);
-            for (int j = i; j < Math.min(i + 2, labels.length); j++) {
+            for (int j = i; j < Math.min(i + cols, labels.length); j++) {
                 final String action = actions[j];
                 boolean on = enabled[j];
                 LinearLayout cell = Ui.row(this);
                 cell.setGravity(Gravity.CENTER_VERTICAL);
-                cell.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
+                cell.setPaddingRelative(Ui.dp(this, 10), Ui.dp(this, 8),
                         Ui.dp(this, 6), Ui.dp(this, 8));
                 cell.setMinimumHeight(Ui.dp(this, 60));
                 cell.setEnabled(on);
@@ -4910,7 +6101,7 @@ public class MainActivity extends Activity {
                         Ui.dp(this, 36), Ui.dp(this, 36)));
                 cell.addView(tile, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
                 LinearLayout texts = Ui.col(this);
-                texts.setPadding(Ui.dp(this, 10), 0, 0, 0);
+                texts.setPaddingRelative(Ui.dp(this, 10), 0, 0, 0);
                 TextView label = Ui.text(this, labels[j], 14,
                         on ? Ui.TEXT : Ui.FAINT, false);
                 label.setSingleLine(true);
@@ -5100,15 +6291,68 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** GUI-layout preview: current .html, else layout.html /
+     *  index.html beside the current file (written by Python). */
+    private void openHtmlPreview() {
+        File target = null;
+        if (filePath != null) {
+            File cur = new File(filePath);
+            String lower = cur.getName().toLowerCase(
+                    java.util.Locale.ROOT);
+            if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+                target = cur;
+            } else if (cur.getParentFile() != null) {
+                for (String n : new String[]{"layout.html",
+                        "index.html", "preview.html"}) {
+                    File f = new File(cur.getParentFile(), n);
+                    if (f.isFile()) { target = f; break; }
+                }
+            }
+        }
+        if (target == null) {
+            // Unsaved/temp file: fall back to the default project
+            // and any project dir that has a generated layout.
+            File projects = new File(getFilesDir(), "projects");
+            File[] dirs = projects.listFiles();
+            if (dirs != null) {
+                java.util.Arrays.sort(dirs, (a, b) ->
+                        Long.compare(b.lastModified(), a.lastModified()));
+                for (File d : dirs) {
+                    if (!d.isDirectory()) continue;
+                    for (String n : new String[]{"layout.html",
+                            "index.html", "preview.html"}) {
+                        File f = new File(d, n);
+                        if (f.isFile()) { target = f; break; }
+                    }
+                    if (target != null) break;
+                }
+            }
+        }
+        if (target == null) {
+            Ui.notice(this, "同目录还没有 layout.html："
+                    + "让代码生成 HTML 后再预览，"
+                    + "或用 matplotlib 存图看布局");
+            return;
+        }
+        Intent intent = new Intent(this, HtmlPreviewActivity.class);
+        intent.putExtra("path", target.getAbsolutePath());
+        startActivity(intent);
+    }
+
     private void showOverflow(View anchor) {
-        Ui.showMenu(this, anchor, displayName, Arrays.asList(
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        if (Ui.isNarrow(this)) {
+            items.add(new Ui.MenuItem(R.drawable.ic_code, "代码库",
+                    () -> showSnippets(anchor)));
+        }
+        items.addAll(Arrays.asList(
                 new Ui.MenuItem(R.drawable.ic_save, "保存",
                         filePath == null && fileUri == null ? "保存为新文件" : "保存当前文件",
                         () -> {
                             if (filePath == null && fileUri == null) saveWithNameDialog();
                             else saveCurrent(true);
                         }),
-                new Ui.MenuItem(R.drawable.ic_play, "调试运行",
+                new Ui.MenuItem(R.drawable.ic_bug, "调试运行",
                         breakpoints.isEmpty() ? "点行号设断点"
                                 : "断点 " + breakpointsText(),
                         () -> runCurrent(true)),
@@ -5121,6 +6365,9 @@ public class MainActivity extends Activity {
                 new Ui.MenuItem(R.drawable.ic_outline, "代码大纲",
                         "思维导图 · 导入/变量/类/函数/入口，点节点跳转",
                         () -> showClassImportAnalysis(anchor)),
+                new Ui.MenuItem(R.drawable.ic_eye, "布局预览",
+                        "预览同目录 layout.html（Python 生成）",
+                        this::openHtmlPreview),
                 new Ui.MenuItem(R.drawable.ic_copy, "复制代码",
                         "整文件复制到剪贴板",
                         () -> {
@@ -5130,7 +6377,8 @@ public class MainActivity extends Activity {
                 new Ui.MenuItem(R.drawable.ic_sparkle, "AI 辅助",
                         "解释 / 修改 / 生成",
                         () -> showAiMenu(anchor))
-        ), false);
+        ));
+        Ui.showMenu(this, anchor, displayName, items, false);
     }
 
     /** Record one undo step before a programmatic edit. Every path
@@ -5378,12 +6626,18 @@ public class MainActivity extends Activity {
         }
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             if (in == null) throw new IllegalStateException("无法读取");
-            byte[] bytes = Io.readAll(in);
-            if (bytes.length > 2 * 1024 * 1024) {
-                Ui.notice(this, "文件太大，无法在编辑器打开：" + name);
-                return -1;
+            String content;
+            try {
+                content = readEditorText(in);
+            } catch (Exception e) {
+                if (isEditorTooLarge(e)) {
+                    Ui.notice(this, "文件太大，无法在编辑器打开："
+                            + name + "（上限 "
+                            + (EDITOR_MAX_BYTES / 1024 / 1024) + "MB）");
+                    return -1;
+                }
+                throw e;
             }
-            String content = new String(bytes, StandardCharsets.UTF_8);
             Tab t = new Tab();
             t.fileUri = uri;
             t.treeUri = tree;
@@ -5522,6 +6776,7 @@ public class MainActivity extends Activity {
         if (py.size() > 10) py = py.subList(0, 10);
         captureActiveTab();
         int entryIndex = -1;
+        int skippedLarge = 0;
         for (File f : py) {
             int existing = findTabByPath(f.getAbsolutePath());
             if (existing >= 0) {
@@ -5533,7 +6788,7 @@ public class MainActivity extends Activity {
                 continue;
             }
             try {
-                String content = Io.read(f);
+                String content = readEditorText(f);
                 Tab t = new Tab();
                 t.filePath = canonicalPath(f.getAbsolutePath());
                 t.displayName = f.getName();
@@ -5544,12 +6799,18 @@ public class MainActivity extends Activity {
                 if (f.getAbsolutePath().equals(entry.getAbsolutePath())) {
                     entryIndex = tabs.size() - 1;
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                if (isEditorTooLarge(e)) skippedLarge++;
+            }
         }
         if (entryIndex >= 0) {
             activeTab = -1;
             activateTab(entryIndex);
-            Ui.notice(this, "已打开项目「" + dir.getName() + "」");
+            Ui.notice(this, "已打开项目「" + dir.getName() + "」"
+                    + (skippedLarge > 0
+                            ? "（" + skippedLarge + " 个文件超过 "
+                                    + (EDITOR_MAX_BYTES / 1024 / 1024)
+                                    + "MB 未打开）" : ""));
         } else {
             openFile(entry, true);
         }
@@ -5591,21 +6852,39 @@ public class MainActivity extends Activity {
                 sub.mkdirs();
                 syncMirrorDir(tree, d.documentId, sub, depth + 1, budget, count);
             } else {
-                if (d.size > 2L * 1024 * 1024) continue;
+                if (d.size > EDITOR_MAX_BYTES) continue;
+                File dest = new File(destDir, safe);
+                boolean complete = false;
+                long written = 0;
                 try (InputStream in = getContentResolver().openInputStream(d.uri);
-                     OutputStream out = new FileOutputStream(new File(destDir, safe))) {
-                    if (in == null) continue;
+                     OutputStream out = new FileOutputStream(dest)) {
+                    if (in == null) {
+                        complete = false;
+                    } else {
                     byte[] buf = new byte[8192];
                     int n;
-                    long written = 0;
+                    complete = true;
                     while ((n = in.read(buf)) != -1) {
                         written += n;
-                        if (written > 2L * 1024 * 1024 || written > budget[0]) break;
+                        if (written > EDITOR_MAX_BYTES
+                                || written > budget[0]) {
+                            // Never leave a truncated mirror file
+                            // for the interpreter to run.
+                            complete = false;
+                            break;
+                        }
                         out.write(buf, 0, n);
                     }
+                    }
+                } catch (Exception ignored) {
+                    complete = false;
+                }
+                if (complete) {
                     budget[0] -= written;
                     count[0]++;
-                } catch (Exception ignored) {}
+                } else {
+                    dest.delete();
+                }
             }
         }
     }
@@ -5898,8 +7177,10 @@ public class MainActivity extends Activity {
         leavingToAi = true;
         if (runFab != null) { runFab.animate().cancel(); runFab.setVisibility(View.GONE); }
         if (fabToolsBtn != null) { fabToolsBtn.animate().cancel(); fabToolsBtn.setVisibility(View.GONE); }
-        drawerOpen = false;
-        if (drawerPanel != null) { drawerPanel.animate().cancel(); drawerPanel.setVisibility(View.GONE); }
+        if (!wideRail) {
+            drawerOpen = false;
+            if (drawerPanel != null) { drawerPanel.animate().cancel(); drawerPanel.setVisibility(View.GONE); }
+        }
         if (drawerScrim != null) { drawerScrim.animate().cancel(); drawerScrim.setVisibility(View.GONE); }
         setSidePanel(null);
         if (runFab != null) runFab.setVisibility(View.GONE);
@@ -6134,14 +7415,16 @@ public class MainActivity extends Activity {
         try {
             if (filePath != null) {
                 File f = new File(filePath);
-                if (!f.isFile() || f.length() > 2L * 1024 * 1024) return;
-                disk = Io.read(f);
+                if (!f.isFile() || f.length() > EDITOR_MAX_BYTES) return;
+                disk = readEditorText(f);
             } else if (fileUri != null) {
                 try (InputStream in = getContentResolver().openInputStream(fileUri)) {
                     if (in == null) return;
-                    byte[] bytes = Io.readAll(in);
-                    if (bytes.length > 2 * 1024 * 1024) return;
-                    disk = new String(bytes, StandardCharsets.UTF_8);
+                    // Capped while streaming: an oversize external
+                    // write must not be buffered whole first.
+                    // readEditorText throws past the cap, caught
+                    // below as "no reload" (editor untouched).
+                    disk = readEditorText(in);
                 }
             } else {
                 return;
@@ -6230,9 +7513,13 @@ public class MainActivity extends Activity {
         File pending = new File(getFilesDir(), "pending_replace.json");
         if (!pending.isFile()) return;
         String raw;
-        try {
-            raw = Io.read(pending);
+        try (InputStream in = new java.io.FileInputStream(pending)) {
+            // JSON escaping inflates content; cap well above the
+            // editor char cap but still bounded.
+            raw = readCappedText(in, 16L * 1024 * 1024);
         } catch (Exception e) {
+            pending.delete();
+            Ui.notice(this, "AI 修改内容太大，未应用到编辑器（未截断）");
             return;
         }
         pending.delete();
@@ -6240,12 +7527,19 @@ public class MainActivity extends Activity {
             JSONObject o = new JSONObject(raw);
             String name = o.optString("name", "");
             String newContent = o.optString("newContent", "");
+            if (newContent.length() > EDITOR_MAX_CHARS) {
+                Ui.notice(this, "AI 修改后的内容超过编辑器上限（"
+                        + (EDITOR_MAX_CHARS / 1024 / 1024)
+                        + "MB），未应用到编辑器（未截断）");
+                return;
+            }
             boolean mine = name.isEmpty() || name.equals(displayName)
                     || (filePath == null && fileUri == null);
             if (!mine) {
                 // Another open tab: update its stored content.
                 for (Tab t : tabs) {
                     if (name.equals(t.displayName)) {
+                        materializeTab(t);
                         t.content = newContent;
                         persistTabs();
                         renderTabs();
@@ -6292,9 +7586,11 @@ public class MainActivity extends Activity {
         File pending = new File(getFilesDir(), "pending_insert.txt");
         if (!pending.isFile()) return;
         String text;
-        try {
-            text = Io.read(pending);
+        try (InputStream in = new java.io.FileInputStream(pending)) {
+            text = readCappedText(in, EDITOR_DRAFT_MAX_BYTES);
         } catch (Exception e) {
+            pending.delete();
+            Ui.notice(this, "AI 插入内容太大，已整段拒绝，未截断");
             return;
         }
         // Delete before inserting so a recreation cannot insert twice.
@@ -6303,6 +7599,8 @@ public class MainActivity extends Activity {
         int start = Math.max(0, editor.getSelectionStart());
         int end = Math.max(start, editor.getSelectionEnd());
         String insert = wrapInsert(text, start, end);
+        if (editorInsertTooLarge(editor.getText().length()
+                - (end - start) + insert.length())) return;
         pushUndoSnapshot();
         applyingEdit = true;
         try {
@@ -6323,7 +7621,13 @@ public class MainActivity extends Activity {
                 "pending_replace_selection.txt");
         if (!pending.isFile()) return;
         String text;
-        try { text = Io.read(pending); } catch (Exception e) { return; }
+        try (InputStream in = new java.io.FileInputStream(pending)) {
+            text = readCappedText(in, EDITOR_DRAFT_MAX_BYTES);
+        } catch (Exception e) {
+            pending.delete();
+            Ui.notice(this, "AI 替换内容太大，已整段拒绝，未截断");
+            return;
+        }
         pending.delete();
         int start = Math.max(0, editor.getSelectionStart());
         int end = Math.max(start, editor.getSelectionEnd());
@@ -6331,6 +7635,8 @@ public class MainActivity extends Activity {
             Ui.notice(this, "没有选区，未替换");
             return;
         }
+        if (editorInsertTooLarge(editor.getText().length()
+                - (end - start) + text.length())) return;
         pushUndoSnapshot();
         applyingEdit = true;
         try {
@@ -6348,7 +7654,12 @@ public class MainActivity extends Activity {
         File pending = new File(getFilesDir(), "pending_goto.txt");
         if (!pending.isFile()) return;
         String text;
-        try { text = Io.read(pending).trim(); } catch (Exception e) { return; }
+        try (InputStream in = new java.io.FileInputStream(pending)) {
+            text = readCappedText(in, 1024).trim();
+        } catch (Exception e) {
+            pending.delete();
+            return;
+        }
         pending.delete();
         try {
             int line = Integer.parseInt(text);
@@ -6377,10 +7688,10 @@ public class MainActivity extends Activity {
                                     + "\n我的需求：" + value.trim()
                                     + "\n当前代码：\n```python\n" + code + "\n```");
                         })));
-        items.add(new Ui.MenuItem(R.drawable.ic_plus, "生成代码",
+        items.add(new Ui.MenuItem(R.drawable.ic_sparkle, "生成代码",
                 "描述需求，生成后复制回来", () -> Ui.showInputDialog(this, "生成代码",
                         "如：写一个爬取网页标题的脚本", "", "生成",
-                        value -> askAi("用 Python 3.12 写代码：" + value
+                        value -> askAi("用 Python " + BuildConfig.PY_VERSION + " 写代码：" + value
                                 + "\n只给完整可运行代码和简短说明。"))));
         Ui.showMenu(this, anchor, "AI 辅助", items, false);
     }
@@ -6400,6 +7711,7 @@ public class MainActivity extends Activity {
     /** Insert library code at the cursor, indenting to the current line. */
     private void insertSnippet(String code) {
         if (code == null || code.isEmpty()) return;
+        finishComposing();
         int start = Math.max(0, editor.getSelectionStart());
         int end = Math.max(start, editor.getSelectionEnd());
         String text = editor.getText().toString();
@@ -6428,6 +7740,8 @@ public class MainActivity extends Activity {
         String insert = wrapInsert(out.toString(), start, end);
         if (cursorMark >= 0 && insert.startsWith("\n")) cursorMark++;
         if (insert.equals(editor.getText().subSequence(start, end).toString())) return;
+        if (editorInsertTooLarge(editor.getText().length()
+                - (end - start) + insert.length())) return;
         pushUndoSnapshot();
         applyingEdit = true;
         try {
@@ -6446,8 +7760,172 @@ public class MainActivity extends Activity {
 
     // ---------- Find / replace ----------
 
+    private TextView findOptionChip(String label, String desc,
+            boolean on, java.util.function.Consumer<Boolean> save) {
+        TextView chip = Ui.text(this, label, 13,
+                on ? Ui.BLUE_DARK : Ui.MUTED, on);
+        chip.setGravity(Gravity.CENTER);
+        chip.setMinWidth(Ui.dp(this, 44));
+        chip.setMinHeight(Ui.dp(this, 44));
+        chip.setPadding(Ui.dp(this, 6), Ui.dp(this, 8),
+                Ui.dp(this, 6), Ui.dp(this, 8));
+        chip.setContentDescription(desc);
+        chip.setClickable(true);
+        Ui.addRipple(chip, 8);
+        final boolean[] state = {on};
+        chip.setOnClickListener(v -> {
+            state[0] = !state[0];
+            save.accept(state[0]);
+            chip.setTextColor(state[0] ? Ui.BLUE_DARK : Ui.MUTED);
+            updateFindCount();
+        });
+        return chip;
+    }
+
+    private java.util.regex.Pattern findPattern(String needle) {
+        String key = needle + "\0" + prefs.findCase();
+        if (!key.equals(findPatKey)) {
+            findPatKey = key;
+            try {
+                findPat = java.util.regex.Pattern.compile(needle,
+                        prefs.findCase() ? 0
+                                : java.util.regex.Pattern.CASE_INSENSITIVE
+                                        | java.util.regex.Pattern.UNICODE_CASE);
+            } catch (Exception e) {
+                findPat = null;
+            }
+        }
+        return findPat;
+    }
+
+    /** CharSequence that aborts catastrophic regex backtracking. */
+    private static final class DeadlineText implements CharSequence {
+        private final String text;
+        private final long deadline;
+        DeadlineText(String text, long ms) {
+            this.text = text;
+            this.deadline = System.nanoTime() + ms * 1000000L;
+        }
+        public int length() { return text.length(); }
+        public char charAt(int i) {
+            if ((i & 1023) == 0 && System.nanoTime() > deadline) {
+                throw new IllegalStateException("regex_timeout");
+            }
+            return text.charAt(i);
+        }
+        public CharSequence subSequence(int a, int b) {
+            return new DeadlineText(text.substring(a, b),
+                    Math.max(1, (deadline - System.nanoTime()) / 1000000L));
+        }
+        public String toString() { return text; }
+    }
+
+    /** All find matches as [start,end] pairs honouring Aa/全词/.*.
+     *  Returns null on invalid regex (caller shows 正则错误). */
+    private java.util.List<int[]> findMatches(String needle) {
+        java.util.List<int[]> out = new java.util.ArrayList<>();
+        if (needle.isEmpty()) return out;
+        String text = editor.getText().toString();
+        boolean cs = prefs.findCase();
+        boolean word = prefs.findWord();
+        if (prefs.findRegex()) {
+            java.util.regex.Pattern pat = findPattern(needle);
+            if (pat == null) return null;
+            java.util.regex.Matcher m = pat.matcher(new DeadlineText(text, 800));
+            try {
+            while (m.find()) {
+                if (m.end() == m.start()) {
+                    if (m.start() >= text.length()) break;
+                    continue;
+                }
+                if (!word || isWordBoundary(text, m.start(), m.end())) {
+                    out.add(new int[]{m.start(), m.end()});
+                }
+                if (out.size() > 100000) break;
+            }
+            } catch (IllegalStateException timeout) {
+                return null;
+            }
+            return out;
+        }
+        int idx = 0;
+        while (idx + needle.length() <= text.length()) {
+            int found = cs ? text.indexOf(needle, idx) : -1;
+            if (!cs) {
+                for (int i = idx; i + needle.length() <= text.length(); i++) {
+                    if (text.regionMatches(true, i, needle, 0,
+                            needle.length())) { found = i; break; }
+                }
+            }
+            if (found < 0) break;
+            int end = found + needle.length();
+            if (!word || isWordBoundary(text, found, end)) {
+                out.add(new int[]{found, end});
+            }
+            idx = Math.max(end, found + 1);
+            if (out.size() > 100000) break;
+        }
+        return out;
+    }
+
+    private static boolean isWordBoundary(String text, int s, int e) {
+        boolean before = s == 0 || !isIdentChar(text.charAt(s - 1));
+        boolean after = e >= text.length() || !isIdentChar(text.charAt(e));
+        return before && after;
+    }
+
+    /** Replacement text for one match; regex mode expands $1..,
+     *  literal mode keeps $ untouched. */
+    private String replacementFor(String needle, String text,
+                                  int s, int e, String repl) {
+        if (!prefs.findRegex()) return repl;
+        try {
+            java.util.regex.Pattern pat = findPattern(needle);
+            if (pat == null) return repl;
+            java.util.regex.Matcher m = pat.matcher(new DeadlineText(text, 800));
+            m.region(s, e);
+            if (!m.matches()) return repl;
+            // Manual $n expansion: appendReplacement would also
+            // copy the text before the region into the result.
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < repl.length(); i++) {
+                char c = repl.charAt(i);
+                if (c == '$' && i + 1 < repl.length()
+                        && Character.isDigit(repl.charAt(i + 1))) {
+                    int g = repl.charAt(i + 1) - '0';
+                    i++;
+                    while (i + 1 < repl.length()
+                            && Character.isDigit(repl.charAt(i + 1))
+                            && g * 10 + (repl.charAt(i + 1) - '0')
+                                    <= m.groupCount()) {
+                        g = g * 10 + (repl.charAt(i + 1) - '0');
+                        i++;
+                    }
+                    if (g <= m.groupCount() && m.group(g) != null) {
+                        sb.append(m.group(g));
+                    }
+                } else if (c == '$' && i + 1 < repl.length()
+                        && repl.charAt(i + 1) == '$') {
+                    sb.append('$');
+                    i++;
+                } else {
+                    sb.append(c);
+                }
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            return repl;
+        }
+    }
+
     /** 查找计数：当前第几个/匹配总数，无匹配 0/0。 */
     private void updateFindCount() {
+        if (findCount == null) return;
+        findCount.removeCallbacks(findCountTask);
+        findCount.postDelayed(findCountTask, 150);
+    }
+
+    private void doUpdateFindCount() {
         if (findCount == null || findInput == null || editor == null) return;
         String needle = findInput.getText().toString();
         if (needle.isEmpty()) {
@@ -6455,18 +7933,20 @@ public class MainActivity extends Activity {
             findCount.setTextColor(Ui.MUTED);
             return;
         }
-        String text = editor.getText().toString();
-        int total = 0;
+        java.util.List<int[]> matches = findMatches(needle);
+        if (matches == null) {
+            findCount.setText("正则错误");
+            findCount.setTextColor(Ui.RED);
+            return;
+        }
         int current = 0;
         int selStart = editor.getSelectionStart();
         int selEnd = editor.getSelectionEnd();
-        int idx = 0;
-        while ((idx = text.indexOf(needle, idx)) >= 0) {
-            total++;
-            if (idx == selStart && selEnd == idx + needle.length()) current = total;
-            idx += needle.length();
+        for (int i = 0; i < matches.size(); i++) {
+            if (matches.get(i)[0] == selStart
+                    && matches.get(i)[1] == selEnd) current = i + 1;
         }
-        findCount.setText(current + "/" + total);
+        findCount.setText(current + "/" + matches.size());
         findCount.setTextColor(Ui.MUTED);
     }
 
@@ -6476,26 +7956,28 @@ public class MainActivity extends Activity {
             updateFindCount();
             return;
         }
-        String text = editor.getText().toString();
-        int cursor = editor.getSelectionEnd();
-        int idx;
-        if (forward) {
-            idx = text.indexOf(needle, cursor);
-            if (idx < 0) idx = text.indexOf(needle);
-        } else {
-            int from = Math.max(0, editor.getSelectionStart() - 1);
-            idx = text.lastIndexOf(needle, from);
-            if (idx < 0) idx = text.lastIndexOf(needle);
-        }
-        if (idx < 0) {
+        java.util.List<int[]> matches = findMatches(needle);
+        if (matches == null || matches.isEmpty()) {
             updateFindCount();
-            Ui.notice(this, "没有找到");
+            if (matches != null) Ui.notice(this, "没有找到");
             return;
         }
+        int[] pick = null;
+        if (forward) {
+            int cursor = editor.getSelectionEnd();
+            for (int[] m : matches) if (m[0] >= cursor) { pick = m; break; }
+            if (pick == null) pick = matches.get(0);
+        } else {
+            int cursor = editor.getSelectionStart();
+            for (int i = matches.size() - 1; i >= 0; i--) {
+                if (matches.get(i)[0] < cursor) { pick = matches.get(i); break; }
+            }
+            if (pick == null) pick = matches.get(matches.size() - 1);
+        }
         editor.requestFocus();
-        editor.setSelection(idx, idx + needle.length());
+        editor.setSelection(pick[0], pick[1]);
         updateFindCount();
-        scrollToOffset(idx);
+        scrollToOffset(pick[0]);
     }
 
     private void replaceOne() {
@@ -6503,18 +7985,29 @@ public class MainActivity extends Activity {
         if (needle.isEmpty()) return;
         int start = editor.getSelectionStart();
         int end = editor.getSelectionEnd();
-        String selected = editor.getText().subSequence(Math.max(0, start), Math.max(start, end)).toString();
-        if (selected.equals(needle)
-                && !replaceInput.getText().toString().equals(needle)) {
-            pushUndoSnapshot();
-            applyingEdit = true;
-            try {
-                editor.getText().replace(start, end, replaceInput.getText().toString());
-                editor.setSelection(start + replaceInput.getText().length());
-            } finally {
-                applyingEdit = false;
+        java.util.List<int[]> matches = findMatches(needle);
+        boolean onMatch = false;
+        if (matches != null) {
+            for (int[] m : matches) {
+                if (m[0] == start && m[1] == end) { onMatch = true; break; }
             }
-            afterEdit();
+        }
+        if (onMatch) {
+            String repl = replacementFor(needle,
+                    editor.getText().toString(), start, end,
+                    replaceInput.getText().toString());
+            if (!editorInsertTooLarge(editor.getText().length()
+                    - (end - start) + repl.length())) {
+                pushUndoSnapshot();
+                applyingEdit = true;
+                try {
+                    editor.getText().replace(start, end, repl);
+                    editor.setSelection(start + repl.length());
+                } finally {
+                    applyingEdit = false;
+                }
+                afterEdit();
+            }
         }
         findNext(true);
     }
@@ -6522,30 +8015,53 @@ public class MainActivity extends Activity {
     private void replaceAll() {
         String needle = findInput.getText().toString();
         if (needle.isEmpty()) return;
-        String text = editor.getText().toString();
-        int count = 0;
-        int idx = 0;
-        while ((idx = text.indexOf(needle, idx)) >= 0) {
-            count++;
-            idx += needle.length();
-        }
-        if (count == 0) {
+        java.util.List<int[]> matches = findMatches(needle);
+        if (matches == null) { updateFindCount(); return; }
+        if (matches.isEmpty()) {
             Ui.notice(this, "没有找到");
             return;
         }
-        if (replaceInput.getText().toString().equals(needle)) return;
+        String text = editor.getText().toString();
+        String replRaw = replaceInput.getText().toString();
+        StringBuilder out = new StringBuilder();
+        int last = 0;
+        for (int[] m : matches) {
+            out.append(text, last, m[0]);
+            out.append(replacementFor(needle, text, m[0], m[1], replRaw));
+            last = m[1];
+        }
+        out.append(text, last, text.length());
+        String replaced = out.toString();
+        if (replaced.equals(text)) return;
+        if (editorInsertTooLarge(replaced.length())) return;
+        // Keep the cursor on its line instead of jumping to top.
+        int cursor = Math.max(0, editor.getSelectionStart());
+        int cursorLine = 0;
+        for (int i = 0; i < Math.min(cursor, text.length()); i++) {
+            if (text.charAt(i) == '\n') cursorLine++;
+        }
         pushUndoSnapshot();
         applyingEdit = true;
         loadingFile = true;
         try {
-            editor.setText(text.replace(needle, replaceInput.getText().toString()));
+            editor.setText(replaced);
         } finally {
             applyingEdit = false;
             loadingFile = false;
         }
+        int offset = 0;
+        int line = 0;
+        while (line < cursorLine && offset < replaced.length()) {
+            if (replaced.charAt(offset) == '\n') line++;
+            offset++;
+        }
+        editor.setSelection(Math.min(offset, replaced.length()));
         afterEdit();
         updateFindCount();
-        Ui.notice(this, "已替换 " + count + " 处");
+        scrollToOffset(offset);
+        Ui.notice(this, matches.size() > 100000
+                ? "已替换前 " + matches.size() + " 处（还有更多未替换）"
+                : "已替换 " + matches.size() + " 处");
     }
 
     private void scrollToOffset(int offset) {
@@ -6846,6 +8362,11 @@ public class MainActivity extends Activity {
     // menu; this class only connects the editor to it.
 
     private LinearLayout treeContainer;
+    private volatile int fmRenderGen;
+    private List<FmDrawerRow> fmPendingRows;
+    private List<FmDrawerRow> fmLastRows;
+    private int fmPendingFrom;
+    private int fmPendingGen;
 
     // ----- breakpoints (tap gutter, persisted per file) -----
 
@@ -7029,9 +8550,21 @@ public class MainActivity extends Activity {
         }
         int cursor = Math.max(0, editor.getSelectionStart());
         int[] lc = lineColOf(cursor);
-        IdeTools.gotoDefinition(this, editor.getText().toString(),
+        final String snapCode = editor.getText().toString();
+        final String snapPath = filePath;
+        IdeTools.gotoDefinition(this, snapCode,
                 lc[0], lc[1], filePath != null ? filePath : "", json -> {
                     if (isFinishing() || isDestroyed()) return;
+                    // Jedi may answer up to 60s later: if the user
+                    // edited or switched tabs meanwhile, the old
+                    // coordinates (and a local fallback re-reading
+                    // the new cursor) would jump to the wrong place.
+                    if (!java.util.Objects.equals(snapPath, filePath)
+                            || !snapCode.equals(
+                                    editor.getText().toString())) {
+                        Ui.notice(this, "代码已变化，请重新跳转");
+                        return;
+                    }
                     try {
                         JSONObject o = new JSONObject(json);
                         JSONArray arr = o.optBoolean("ok")
@@ -7080,8 +8613,9 @@ public class MainActivity extends Activity {
         if (path == null || path.isEmpty()
                 || (filePath != null
                         && canonicalPath(path).equals(canonicalPath(filePath)))) {
-            gotoLineCol(Math.max(1, line), col + 1, col + 1 + nameLen);
-            Ui.notice(this, name + " 定义在第 " + line + " 行");
+            gotoLineCpCol(Math.max(1, line), col, name);
+            Ui.notice(this, (name == null || name.isEmpty()
+                    ? "定义" : name) + " 在第 " + line + " 行");
             return;
         }
         File f = new File(path);
@@ -7105,8 +8639,23 @@ public class MainActivity extends Activity {
             return;
         }
         openFile(f, true);
-        editor.postDelayed(() -> gotoLineCol(Math.max(1, line),
-                col + 1, col + 1 + nameLen), 150);
+        // Large files open asynchronously and a failed open leaves
+        // the old file current: poll until the target is really
+        // current (max ~3s) instead of jumping in the old file
+        // after a fixed 150ms.
+        final String target = abs;
+        final long deadline = System.currentTimeMillis() + 3000;
+        Runnable[] poll = new Runnable[1];
+        poll[0] = () -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (filePath != null
+                    && canonicalPath(filePath).equals(target)) {
+                gotoLineCpCol(Math.max(1, line), col, name);
+            } else if (System.currentTimeMillis() < deadline) {
+                editor.postDelayed(poll[0], 150);
+            }
+        };
+        editor.postDelayed(poll[0], 150);
     }
 
     // ----- IDE tools menu (tests/git/search/requirements/templates) -----
@@ -7136,8 +8685,13 @@ public class MainActivity extends Activity {
 
             @Override public void onOpenFile(String path, int line,
                                              int col) {
+                onOpenFile(path, line, col, "");
+            }
+
+            @Override public void onOpenFile(String path, int line,
+                                             int col, String name) {
                 openDefinitionTarget(path, line, col,
-                        new File(path).getName());
+                        name == null ? "" : name);
             }
 
             @Override public void onProjectChanged() {
@@ -7271,7 +8825,7 @@ public class MainActivity extends Activity {
     private EditText configInput(LinearLayout parent, String label,
                                  String hint, String initial,
                                  boolean multiline) {
-        TextView t = Ui.text(this, label, 13, Ui.MUTED, true);
+        TextView t = Ui.text(this, label, 13, Ui.TEXT, true);
         LinearLayout.LayoutParams tp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -7622,40 +9176,268 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private String fmQueryLowerCache;
+    private String fmQueryLowerFor;
+
     private boolean fmMatchesQuery(String name) {
-        return treeQuery.isEmpty() || name.toLowerCase(
-                java.util.Locale.ROOT).contains(
-                treeQuery.toLowerCase(java.util.Locale.ROOT));
+        if (treeQuery.isEmpty()) return true;
+        // Lowercase the query once, not once per directory entry.
+        if (!treeQuery.equals(fmQueryLowerFor)) {
+            fmQueryLowerFor = treeQuery;
+            fmQueryLowerCache = treeQuery.toLowerCase(
+                    java.util.Locale.ROOT);
+        }
+        return name.toLowerCase(java.util.Locale.ROOT)
+                .contains(fmQueryLowerCache);
+    }
+
+    // Drawer rows are scanned off the UI thread (listFiles / SAF
+    // query, stat snapshot, sort, meta strings) and built in
+    // batches, mirroring DirectoryActivity; the old list stays
+    // visible until the swap, and a newer render supersedes an
+    // in-flight scan via fmRenderGen.
+    private static final class FmDrawerRow {
+        final File file;
+        final DirectoryActivity.Doc doc;
+        final String name;
+        final String sub;
+        final boolean isDir;
+        final boolean hl;
+        final String key;
+        FmDrawerRow(File file, DirectoryActivity.Doc doc, String name,
+                    String sub, boolean isDir, boolean hl, String key) {
+            this.file = file; this.doc = doc; this.name = name;
+            this.sub = sub; this.isDir = isDir; this.hl = hl;
+            this.key = key;
+        }
     }
 
     private void renderTree() {
         if (treeContainer == null) return;
+        fmPendingRows = null;
+        final int gen = ++fmRenderGen;
         int keepY = fmDesiredScroll >= 0 ? fmDesiredScroll
                 : fmScrollView != null ? fmScrollView.getScrollY() : 0;
         fmDesiredScroll = -1;
+        if (showBookmarks) {
+            fmHighlightRow = null;
+            treeContainer.removeAllViews();
+            renderFmBookmarks();
+            postFmScrollRestore(gen, keepY);
+            return;
+        }
+        final boolean ext = fmExternal;
+        final File scanDir = ext ? null : treeRootDir();
+        final String treeUri = fmExtTreeUri;
+        final String docId = ext ? fmCurrentDocId() : null;
+        final String q = treeQuery;
+        final boolean selMode = fmSelectMode;
+        final String hl = fmHighlight;
+        final String curPath = filePath;
+        final Uri curUri = fileUri;
+        final int trailSize = fmExtTrailIds.size();
+        final boolean wantHl = fmScrollToHighlight;
+        Thread t = new Thread(() -> {
+            List<FmDrawerRow> rows;
+            String upSub;
+            try {
+                if (ext) {
+                    upSub = !selMode && q.isEmpty()
+                            ? (trailSize > 1 ? "返回上一级" : "返回") : null;
+                    rows = scanFmExternal(treeUri, docId, q, hl, curUri, gen);
+                } else {
+                    boolean atRoot = "/storage/emulated/0".equals(
+                            scanDir.getAbsolutePath());
+                    upSub = !selMode && q.isEmpty()
+                            ? (atRoot ? "返回"
+                                    : isProjectsRoot(scanDir)
+                                            || isProjectsAncestor(scanDir)
+                                            ? "返回内部存储" : "返回上一级")
+                            : null;
+                    rows = scanFmInternal(scanDir, q, hl, curPath, gen);
+                }
+            } catch (Exception e) {
+                rows = new ArrayList<>();
+                upSub = null;
+            }
+            if (rows == null) return; // superseded mid-scan
+            final List<FmDrawerRow> result = rows;
+            final String up = upSub;
+            runOnUiThread(() -> {
+                if (gen != fmRenderGen || isFinishing() || isDestroyed()
+                        || treeContainer == null) return;
+                applyFmScan(result, up, q, gen, keepY, wantHl);
+            });
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean fmQueryMatch(String name, String lowerQ) {
+        return lowerQ.isEmpty() || name.toLowerCase(
+                java.util.Locale.ROOT).contains(lowerQ);
+    }
+
+    private List<FmDrawerRow> scanFmInternal(File dir, String q,
+            String hl, String curPath, int gen) {
+        String lowerQ = q.toLowerCase(java.util.Locale.ROOT);
+        File[] kids = dir.listFiles();
+        List<File> sorted = new ArrayList<>();
+        java.util.Map<File, Boolean> dirSnap = new java.util.HashMap<>();
+        if (kids != null) {
+            int seen = 0;
+            for (File k : kids) {
+                if ((++seen & 63) == 0 && gen != fmRenderGen) return null;
+                String n = k.getName();
+                if (n.equals(".git") || n.equals("__pycache__")
+                        || n.equals(".external")) continue;
+                if (!fmQueryMatch(n, lowerQ)) continue;
+                sorted.add(k);
+                dirSnap.put(k, k.isDirectory());
+            }
+        }
+        sorted.sort((a, b) -> {
+            boolean ad = dirSnap.get(a), bd = dirSnap.get(b);
+            if (ad != bd) return ad ? -1 : 1;
+            return a.getName().compareToIgnoreCase(b.getName());
+        });
+        String curCanon = curPath != null ? canonicalPath(curPath) : null;
+        List<FmDrawerRow> rows = new ArrayList<>(sorted.size());
+        int seen = 0;
+        for (File kid : sorted) {
+            if ((++seen & 63) == 0 && gen != fmRenderGen) return null;
+            boolean isDir = dirSnap.get(kid);
+            String key = kid.getAbsolutePath();
+            boolean current = curCanon != null
+                    && canonicalPath(key).equals(curCanon);
+            String[] names = isDir ? kid.list() : null;
+            rows.add(new FmDrawerRow(kid, null, kid.getName(),
+                    DirectoryActivity.fmMeta(kid.lastModified(), isDir,
+                            kid.length(),
+                            names != null ? names.length : -1),
+                    isDir, key.equals(hl) || current, key));
+        }
+        return rows;
+    }
+
+    private List<FmDrawerRow> scanFmExternal(String treeUri, String docId,
+            String q, String hl, Uri curUri, int gen) {
+        String lowerQ = q.toLowerCase(java.util.Locale.ROOT);
+        List<DirectoryActivity.Doc> docs = DirectoryActivity
+                .listChildrenOf(this, Uri.parse(treeUri), docId);
+        docs.sort((a, b) -> {
+            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+            return a.name.compareToIgnoreCase(b.name);
+        });
+        List<FmDrawerRow> rows = new ArrayList<>(docs.size());
+        int seen = 0;
+        for (DirectoryActivity.Doc d : docs) {
+            if ((++seen & 63) == 0 && gen != fmRenderGen) return null;
+            if (d.name.equals(".git") || d.name.equals("__pycache__")) {
+                continue;
+            }
+            if (!fmQueryMatch(d.name, lowerQ)) continue;
+            boolean current = curUri != null && curUri.equals(d.uri);
+            rows.add(new FmDrawerRow(null, d, d.name,
+                    DirectoryActivity.fmMeta(d.lastModified, d.isDir,
+                            d.size, -1),
+                    d.isDir, d.uri.toString().equals(hl) || current,
+                    d.documentId));
+        }
+        return rows;
+    }
+
+    private void applyFmScan(List<FmDrawerRow> rows, String upSub,
+            String q, int gen, int keepY, boolean wantHl) {
+        fmLastRows = rows;
         fmHighlightRow = null;
         treeContainer.removeAllViews();
-        if (showBookmarks) {
-            renderFmBookmarks();
-        } else if (fmExternal) {
-            renderFmExternal();
-        } else {
-            renderFmInternal();
+        if (upSub != null) {
+            addFmRow(DirectoryActivity.fmRow(this, "..", upSub,
+                    true, false, null,
+                    () -> { if (!fmGoUp()) setSidePanel(null); },
+                    null), false);
         }
-        if (fmScrollView != null) {
-            final ScrollView sv = fmScrollView;
-            sv.post(() -> {
-                if (fmScrollToHighlight && fmHighlightRow != null) {
-                    fmScrollToHighlight = false;
-                    sv.scrollTo(0, Math.max(0,
-                            fmHighlightRow.getTop() - Ui.dp(this, 72)));
-                } else {
-                    // Instant restore: no slide, no jump to top.
-                    sv.scrollTo(0, keepY);
+        if (rows.isEmpty()) {
+            treeContainer.addView(Ui.emptyState(this, R.drawable.ic_folder,
+                    q.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
+                            : "当前目录没有匹配「" + q + "」的文件",
+                    q.isEmpty() ? "点右上角菜单新建文件"
+                            : "搜索只查当前目录，不含子文件夹"));
+            postFmScrollRestore(gen, keepY);
+            return;
+        }
+        int first = 48;
+        if (wantHl) {
+            for (int i = 0; i < rows.size(); i++) {
+                if (rows.get(i).hl) {
+                    first = Math.max(first, i + 24);
+                    break;
                 }
-                saveFmScroll();
-            });
+            }
+        } else if (keepY > 0) {
+            first = Math.max(first,
+                    keepY / Math.max(1, Ui.dp(this, 50)) + 24);
         }
+        first = Math.min(first, rows.size());
+        buildFmRows(rows, 0, first);
+        postFmScrollRestore(gen, keepY);
+        if (first < rows.size()) postFmRowBatch(rows, first, gen);
+    }
+
+    private void buildFmRows(List<FmDrawerRow> rows, int from, int to) {
+        for (int i = from; i < to; i++) {
+            FmDrawerRow r = rows.get(i);
+            addFmRow(DirectoryActivity.fmRow(this, r.name, r.sub, r.isDir,
+                    r.hl, fmSelectMode ? fmSelected.contains(r.key) : null,
+                    r.file != null
+                            ? () -> onFmInternalClick(r.file)
+                            : () -> onFmExternalClick(r.doc),
+                    () -> onFmLongPress(r.key), r.file), r.hl, r.key);
+        }
+    }
+
+    private void postFmRowBatch(List<FmDrawerRow> rows, int from, int gen) {
+        fmPendingRows = rows;
+        fmPendingFrom = from;
+        fmPendingGen = gen;
+        treeContainer.post(this::maybeBuildMoreFmRows);
+    }
+
+    /** Windowed drawer rows: build more only near the bottom. */
+    private void maybeBuildMoreFmRows() {
+        if (fmPendingRows == null || fmPendingGen != fmRenderGen
+                || isFinishing() || isDestroyed()
+                || fmScrollView == null || treeContainer == null) return;
+        int viewport = fmScrollView.getHeight();
+        if (viewport <= 0) return;
+        int remaining = treeContainer.getHeight()
+                - (fmScrollView.getScrollY() + viewport);
+        if (remaining > viewport * 2) return;
+        int to = Math.min(fmPendingRows.size(), fmPendingFrom + 32);
+        buildFmRows(fmPendingRows, fmPendingFrom, to);
+        fmPendingFrom = to;
+        if (fmPendingFrom >= fmPendingRows.size()) {
+            fmPendingRows = null;
+        } else {
+            treeContainer.post(this::maybeBuildMoreFmRows);
+        }
+    }
+
+    private void postFmScrollRestore(int gen, int keepY) {
+        if (fmScrollView == null) return;
+        final ScrollView sv = fmScrollView;
+        sv.post(() -> {
+            if (gen != fmRenderGen) return;
+            if (fmScrollToHighlight && fmHighlightRow != null) {
+                fmScrollToHighlight = false;
+                sv.scrollTo(0, Math.max(0,
+                        fmHighlightRow.getTop() - Ui.dp(this, 72)));
+            } else {
+                sv.scrollTo(0, keepY);
+            }
+            saveFmScroll();
+        });
     }
 
     private void addFmRow(View row, boolean highlighted) {
@@ -7665,7 +9447,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Math.max(1, Ui.dp(this, 1) / 2));
-        lp.leftMargin = Ui.dp(this, 52);
+        lp.setMarginStart(Ui.dp(this, 52));
         line.setLayoutParams(lp);
         treeContainer.addView(line);
     }
@@ -7673,108 +9455,6 @@ public class MainActivity extends Activity {
     private void addFmRow(View row, boolean hl, String key) {
         row.setTag(key);
         addFmRow(row, hl);
-    }
-
-    private void renderFmInternal() {
-        File dir = treeRootDir();
-        File[] kids = dir.listFiles();
-        List<File> sorted = new ArrayList<>();
-        if (kids != null) {
-            for (File k : kids) {
-                String n = k.getName();
-                if (n.equals(".git") || n.equals("__pycache__")
-                        || n.equals(".external")) continue;
-                // Search checks the current directory only.
-                if (!fmMatchesQuery(n)) continue;
-                sorted.add(k);
-            }
-        }
-        sorted.sort((a, b) -> {
-            if (a.isDirectory() != b.isDirectory()) {
-                return a.isDirectory() ? -1 : 1;
-            }
-            return a.getName().compareToIgnoreCase(b.getName());
-        });
-        // ".." at the top goes up (projects root -> internal
-        // storage); at the storage root it stays, as 返回.
-        // Same row as the full-screen file manager.
-        if (!fmSelectMode && treeQuery.isEmpty()) {
-            boolean atRoot = "/storage/emulated/0".equals(
-                    dir.getAbsolutePath());
-            addFmRow(DirectoryActivity.fmRow(this, "..",
-                    atRoot ? "返回"
-                            : isProjectsRoot(dir)
-                                    || isProjectsAncestor(dir)
-                                    ? "返回内部存储" : "返回上一级",
-                    true, false, null,
-                    () -> { if (!fmGoUp()) setSidePanel(null); },
-                    null), false);
-        }
-        if (sorted.isEmpty()) {
-            treeContainer.addView(Ui.emptyState(this, R.drawable.ic_folder,
-                    treeQuery.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
-                            : "当前目录没有匹配「" + treeQuery + "」的文件",
-                    treeQuery.isEmpty() ? "点右上角菜单新建文件"
-                            : "搜索只查当前目录，不含子文件夹"));
-            return;
-        }
-        for (File kid : sorted) {
-            boolean isDir = kid.isDirectory();
-            String key = kid.getAbsolutePath();
-            boolean current = filePath != null
-                    && canonicalPath(key).equals(canonicalPath(filePath));
-            boolean hl = key.equals(fmHighlight) || current;
-            String[] names = isDir ? kid.list() : null;
-            addFmRow(DirectoryActivity.fmRow(this, kid.getName(),
-                    DirectoryActivity.fmMeta(kid.lastModified(), isDir,
-                            kid.length(),
-                            names != null ? names.length : -1),
-                    isDir, hl,
-                    fmSelectMode ? fmSelected.contains(key) : null,
-                    () -> onFmInternalClick(kid),
-                    () -> onFmLongPress(key)), hl, key);
-        }
-    }
-
-    private void renderFmExternal() {
-        if (!fmSelectMode && treeQuery.isEmpty()) {
-            addFmRow(DirectoryActivity.fmRow(this, "..",
-                    fmExtTrailIds.size() > 1 ? "返回上一级" : "返回",
-                    true, false, null,
-                    () -> { if (!fmGoUp()) setSidePanel(null); },
-                    null), false);
-        }
-        List<DirectoryActivity.Doc> docs = DirectoryActivity
-                .listChildrenOf(this, Uri.parse(fmExtTreeUri),
-                        fmCurrentDocId());
-        docs.sort((a, b) -> {
-            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-            return a.name.compareToIgnoreCase(b.name);
-        });
-        int shown = 0;
-        for (DirectoryActivity.Doc d : docs) {
-            if (d.name.equals(".git") || d.name.equals("__pycache__")) {
-                continue;
-            }
-            if (!fmMatchesQuery(d.name)) continue;
-            shown++;
-            boolean current = fileUri != null && fileUri.equals(d.uri);
-            boolean hl = d.uri.toString().equals(fmHighlight) || current;
-            addFmRow(DirectoryActivity.fmRow(this, d.name,
-                    DirectoryActivity.fmMeta(d.lastModified, d.isDir,
-                            d.size, -1),
-                    d.isDir, hl,
-                    fmSelectMode ? fmSelected.contains(d.documentId) : null,
-                    () -> onFmExternalClick(d),
-                    () -> onFmLongPress(d.documentId)), hl, d.documentId);
-        }
-        if (shown == 0) {
-            treeContainer.addView(Ui.emptyState(this, R.drawable.ic_folder,
-                    treeQuery.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
-                            : "当前目录没有匹配「" + treeQuery + "」的文件",
-                    treeQuery.isEmpty() ? "点右上角菜单新建文件"
-                            : "搜索只查当前目录，不含子文件夹"));
-        }
     }
 
     private void onFmInternalClick(File kid) {
@@ -7837,8 +9517,10 @@ public class MainActivity extends Activity {
             Ui.notice(this, "这个文件不是文本，编辑器打不开");
             return;
         }
-        if (f.length() > 2L * 1024 * 1024) {
-            Ui.notice(this, "文件太大，无法在编辑器打开");
+        if (f.length() > EDITOR_MAX_BYTES) {
+            Ui.notice(this, "文件太大，无法在编辑器打开："
+                    + f.getName() + "（上限 "
+                    + (EDITOR_MAX_BYTES / 1024 / 1024) + "MB）");
             return;
         }
         setSidePanel(null);
@@ -7884,27 +9566,35 @@ public class MainActivity extends Activity {
     }
 
     private void selectAllFmVisible() {
+        // From the last scan's rows: no second listFiles/SAF
+        // scan, and selection matches exactly what is shown.
         fmSelected.clear();
-        if (fmExternal) {
-            for (DirectoryActivity.Doc d : DirectoryActivity
-                    .listChildrenOf(this, Uri.parse(fmExtTreeUri),
-                            fmCurrentDocId())) {
-                if (fmMatchesQuery(d.name)) fmSelected.add(d.documentId);
-            }
-        } else {
-            File[] kids = treeRootDir().listFiles();
-            if (kids != null) {
-                for (File k : kids) {
-                    if (fmMatchesQuery(k.getName())) {
-                        fmSelected.add(k.getAbsolutePath());
-                    }
-                }
-            }
+        if (fmLastRows != null) {
+            for (FmDrawerRow r : fmLastRows) fmSelected.add(r.key);
         }
         fmSelectMode = !fmSelected.isEmpty();
-        renderTree();
+        refreshFmSelectionInPlace();
         rebuildFmFooter();
         updateFmTitle();
+    }
+
+    /** Update built rows' checkboxes in place; pending rows
+     *  read fmSelected when built. Falls back to a rescan
+     *  render only when leaving select mode (checkboxes must
+     *  disappear) or no scan is cached. */
+    private void refreshFmSelectionInPlace() {
+        if (!fmSelectMode || fmLastRows == null || treeContainer == null) {
+            renderTree();
+            return;
+        }
+        for (int i = 0; i < treeContainer.getChildCount(); i++) {
+            View row = treeContainer.getChildAt(i);
+            Object tag = row.getTag();
+            if (tag instanceof String) {
+                DirectoryActivity.updateFmRowSelection(row,
+                        fmSelected.contains(tag));
+            }
+        }
     }
 
     private List<File> fmSelectedFiles() {
@@ -7918,6 +9608,14 @@ public class MainActivity extends Activity {
 
     private List<DirectoryActivity.Doc> fmSelectedDocs() {
         List<DirectoryActivity.Doc> out = new ArrayList<>();
+        if (fmLastRows != null) {
+            for (FmDrawerRow r : fmLastRows) {
+                if (r.doc != null && fmSelected.contains(r.key)) {
+                    out.add(r.doc);
+                }
+            }
+            return out;
+        }
         for (DirectoryActivity.Doc d : DirectoryActivity.listChildrenOf(
                 this, Uri.parse(fmExtTreeUri), fmCurrentDocId())) {
             if (fmSelected.contains(d.documentId)) out.add(d);
@@ -8131,14 +9829,7 @@ public class MainActivity extends Activity {
                     items.add(new Ui.MenuItem(R.drawable.ic_folder,
                             "在此新建文件夹",
                             () -> promptCreateExternal(d.documentId, true)));
-                    items.add(new Ui.MenuItem(R.drawable.ic_folder_plus, "新建文件夹", () -> {
-            if (fmExternal) {
-                promptCreateExternal(fmCurrentDocId(), true);
-            } else {
-                promptCreateInternal(treeRootDir(), true);
-            }
-        }));
-        items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+        items.add(new Ui.MenuItem(R.drawable.ic_bookmark, "加入书签",
                             () -> {
                                 boolean added =
                                         DirectoryActivity.addExtBookmark(
@@ -8172,9 +9863,9 @@ public class MainActivity extends Activity {
                 refreshFileTree();
                 Ui.notice(this, "已剪切 " + docs.size() + " 项");
             }));
-            items.add(new Ui.MenuItem(R.drawable.ic_package, "压缩",
+            items.add(new Ui.MenuItem(R.drawable.ic_archive, "压缩",
                     this::compressFmSelected));
-            items.add(new Ui.MenuItem(R.drawable.ic_package, "解压",
+            items.add(new Ui.MenuItem(R.drawable.ic_unarchive, "解压",
                     this::unzipFmSelected));
             items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
                     () -> confirmDeleteExternalDocs(docs)));
@@ -8201,7 +9892,7 @@ public class MainActivity extends Activity {
                 items.add(new Ui.MenuItem(R.drawable.ic_folder,
                         "在此新建文件夹",
                         () -> promptCreateInternal(f, true)));
-                items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                items.add(new Ui.MenuItem(R.drawable.ic_bookmark, "加入书签",
                         () -> {
                             String p = f.getAbsolutePath();
                             if (prefs.bookmarks().contains(p)) {
@@ -8237,9 +9928,9 @@ public class MainActivity extends Activity {
             refreshFileTree();
             Ui.notice(this, "已剪切 " + files.size() + " 项");
         }));
-        items.add(new Ui.MenuItem(R.drawable.ic_package, "压缩",
+        items.add(new Ui.MenuItem(R.drawable.ic_archive, "压缩",
                 this::compressFmSelected));
-        items.add(new Ui.MenuItem(R.drawable.ic_package, "解压",
+        items.add(new Ui.MenuItem(R.drawable.ic_unarchive, "解压",
                 this::unzipFmSelected));
         items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
                 () -> confirmDeleteInternalFiles(files)));
@@ -8438,7 +10129,14 @@ public class MainActivity extends Activity {
                 promptCreateInternal(treeRootDir(), false);
             }
         }));
-        items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+        items.add(new Ui.MenuItem(R.drawable.ic_folder_plus, "新建文件夹", () -> {
+            if (fmExternal) {
+                promptCreateExternal(fmCurrentDocId(), true);
+            } else {
+                promptCreateInternal(treeRootDir(), true);
+            }
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_bookmark, "加入书签",
                 this::addFmCurrentBookmark));
         Ui.showMenu(this, anchor, null, items, false);
     }
@@ -8520,7 +10218,7 @@ public class MainActivity extends Activity {
                     () -> enterFmInternal(download)));
         }
         File projects = new File(getFilesDir(), "projects");
-        items.add(new Ui.MenuItem(R.drawable.ic_layers, "项目目录",
+        items.add(new Ui.MenuItem(R.drawable.ic_folder, "项目目录",
                 "App 私有目录", () -> {
                     if (!projects.exists()) projects.mkdirs();
                     enterFmInternal(projects);
@@ -8733,6 +10431,7 @@ public class MainActivity extends Activity {
         captureActiveTab();
         for (Tab t : tabs) {
             if (t.filePath != null && pathUnder(t.filePath, deletedPath)) {
+                materializeTab(t);
                 t.filePath = null;
                 t.savedContent = "";
             }
@@ -8862,6 +10561,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean deleteRecursive(File f) {
+        if (Io.isSymlink(f)) return f.delete();
         boolean ok = true;
         if (f.isDirectory()) {
             File[] kids = f.listFiles();
@@ -9179,15 +10879,20 @@ public class MainActivity extends Activity {
                     if (prefs.autoSave() && t.filePath != null) {
                         Io.write(new File(t.filePath), t.content);
                         t.savedContent = t.content;
-                        draftFileFor(t).delete();
+                        syncDraftWrite(draftFileFor(t), null);
                     } else {
                         // Untitled tabs too: their only copy used to be
                         // a cache snapshot the system may reclaim.
-                        Io.write(draftFileFor(t), t.content);
+                        syncDraftWrite(draftFileFor(t), t.content);
                     }
+                } else {
+                    // Clean tab: delete any stale draft now (and
+                    // invalidate queued async writes) so undone
+                    // edits cannot resurrect after process death.
+                    syncDraftWrite(draftFileFor(t), null);
                 }
             }
-            persistTabs();
+            persistTabsSync();
         } catch (Exception ignored) {
         }
     }
@@ -9229,8 +10934,13 @@ public class MainActivity extends Activity {
         if (dirty.isEmpty() && orphans.isEmpty()) return;
         StringBuilder msg = new StringBuilder(
                 "上次没有正常退出，未保存内容已自动保存为草稿。\n");
+        java.util.Map<String, Integer> seenLabels = new java.util.HashMap<>();
         for (Tab t : dirty) {
-            msg.append("\n· ").append(t.displayName).append("（未保存修改）");
+            String label = tabLabel(t);
+            int nth = seenLabels.getOrDefault(label, 0) + 1;
+            seenLabels.put(label, nth);
+            if (nth > 1) label = label + "（第 " + nth + " 个）";
+            msg.append("\n· ").append(label).append("（未保存修改）");
         }
         if (!orphans.isEmpty()) {
             msg.append("\n· ").append(orphans.size())
@@ -9247,7 +10957,7 @@ public class MainActivity extends Activity {
                             for (File f : orphans) {
                                 if (opened >= 5) break;
                                 try {
-                                    String content = Io.read(f);
+                                    String content = readDraftText(f);
                                     if (content.trim().isEmpty()) continue;
                                     opened++;
                                     newUntitled(content, opened == 1
@@ -9292,7 +11002,7 @@ public class MainActivity extends Activity {
             if (!fmGoUp()) setSidePanel(null);
             return;
         }
-        if (drawerOpen) {
+        if (drawerOpen && !wideRail) {
             setDrawer(false);
             return;
         }
@@ -9310,13 +11020,15 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         ideResumed = false;
-        if (!leavingToAi) writeAiContext();
+        if (!leavingToAi) writeAiContextAsync();
         // Flush drafts + open tabs immediately so a kill does not lose work.
         flushDraftsNow();
     }
 
     @Override
     protected void onDestroy() {
+        if (analysisTask != null) ui.removeCallbacks(analysisTask);
+        analysisExec.shutdownNow();
         getSharedPreferences("yupy_ide", MODE_PRIVATE).edit()
                 .putBoolean("clean_exit", true).commit();
         super.onDestroy();
@@ -9338,7 +11050,7 @@ public class MainActivity extends Activity {
         int width = Math.min(Ui.dp(this, 300),
                 (int) (getResources().getDisplayMetrics().widthPixels * 0.8f));
         filePanel = Ui.col(this);
-        filePanel.setBackgroundColor(Ui.CARD);
+        filePanel.setBackgroundColor(Ui.panelColor());
         filePanel.setVisibility(View.GONE);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 width, ViewGroup.LayoutParams.MATCH_PARENT);
@@ -9412,6 +11124,7 @@ public class MainActivity extends Activity {
 
     private File treeRootOverride;
     private String treeQuery = "";
+    private Runnable fmSearchTask;
     private boolean showBookmarks;
     private boolean fmInitialized;
     private boolean fmExternal;
@@ -9449,7 +11162,7 @@ public class MainActivity extends Activity {
         }
         filePanel.removeAllViews();
         LinearLayout head = Ui.col(this);
-        head.setPadding(Ui.dp(this, 8), Ui.dp(this, 10),
+        head.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 10),
                 Ui.dp(this, 4), Ui.dp(this, 2));
         LinearLayout titleRow = Ui.row(this);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -9500,8 +11213,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams pp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        pp.leftMargin = Ui.dp(this, 6);
-        pp.rightMargin = Ui.dp(this, 6);
+        pp.setMarginStart(Ui.dp(this, 6));
+        pp.setMarginEnd(Ui.dp(this, 6));
         pp.topMargin = Ui.dp(this, 4);
         pp.bottomMargin = Ui.dp(this, 8);
         head.addView(pathView, pp);
@@ -9509,6 +11222,8 @@ public class MainActivity extends Activity {
         filePanel.addView(Ui.divider(this));
 
         fmScrollView = new ScrollView(this);
+        fmScrollView.setOnScrollChangeListener(
+                (v, x, y, ox, oy) -> maybeBuildMoreFmRows());
         fmScrollView.setVerticalScrollBarEnabled(false);
         fmScrollView.setFillViewport(true);
         fmScrollViewKey = fmDirKey();
@@ -9546,7 +11261,7 @@ public class MainActivity extends Activity {
         if (pendingSaveAs) {
             LinearLayout saveBar = Ui.row(this);
             saveBar.setGravity(Gravity.CENTER_VERTICAL);
-            saveBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 4));
+            saveBar.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 4));
             TextView saveHere = Ui.text(this, "另存到此文件夹", 13, Ui.BLUE_DARK, true);
             saveHere.setGravity(Gravity.CENTER);
             saveHere.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
@@ -9567,7 +11282,7 @@ public class MainActivity extends Activity {
         }
         LinearLayout footer = Ui.row(this);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+        footer.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 6), Ui.dp(this, 10));
         EditText search = new EditText(this);
         search.setHint("搜索当前目录");
@@ -9586,12 +11301,18 @@ public class MainActivity extends Activity {
             @Override public void onTextChanged(CharSequence s,
                     int a, int b, int c) {}
             @Override public void afterTextChanged(Editable s) {
+                // Debounce: every keystroke used to rescan and
+                // rebuild the whole drawer list synchronously.
                 String next = s.toString().trim();
-                if (!next.equals(treeQuery)) {
-                    treeQuery = next;
-                    fmDesiredScroll = 0;
-                    renderTree();
-                }
+                ui.removeCallbacks(fmSearchTask);
+                fmSearchTask = () -> {
+                    if (!next.equals(treeQuery)) {
+                        treeQuery = next;
+                        fmDesiredScroll = 0;
+                        renderTree();
+                    }
+                };
+                ui.postDelayed(fmSearchTask, 150);
             }
         });
         footer.addView(search, Ui.lp(0,
@@ -9606,7 +11327,7 @@ public class MainActivity extends Activity {
             });
             footer.addView(paste);
         }
-        ImageView star = Ui.iconBtn(this, R.drawable.ic_star, "书签菜单");
+        ImageView star = Ui.iconBtn(this, R.drawable.ic_bookmark, "书签菜单");
         star.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         star.setColorFilter(showBookmarks ? Ui.BLUE : Ui.MUTED);
         star.setOnClickListener(this::fmBookmarkMenu);
@@ -9615,52 +11336,92 @@ public class MainActivity extends Activity {
     }
 
     private View fmSelectionBar() {
-        LinearLayout bar = Ui.row(this);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(Ui.dp(this, 10), Ui.dp(this, 6),
-                Ui.dp(this, 4), Ui.dp(this, 8));
         TextView count = Ui.text(this, fmSelected.size() + " 项", 12.5f,
                 Ui.TEXT, true);
         count.setSingleLine(true);
-        bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(fmSelIcon(R.drawable.ic_select_all, "全选", this::selectAllFmVisible));
-        bar.addView(fmSelIcon(R.drawable.ic_invert, "反选", this::invertFmVisible));
-        bar.addView(fmSelIcon(R.drawable.ic_archive, "压缩", this::compressFmSelected));
-        bar.addView(fmSelIcon(R.drawable.ic_unarchive, "解压", this::unzipFmSelected));
-        bar.addView(fmSelIcon(R.drawable.ic_dots, "更多", () -> fmSelectionMoreMenu(bar)));
-        bar.addView(fmSelIcon(R.drawable.ic_close, "取消", () -> {
-            clearFmSelection();
-            refreshFileTree();
-        }));
-        return bar;
+        View[] icons = {
+            fmSelIcon(R.drawable.ic_select_all, "全选", this::selectAllFmVisible),
+            fmSelIcon(R.drawable.ic_invert, "反选", this::invertFmVisible),
+            fmSelIcon(R.drawable.ic_archive, "压缩", this::compressFmSelected),
+            fmSelIcon(R.drawable.ic_unarchive, "解压", this::unzipFmSelected),
+            fmSelIconView(R.drawable.ic_dots, "更多", this::fmSelectionMoreMenu),
+            fmSelIcon(R.drawable.ic_close, "取消", () -> {
+                clearFmSelection();
+                refreshFileTree();
+            }),
+        };
+        if (!Ui.isNarrow(this)) {
+            LinearLayout bar = Ui.row(this);
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.setPaddingRelative(Ui.dp(this, 10), Ui.dp(this, 6),
+                    Ui.dp(this, 4), Ui.dp(this, 18));
+            count.setMinWidth(Ui.dp(this, 44));
+            bar.addView(count, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            for (View v : icons) bar.addView(v);
+            return bar;
+        }
+        // Narrow drawer (~256dp at 320dp screen): six columns in
+        // one row gave ~33dp touch targets. Two rows of three
+        // keep every target >=44dp wide.
+        LinearLayout box = Ui.col(this);
+        box.setPaddingRelative(Ui.dp(this, 10), Ui.dp(this, 6),
+                Ui.dp(this, 4), Ui.dp(this, 18));
+        LinearLayout row1 = Ui.row(this);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        row1.addView(count, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        for (int i = 0; i < 3; i++) row1.addView(icons[i]);
+        box.addView(row1);
+        LinearLayout row2 = Ui.row(this);
+        for (int i = 3; i < 6; i++) row2.addView(icons[i]);
+        box.addView(row2);
+        return box;
     }
 
-    private ImageView fmSelIcon(int icon, String desc, Runnable action) {
+    private View fmSelIconView(int icon, String desc,
+                               java.util.function.Consumer<View> action) {
+        View[] ref = new View[1];
+        View v = fmSelIcon(icon, desc, () -> action.accept(ref[0]));
+        ref[0] = v;
+        return v;
+    }
+
+    private View fmSelIcon(int icon, String desc, Runnable action) {
+        // Icon + small label: bare icons were unreadable (Yue).
+        LinearLayout col = Ui.col(this);
+        col.setGravity(Gravity.CENTER);
+        // Weight-shared width: six fixed 44dp columns plus the
+        // count overflowed the 300dp drawer and clipped "50 项".
+        col.setLayoutParams(Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        col.setMinimumHeight(Ui.dp(this, 48));
+        col.setContentDescription(desc);
         ImageView b = Ui.iconBtn(this, icon, desc);
-        b.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
-        b.setOnClickListener(v -> action.run());
-        return b;
+        // iconBtn pads 11dp for 44dp targets; at 24dp that
+        // squeezes the glyph to nothing (Yue screenshot).
+        int ip = Ui.dp(this, 2);
+        b.setPadding(ip, ip, ip, ip);
+        b.setLayoutParams(Ui.lp(Ui.dp(this, 24), Ui.dp(this, 24)));
+        col.addView(b);
+        TextView label = Ui.text(this, desc, 11, Ui.MUTED, false);
+        label.setGravity(Gravity.CENTER);
+        col.addView(label);
+        col.setClickable(true);
+        Ui.addRipple(col, 8);
+        Ui.pressable(col);
+        col.setOnClickListener(v -> action.run());
+        return col;
     }
 
     private void invertFmVisible() {
-        java.util.Set<String> visible = new java.util.LinkedHashSet<>();
-        if (fmExternal) {
-            for (DirectoryActivity.Doc doc : DirectoryActivity
-                    .listChildrenOf(this, Uri.parse(fmExtTreeUri),
-                            fmCurrentDocId())) {
-                if (fmMatchesQuery(doc.name)) visible.add(doc.documentId);
+        if (fmLastRows != null) {
+            for (FmDrawerRow r : fmLastRows) {
+                if (!fmSelected.remove(r.key)) fmSelected.add(r.key);
             }
-        } else {
-            File[] kids = treeRootDir().listFiles();
-            if (kids != null) for (File k : kids) {
-                if (fmMatchesQuery(k.getName())) visible.add(k.getAbsolutePath());
-            }
-        }
-        for (String k : visible) {
-            if (!fmSelected.remove(k)) fmSelected.add(k);
         }
         fmSelectMode = !fmSelected.isEmpty();
-        renderTree();
+        refreshFmSelectionInPlace();
         rebuildFmFooter();
         updateFmTitle();
     }

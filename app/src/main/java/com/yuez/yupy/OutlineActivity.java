@@ -17,6 +17,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -47,6 +48,8 @@ public class OutlineActivity extends Activity {
         int indent;
         boolean collapsed;
         final List<Node> children = new ArrayList<>();
+        final List<String> labelLines = new ArrayList<>();
+        final List<String> subLines = new ArrayList<>();
         float x, y, w, h;
         Node(String label, String kind, int line, int indent) {
             this.label = label; this.kind = kind;
@@ -60,6 +63,11 @@ public class OutlineActivity extends Activity {
     private int counts;
     private int totalLines;
     private String filter = "全部";
+    private String searchQuery = "";
+    private String[] codeLines = new String[0];
+    private LinearLayout previewBar;
+    private TextView previewText;
+    private Node previewNode;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -67,12 +75,34 @@ public class OutlineActivity extends Activity {
         Ui.applyTheme(this);
         String name = getIntent().getStringExtra("name");
         if (name == null || name.isEmpty()) name = "代码大纲";
-        String code = "";
+        final String title = name;
         String path = getIntent().getStringExtra("codePath");
-        try {
-            if (path != null) code = Io.read(new File(path));
-        } catch (Exception ignored) {}
-        root = buildTree(name, code);
+        // Read + parse off the UI thread; large files froze the
+        // page on open. Placeholder first, real page on ready.
+        LinearLayout loading = Ui.col(this);
+        loading.setBackgroundColor(Ui.BG);
+        loading.addView(Ui.topBar(this, "代码大纲", name, true));
+        TextView wait = Ui.text(this, "正在分析…", 14, Ui.MUTED, false);
+        wait.setGravity(Gravity.CENTER);
+        loading.addView(wait, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        setContentView(loading);
+        new Thread(() -> {
+            String code = "";
+            try {
+                File f = path == null ? null : new File(path);
+                if (f != null && f.length() <= 4L * 1024 * 1024) {
+                    code = Io.read(f);
+                }
+            } catch (Exception ignored) {}
+            root = buildTree(title, code == null ? "" : code);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) buildPage(title);
+            });
+        }, "outline").start();
+    }
+
+    private void buildPage(String name) {
 
         LinearLayout page = Ui.col(this);
         page.setBackgroundColor(Ui.BG);
@@ -107,8 +137,7 @@ public class OutlineActivity extends Activity {
             stats.append(" · ").append(c.label).append(' ')
                     .append(c.children.size());
         TextView statsView = Ui.text(this, stats.toString(), 12, Ui.MUTED, false);
-        statsView.setSingleLine(true);
-        statsView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statsView.setMaxLines(2);
         legendBox.addView(statsView);
         page.addView(legendBox);
 
@@ -137,16 +166,34 @@ public class OutlineActivity extends Activity {
         }
         chipScroll.addView(chipRow);
         page.addView(chipScroll);
+        EditText search = new EditText(this);
+        search.setHint("搜索节点（名称 / 说明）");
+        search.setSingleLine(true);
+        search.setTextSize(14);
+        search.setTextColor(Ui.TEXT);
+        search.setHintTextColor(Ui.FAINT);
+        search.setBackground(Ui.bg(Ui.TRACK, 10, this));
+        search.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                Ui.dp(this, 14), Ui.dp(this, 8));
+        LinearLayout.LayoutParams searchP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchP.setMargins(Ui.dp(this, 16), Ui.dp(this, 2),
+                Ui.dp(this, 16), Ui.dp(this, 8));
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                searchQuery = e.toString().trim();
+                applyFilter();
+            }
+        });
+        page.addView(search, searchP);
         page.addView(Ui.divider(this));
 
         FrameLayout host = new FrameLayout(this);
         map = new MindMapView(this, root, node -> {
-            if (node.line > 0) {
-                Intent data = new Intent();
-                data.putExtra("line", node.line);
-                setResult(RESULT_OK, data);
-                finish();
-            }
+            if (node.line > 0) showPreview(node);
         });
         host.addView(map, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -161,16 +208,88 @@ public class OutlineActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT));
         }
         page.addView(host, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        previewBar = Ui.row(this);
+        previewBar.setBackgroundColor(Ui.panelColor());
+        previewBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 8), Ui.dp(this, 8));
+        previewText = Ui.text(this, "", 12, Ui.MUTED, false);
+        previewText.setMaxLines(3);
+        previewBar.addView(previewText,
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView jump = Ui.textBtn(this, "跳转", "跳到该行");
+        jump.setOnClickListener(v -> {
+            if (previewNode != null && previewNode.line > 0) {
+                Intent data = new Intent();
+                data.putExtra("line", previewNode.line);
+                setResult(RESULT_OK, data);
+                finish();
+            }
+        });
+        previewBar.addView(jump);
+        TextView closePreview = Ui.textBtn(this, "关闭", "关闭预览");
+        closePreview.setOnClickListener(v ->
+                previewBar.setVisibility(View.GONE));
+        previewBar.addView(closePreview);
+        previewBar.setVisibility(View.GONE);
+        page.addView(previewBar);
         Ui.safeBottom(page);
         setContentView(page);
         Ui.enterChildren(page, 4);
     }
 
+    private void showPreview(Node node) {
+        previewNode = node;
+        String snippet = "";
+        if (node.line >= 1 && node.line <= codeLines.length) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = node.line - 1;
+                    i < Math.min(codeLines.length, node.line + 2); i++) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(codeLines[i].trim());
+            }
+            snippet = sb.toString();
+        }
+        previewText.setText(node.label + " · 第 " + node.line + " 行"
+                + (snippet.isEmpty() ? "" : "\n" + snippet));
+        previewBar.setVisibility(View.VISIBLE);
+    }
+
+    private Node filterClone(Node n, String q) {
+        Node copy = new Node(n.label, n.kind, n.line, n.indent);
+        copy.sub = n.sub;
+        copy.collapsed = n.collapsed;
+        boolean selfMatch = q.isEmpty()
+                || n.label.toLowerCase().contains(q)
+                || n.sub.toLowerCase().contains(q);
+        for (Node c : n.children) {
+            Node cc = filterClone(c, q);
+            if (cc != null) copy.children.add(cc);
+        }
+        if (selfMatch || !copy.children.isEmpty()) {
+            if (selfMatch && !q.isEmpty() && n.children.isEmpty()) return copy;
+            if (selfMatch && q.isEmpty()) {
+                copy.children.clear();
+                copy.children.addAll(n.children);
+            }
+            return copy;
+        }
+        return null;
+    }
+
     private void applyFilter() {
         root.children.clear();
-        for (Node c : categories)
-            if ("全部".equals(filter) || c.label.equals(filter))
+        String q = searchQuery.toLowerCase();
+        for (Node c : categories) {
+            if (!"全部".equals(filter) && !c.label.equals(filter)) continue;
+            if (q.isEmpty()) {
                 root.children.add(c);
+            } else {
+                Node clone = filterClone(c, q);
+                if (clone != null && !clone.children.isEmpty()) {
+                    root.children.add(clone);
+                }
+            }
+        }
         map.relayout(true);
         map.fit(true);
     }
@@ -258,6 +377,7 @@ public class OutlineActivity extends Activity {
             masked = code;
         }
         String[] rawLines = code.split("\n", -1);
+        codeLines = rawLines;
         totalLines = code.isEmpty() ? 0 : rawLines.length;
         List<Logical> lines = logicalLines(masked.split("\n", -1));
         List<Node> stack = new ArrayList<>();
@@ -331,7 +451,7 @@ public class OutlineActivity extends Activity {
             // Entry / main flow at top level.
             if (indent == 0 && (trimmed.startsWith("if __name__")
                     || trimmed.startsWith("if __name__ =="))) {
-                entry.children.add(new Node("if __name__ == \"__main__\"",
+                entry.children.add(new Node("主入口 · if __name__ == \"__main__\"",
                         "entry", ll.startLine, 0));
                 stack.clear();
                 counts++;
@@ -341,7 +461,11 @@ public class OutlineActivity extends Activity {
                     || trimmed.startsWith("while ")
                     || trimmed.startsWith("try:")
                     || trimmed.startsWith("with "))) {
-                entry.children.add(new Node(shorten(trimmed, 40),
+                String kindLabel = trimmed.startsWith("for ")
+                        || trimmed.startsWith("while ") ? "循环 · "
+                        : trimmed.startsWith("try:") ? "异常处理 · "
+                        : "上下文 · ";
+                entry.children.add(new Node(kindLabel + shorten(trimmed, 40),
                         "entry", ll.startLine, 0));
                 stack.clear();
                 counts++;
@@ -389,7 +513,7 @@ public class OutlineActivity extends Activity {
                 // Bare top-level call = script entry action.
                 if (trimmed.matches("[\\p{L}_][\\w.]*(\\(.*\\))")
                         && !trimmed.startsWith("print(")) {
-                    entry.children.add(new Node(shorten(trimmed, 40),
+                    entry.children.add(new Node("调用 · " + shorten(trimmed.replace('§', '…'), 40),
                             "entry", ll.startLine, 0));
                     counts++;
                 }
@@ -409,13 +533,52 @@ public class OutlineActivity extends Activity {
                 counts++;
             }
         }
-        for (Node c : new Node[]{imports, vars, classes, funcs, entry, todos}) {
+        // Call relations: defined functions/classes and where
+        // they are called (count + first call site, tap jumps).
+        Node calls = new Node("调用", "category", 0, -1);
+        java.util.Map<String, int[]> callStats = new java.util.LinkedHashMap<>();
+        java.util.Set<String> definedNames = new java.util.HashSet<>();
+        collectDefined(classes, definedNames);
+        collectDefined(funcs, definedNames);
+        Pattern callPat = Pattern.compile(
+                "([\\p{L}_][\\p{L}\\p{N}_]*)\\s*\\(");
+        for (Logical ll : lines) {
+            String t = ll.masked.trim();
+            if (t.startsWith("def ") || t.startsWith("async def")
+                    || t.startsWith("class ")) continue;
+            Matcher cm2 = callPat.matcher(ll.masked);
+            while (cm2.find()) {
+                String nm = cm2.group(1);
+                if (!definedNames.contains(nm)) continue;
+                int[] st = callStats.computeIfAbsent(nm,
+                        k -> new int[]{0, ll.startLine});
+                st[0]++;
+            }
+        }
+        for (java.util.Map.Entry<String, int[]> e : callStats.entrySet()) {
+            Node n = new Node(e.getKey() + "()", "call", e.getValue()[1], 0);
+            n.sub = "被调用 " + e.getValue()[0] + " 次 · 首次第 "
+                    + e.getValue()[1] + " 行";
+            calls.children.add(n);
+            counts++;
+        }
+        for (Node c : new Node[]{imports, vars, classes, funcs, entry, calls, todos}) {
             if (!c.children.isEmpty()) {
                 categories.add(c);
                 rootNode.children.add(c);
             }
         }
         return rootNode;
+    }
+
+    private static void collectDefined(Node n, java.util.Set<String> out) {
+        if ("class".equals(n.kind)) out.add(n.label);
+        if ("def".equals(n.kind)) {
+            String label = n.label.replaceFirst("^async ", "");
+            int paren = label.indexOf('(');
+            out.add(paren > 0 ? label.substring(0, paren) : label);
+        }
+        for (Node c : n.children) collectDefined(c, out);
     }
 
     private static boolean isKeyword(String w) {
@@ -559,30 +722,53 @@ public class OutlineActivity extends Activity {
                 for (Node c : n.children) columnWidths(c, depth + 1, colW);
         }
 
+        private List<String> wrap(String text, Paint paint, float maxWdp) {
+            List<String> out = new ArrayList<>();
+            String rest = text;
+            float maxW = dp(maxWdp);
+            while (!rest.isEmpty() && out.size() < 3) {
+                int count = paint.breakText(rest, true, maxW, null);
+                if (count <= 0) count = 1;
+                if (count >= rest.length()) { out.add(rest); break; }
+                int cut = count;
+                int space = rest.lastIndexOf(' ', count);
+                if (space > count / 2) cut = space;
+                out.add(rest.substring(0, cut).trim());
+                rest = rest.substring(cut).trim();
+            }
+            if (!rest.isEmpty() && out.size() == 3) {
+                out.set(2, ellipsize(out.get(2) + rest, paint, maxW));
+            }
+            if (out.isEmpty()) out.add("");
+            return out;
+        }
+
         private void measure(Node n) {
             boolean rootNode = "root".equals(n.kind);
             boolean category = "category".equals(n.kind);
             textPaint.setTextSize(dp(rootNode ? 16 : category ? 14 : 13.5f));
             textPaint.setTypeface(rootNode || category || "class".equals(n.kind)
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            float labelW = textPaint.measureText(n.label) / density;
             subPaint.setTextSize(dp(10.5f));
-            float subW = n.sub.isEmpty() ? 0
-                    : subPaint.measureText(n.sub) / density;
-            float lineW = 0;
-            if (n.line > 0)
-                lineW = subPaint.measureText("第 " + n.line + " 行") / density + 10;
             float knobW = (!n.children.isEmpty() && !rootNode) ? 30 : 0;
-            // Line number shares the sub row only; reserving it on
-            // the label row too truncated long signatures early.
-            float content = Math.max(labelW,
-                    subW + (n.sub.isEmpty() ? lineW : lineW));
-            float need = Math.max(labelW + knobW,
-                    (n.sub.isEmpty() ? labelW + lineW : subW + lineW)
-                            + knobW);
-            n.w = Math.min(360, Math.max(rootNode ? 110 : 76,
-                    Math.max(content, need) + 26));
-            n.h = rootNode ? 46 : n.sub.isEmpty() ? 38 : 52;
+            float lineW = n.line > 0
+                    ? subPaint.measureText("第 " + n.line + " 行") / density + 10
+                    : 0;
+            float maxText = 272;
+            n.labelLines.clear();
+            n.labelLines.addAll(wrap(n.label, textPaint, maxText));
+            n.subLines.clear();
+            if (!n.sub.isEmpty()) n.subLines.addAll(wrap(n.sub, subPaint, maxText));
+            float widest = 0;
+            for (String l : n.labelLines)
+                widest = Math.max(widest, textPaint.measureText(l) / density);
+            for (String l : n.subLines)
+                widest = Math.max(widest, subPaint.measureText(l) / density);
+            n.w = Math.min(340, Math.max(rootNode ? 110 : 76,
+                    widest + 26 + knobW + (n.subLines.isEmpty() ? lineW : 0)));
+            float labelH = n.labelLines.size() * 19;
+            float subH = n.subLines.size() * 15;
+            n.h = Math.max(rootNode ? 46 : 38, labelH + subH + 16);
             if (!n.collapsed)
                 for (Node c : n.children) measure(c);
         }
@@ -613,14 +799,14 @@ public class OutlineActivity extends Activity {
             float all = Math.min(sx, sy);
             if (all >= 0.55f) {
                 scale = Math.min(1.15f, all);
-                tx = dp(16);
+                tx = dp(20);
                 ty = Math.max(dp(16), (getHeight() - dp(contentH) * scale) / 2);
             } else {
                 // Long map: start readable, centred on the root,
                 // instead of shrinking everything to unreadable.
                 // 「适配」 still shows the whole map.
                 scale = 0.62f;
-                tx = dp(16);
+                tx = dp(20);
                 ty = getHeight() / 2f - dp(root.y) * scale;
             }
             fitted = true;
@@ -632,7 +818,7 @@ public class OutlineActivity extends Activity {
             float sx = (getWidth() - dp(32)) / dp(contentW);
             float sy = (getHeight() - dp(32)) / dp(Math.max(contentH, 1));
             scale = Math.max(0.18f, Math.min(1.15f, Math.min(sx, sy)));
-            tx = dp(16);
+            tx = dp(20);
             ty = Math.max(dp(16), (getHeight() - dp(contentH) * scale) / 2);
             fitted = true;
             invalidate();
@@ -692,6 +878,7 @@ public class OutlineActivity extends Activity {
 
         private float downX, downY;
         private long downAt;
+        @Override public boolean performClick() { return super.performClick(); }
         @Override public boolean onTouchEvent(MotionEvent e) {
             scaler.onTouchEvent(e);
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -702,6 +889,7 @@ public class OutlineActivity extends Activity {
             if (e.getActionMasked() == MotionEvent.ACTION_UP
                     && e.getEventTime() - downAt < 350
                     && Math.hypot(e.getX() - downX, e.getY() - downY) < dp(12)) {
+                performClick();
                 handleTap(e.getX(), e.getY());
             }
             return true;
@@ -726,6 +914,7 @@ public class OutlineActivity extends Activity {
                 case "var": return Ui.YELLOW;
                 case "entry": return Ui.RED;
                 case "todo": return Ui.RED;
+                case "call": return Ui.BLUE;
                 case "category": return Ui.MUTED;
                 default: return Ui.TEXT;
             }
@@ -765,8 +954,8 @@ public class OutlineActivity extends Activity {
                     curvePath.moveTo(x1, y1);
                     curvePath.cubicTo(x1 + bend, y1, x2 - bend, y2, x2, y2);
                     curve.setColor(accent(c));
-                    curve.setAlpha("category".equals(c.kind) ? 90 : 150);
-                    curve.setStrokeWidth(dp("category".equals(c.kind) ? 1.4f : 2f));
+                    curve.setAlpha("category".equals(c.kind) ? 170 : 220);
+                    curve.setStrokeWidth(dp("category".equals(c.kind) ? 2f : 2.4f));
                     canvas.drawPath(curvePath, curve);
                 }
                 drawCurves(canvas, c, vx0, vy0, vx1, vy1);
@@ -827,23 +1016,24 @@ public class OutlineActivity extends Activity {
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             textPaint.setColor(rootNode
                     ? (Ui.dark ? 0xFF171815 : 0xFFF7F7F5) : Ui.TEXT);
-            float labelBase = n.sub.isEmpty()
-                    ? dp(n.y) - (textPaint.descent() + textPaint.ascent()) / 2
-                    : dp(n.y) - dp(4);
-            canvas.drawText(ellipsize(n.label, textPaint, maxLabelW),
-                    textX, labelBase, textPaint);
-            if (!n.sub.isEmpty()) {
+            float cursorY = top + dp(14)
+                    - (textPaint.ascent() + textPaint.descent()) / 2;
+            for (String line : n.labelLines) {
+                canvas.drawText(line, textX, cursorY, textPaint);
+                cursorY += dp(19);
+            }
+            if (!n.subLines.isEmpty()) {
                 subPaint.setColor(Ui.MUTED);
-                canvas.drawText(ellipsize(n.sub, subPaint, maxSubW),
-                        textX, dp(n.y) + dp(14), subPaint);
+                cursorY += dp(1);
+                for (String line : n.subLines) {
+                    canvas.drawText(line, textX, cursorY, subPaint);
+                    cursorY += dp(15);
+                }
             }
             if (!lineText.isEmpty()) {
                 subPaint.setColor(Ui.FAINT);
                 float sw = subPaint.measureText(lineText);
-                float subBase = n.sub.isEmpty()
-                        ? dp(n.y)
-                        - (subPaint.descent() + subPaint.ascent()) / 2
-                        : dp(n.y) + dp(14);
+                float subBase = bottom - dp(8);
                 float lineRight = right - dp(12) - (hasKnob ? dp(30) : 0);
                 canvas.drawText(lineText, lineRight - sw, subBase, subPaint);
             }
@@ -873,5 +1063,10 @@ public class OutlineActivity extends Activity {
                 t = t.substring(0, t.length() - 1);
             return t + "…";
         }
+    }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Ui.recreateIfThemeStale(this);
     }
 }

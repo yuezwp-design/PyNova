@@ -53,7 +53,7 @@ import java.util.regex.Pattern;
  * Permissions mirror BuiltinTools.gate: readonly refuses every
  * write / execute / install, ask confirms once through the
  * ActionConfirmer, full runs straight through. Read-only tools
- * (run_lint, check_import, pip_probe, read_clipboard, show_image,
+ * (run_lint, pip_probe, read_clipboard, show_image,
  * get_runtime_info, get_permission_level, get_audit_log and
  * export_requirements without save) never gate. A few tools are
  * deliberately gate-light: repl_send / repl_close / poll_process /
@@ -72,10 +72,10 @@ public final class ExtraRunTools {
 
     private ExtraRunTools() {}
 
-    private static final int MAX_OUTPUT = 12000;
+    private static final int MAX_OUTPUT = 30000;
     private static final int MAX_CODE_CHARS = 200000;
     private static final int DEFAULT_TIMEOUT = 30;
-    private static final int MAX_TIMEOUT = 120;
+    private static final int MAX_TIMEOUT = 600;
     private static final long MAX_IMAGE_BYTES = 4L * 1024 * 1024;
 
     /** Display catalogue: {name, chinese label, description}. */
@@ -89,7 +89,7 @@ public final class ExtraRunTools {
             {"poll_process", "查看长任务输出", "按偏移取长任务新输出与状态"},
             {"kill_process", "终止长任务", "杀掉 start_process 的会话"},
             {"write_stdin", "交互输入", "给 start_process 会话写 stdin（可关闭）"},
-            {"check_import", "检查能否导入", "真 import 一个模块，看版本/路径/是否纯 Python（只读）"},
+            {"check_import", "检查能否导入", "真 import 一个模块，看版本/路径/是否纯 Python（会执行模块顶层代码）"},
             {"pip_probe", "装包预检", "查候选版本、纯 wheel 与依赖可装性（只读）"},
             {"pip_install_log", "安装包并看日志", "pip 安装并返回完整安装日志"},
             {"pip_install_requirements", "按 requirements 装包", "逐行安装 requirements.txt 并汇报每行结果"},
@@ -130,6 +130,7 @@ public final class ExtraRunTools {
             case "kill_process":
             case "write_stdin":
             case "run_python_image":
+            case "check_import":
                 return AiStore.CAT_TERMINAL;
             case "pip_install_log":
             case "pip_install_requirements":
@@ -168,7 +169,7 @@ public final class ExtraRunTools {
         locateProps.put("argv", BuiltinTools.argvProp());
         locateProps.put("env", BuiltinTools.envProp());
         locateProps.put("cwd", BuiltinTools.cwdProp());
-        locateProps.put("timeoutSeconds", intProp("超时秒数 1-120，默认 30"));
+        locateProps.put("timeoutSeconds", intProp("超时秒数 1-600，默认 30"));
         tools.put(tool("run_and_locate",
                 "后台运行 Python 并解析 traceback：返回 output/exitCode 和 frames 数组"
                         + "（每层 file/line/code/func，topFrame 是最内层报错处）。"
@@ -186,7 +187,7 @@ public final class ExtraRunTools {
         replSendProps.put("code", stringProp(
                 "要执行的代码，可多行；多行块（def/if/for 等）末尾留空行或再发一次空 code 结束。"
                         + "返回 more=true 表示还在等续行。REPL 内 input() 不支持，会抛 EOFError"));
-        replSendProps.put("timeoutSeconds", intProp("等待结果的超时秒数 1-120，默认 30"));
+        replSendProps.put("timeoutSeconds", intProp("等待结果的超时秒数 1-600，默认 30"));
         tools.put(tool("repl_send",
                 "向 repl_start 的持久会话发送代码并等输出（不重复弹权限确认）。"
                         + "适合交互式试代码、查变量值；没有会话时先 repl_start",
@@ -316,7 +317,7 @@ public final class ExtraRunTools {
         runImageProps.put("argv", BuiltinTools.argvProp());
         runImageProps.put("env", BuiltinTools.envProp());
         runImageProps.put("cwd", BuiltinTools.cwdProp());
-        runImageProps.put("timeoutSeconds", intProp("超时秒数 1-120，默认 30"));
+        runImageProps.put("timeoutSeconds", intProp("超时秒数 1-600，默认 30"));
         tools.put(tool("run_python_image",
                 "后台运行代码，运行前后对比项目目录，收集新生成/更新的图片（最多 3 张，"
                         + "每张 name/mime/base64/path）连同 output 一起返回。受终端权限等级控制",
@@ -430,8 +431,17 @@ public final class ExtraRunTools {
                     return writeStdin(args.optString("id", ""),
                             args.optString("text", ""),
                             args.optBoolean("close", false));
-                case "check_import":
+                case "check_import": {
+                    // Real import executes module top-level code:
+                    // gate as terminal (readonly refuses, ask
+                    // confirms) instead of never gating.
+                    String denied = gate(app, confirmer, "check_import",
+                            AiStore.CAT_TERMINAL, "检查能否导入",
+                            "真 import " + args.optString("name", "")
+                                    + "，会执行模块顶层代码", true);
+                    if (denied != null) return denied;
                     return checkImport(app, args.optString("name", ""));
+                }
                 case "pip_probe":
                     return pipProbe(app, args.optString("name", ""),
                             args.optString("version", ""));
@@ -592,6 +602,7 @@ public final class ExtraRunTools {
      *  from /storage/...), or match a snapshot file entry exactly. */
     static boolean isAllowedPath(Context ctx, JSONObject snap, File file) {
         try {
+            if (Io.isAppPrivateData(ctx, file)) return false;
             String canonical = file.getCanonicalPath();
             List<String> roots = new ArrayList<>();
             String projectDir = snap.optString("projectDir", "");
@@ -1703,7 +1714,7 @@ public final class ExtraRunTools {
     private static final int IMPORT_TIMEOUT_FIRST = 45;
     private static final int IMPORT_TIMEOUT_RETRY = 90;
 
-    /** CAT_READ: real import in the runner process, one auto-retry. */
+    /** CAT_TERMINAL gated: real import in the runner process, one auto-retry. */
     private static String checkImport(Context ctx, String name) throws Exception {
         String mod = name == null ? "" : name.trim();
         if (!mod.matches("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*")) {
@@ -1913,7 +1924,7 @@ public final class ExtraRunTools {
         } else {
             // Honest fallback: the bundled interpreter is 3.12, but
             // say plainly that this run did not measure it.
-            o.put("pythonVersion", "3.12");
+            o.put("pythonVersion", BuildConfig.PY_VERSION);
             o.put("pythonVersionNote", "内置解释器版本，未能实测"
                     + (rawOut[0] != null && !rawOut[0].optBoolean("ok", false)
                             ? "（" + rawOut[0].optString("message", "") + "）" : ""));
@@ -1933,8 +1944,8 @@ public final class ExtraRunTools {
         }
         // App/Python native ABI is arm64-v8a even on translated
         // x86 emulators where SUPPORTED_ABIS[0] is x86_64.
-        o.put("arch", "arm64-v8a");
-        o.put("appAbi", "arm64-v8a");
+        o.put("arch", BuildConfig.APP_ABI);
+        o.put("appAbi", BuildConfig.APP_ABI);
         o.put("deviceAbis", abis);
         o.put("abis", abis);
         o.put("device", (Build.MANUFACTURER == null ? "" : Build.MANUFACTURER)
@@ -1984,11 +1995,11 @@ public final class ExtraRunTools {
              "无独立解释器，终端 python/pip/git 为 127 提示桩",
              "run_python_code/run_python_file、pip_install 工具"},
             {"multiprocessing", "Pool/Process/Queue 可用",
-             "sem_open 缺失，全部不可用",
-             "threading / asyncio / 串行"},
+             "线程垫片：Pool/Process/Queue/Value/Manager 可用，非真多进程",
+             "直接用 multiprocessing 垫片或 threading"},
             {"GUI", "tkinter/PySide 可用",
-             "无 tkinter/GUI，matplotlib 只能存图",
-             "savefig + show_image 回传"},
+             "无 tkinter，pynova_gui 原生画布 + matplotlib 存图",
+             "pynova_gui 窗口或 savefig + show_image 回传"},
             {"原生扩展包", "pip 装 pandas 等 wheel",
              "只能装纯 Python wheel，原生包需预置",
              "numpy+csv/openpyxl 等替代，pip_probe 先查"},

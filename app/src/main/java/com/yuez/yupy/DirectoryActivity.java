@@ -492,6 +492,15 @@ public class DirectoryActivity extends Activity {
 
     // ---------- Zip / unzip (real files, shared by both managers) ----------
 
+    public static boolean isArchiveName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(Locale.ROOT);
+        return n.endsWith(".zip") || n.endsWith(".rar")
+                || n.endsWith(".7z") || n.endsWith(".tar")
+                || n.endsWith(".gz") || n.endsWith(".tgz")
+                || n.endsWith(".bz2") || n.endsWith(".xz");
+    }
+
     public static boolean isZipName(String name) {
         return name != null
                 && name.toLowerCase(Locale.ROOT).endsWith(".zip");
@@ -594,11 +603,17 @@ public class DirectoryActivity extends Activity {
         }
         String destCanon = destDir.getCanonicalPath();
         int count = 0;
+        long totalBytes = 0;
+        int entries = 0;
         try (ZipInputStream zis = new ZipInputStream(
                 new FileInputStream(zip))) {
             ZipEntry entry;
             byte[] buf = new byte[65536];
             while ((entry = zis.getNextEntry()) != null) {
+                if (++entries > 50000) {
+                    throw new IllegalStateException(
+                            "压缩包条目超过 50000，拒绝解压");
+                }
                 String name = entry.getName().replace('\\', '/');
                 if (name.isEmpty() || name.startsWith("/")) continue;
                 File target = new File(destDir, name);
@@ -621,6 +636,14 @@ public class DirectoryActivity extends Activity {
                     try (OutputStream out = new FileOutputStream(target)) {
                         int len;
                         while ((len = zis.read(buf)) > 0) {
+                            totalBytes += len;
+                            if (totalBytes > 4L * 1024 * 1024 * 1024) {
+                                out.close();
+                                target.delete();
+                                throw new IllegalStateException(
+                                        "解压总大小超过 4GB 上限"
+                                                + "（疑似 zip 炸弹）");
+                            }
                             out.write(buf, 0, len);
                         }
                     }
@@ -745,6 +768,8 @@ public class DirectoryActivity extends Activity {
         Map<String, String> dirIds = new HashMap<>();
         dirIds.put("", destDocId);
         int count = 0;
+        long totalBytes = 0;
+        int entries = 0;
         try (InputStream raw = c.getContentResolver()
                      .openInputStream(zip.uri);
              ZipInputStream zis = new ZipInputStream(raw)) {
@@ -752,6 +777,10 @@ public class DirectoryActivity extends Activity {
             ZipEntry entry;
             byte[] buf = new byte[65536];
             while ((entry = zis.getNextEntry()) != null) {
+                if (++entries > 50000) {
+                    throw new IllegalStateException(
+                            "压缩包条目超过 50000，拒绝解压");
+                }
                 String name = entry.getName().replace('\\', '/');
                 if (name.isEmpty() || name.startsWith("/")) continue;
                 String[] parts = name.split("/");
@@ -819,6 +848,12 @@ public class DirectoryActivity extends Activity {
                         }
                         int len;
                         while ((len = zis.read(buf)) > 0) {
+                            totalBytes += len;
+                            if (totalBytes > 4L * 1024 * 1024 * 1024) {
+                                throw new IllegalStateException(
+                                        "解压总大小超过 4GB 上限"
+                                                + "（疑似 zip 炸弹）");
+                            }
                             out.write(buf, 0, len);
                         }
                     }
@@ -851,9 +886,17 @@ public class DirectoryActivity extends Activity {
     public static View fmRow(Context c, String name, String sub, boolean dir,
                              boolean highlighted, Boolean selected,
                              Runnable onClick, Runnable onLongClick) {
+        return fmRow(c, name, sub, dir, highlighted, selected,
+                onClick, onLongClick, null);
+    }
+
+    public static View fmRow(Context c, String name, String sub, boolean dir,
+                             boolean highlighted, Boolean selected,
+                             Runnable onClick, Runnable onLongClick,
+                             File thumbFile) {
         LinearLayout row = Ui.row(c);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(Ui.dp(c, 10), Ui.dp(c, 5), Ui.dp(c, 8), Ui.dp(c, 5));
+        row.setPaddingRelative(Ui.dp(c, 10), Ui.dp(c, 5), Ui.dp(c, 8), Ui.dp(c, 5));
         row.setMinimumHeight(Ui.dp(c, 50));
         row.setTag(R.id.fm_highlighted, highlighted);
         row.setBackgroundColor(fmRowBg(highlighted,
@@ -875,16 +918,35 @@ public class DirectoryActivity extends Activity {
         String lower = name.toLowerCase(Locale.ROOT);
         icon.setImageResource(dir ? R.drawable.ic_folder
                 : lower.endsWith(".py") || lower.endsWith(".pyw")
+                        || lower.endsWith(".java") || lower.endsWith(".js")
+                        || lower.endsWith(".json") || lower.endsWith(".html")
+                        || lower.endsWith(".css") || lower.endsWith(".xml")
+                        || lower.endsWith(".sh")
                 ? R.drawable.ic_code
-                : isZipName(name) ? R.drawable.ic_package
+                : lower.endsWith(".png") || lower.endsWith(".jpg")
+                        || lower.endsWith(".jpeg") || lower.endsWith(".gif")
+                        || lower.endsWith(".webp") || lower.endsWith(".bmp")
+                        || lower.endsWith(".svg")
+                ? R.drawable.ic_image
+                : lower.endsWith(".md") || lower.endsWith(".txt")
+                        || lower.endsWith(".log")
+                ? R.drawable.ic_text
+                : lower.endsWith(".pdf") || lower.endsWith(".epub")
+                ? R.drawable.ic_book
+                : lower.endsWith(".mp4") || lower.endsWith(".mkv")
+                        || lower.endsWith(".mov") || lower.endsWith(".webm")
+                        || lower.endsWith(".avi") || lower.endsWith(".3gp")
+                ? R.drawable.ic_image
+                : isArchiveName(name) ? R.drawable.ic_archive
                 : R.drawable.ic_file);
         icon.setColorFilter(dir || highlighted ? Ui.BLUE_DARK : Ui.MUTED);
         int pad = Ui.dp(c, 6);
         icon.setPadding(pad, pad, pad, pad);
         row.addView(icon, Ui.lp(Ui.dp(c, 34), Ui.dp(c, 34)));
+        if (thumbFile != null && !dir) loadThumb(icon, thumbFile);
         LinearLayout texts = Ui.col(c);
-        texts.setPadding(Ui.dp(c, 6), 0, 0, 0);
-        TextView label = Ui.text(c, name, 14,
+        texts.setPaddingRelative(Ui.dp(c, 6), 0, 0, 0);
+        TextView label = Ui.rawText(c, name, 14,
                 highlighted ? Ui.BLUE_DARK : Ui.TEXT, dir || highlighted);
         label.setMaxLines(2);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -897,7 +959,7 @@ public class DirectoryActivity extends Activity {
             texts.addView(meta);
         }
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (dir && selected == null) {
+        if (dir && selected == null && !"..".equals(name)) {
             ImageView chev = new ImageView(c);
             chev.setImageResource(R.drawable.ic_chevron);
             chev.setColorFilter(Ui.FAINT);
@@ -916,6 +978,98 @@ public class DirectoryActivity extends Activity {
             });
         }
         return row;
+    }
+
+
+    // Async thumbnails: image downsampled, video first frame,
+    // LRU cache, corrupted keeps the default icon. Decode never
+    // runs on the UI thread so scrolling stays smooth.
+    private static final android.util.LruCache<String,
+            android.graphics.Bitmap> THUMB_CACHE =
+            new android.util.LruCache<>(96);
+    private static final java.util.Set<String> THUMB_BAD =
+            java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<>());
+    private static final java.util.concurrent.ExecutorService THUMB_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(2);
+
+    private static boolean isThumbName(String n) {
+        return n.endsWith(".png") || n.endsWith(".jpg")
+                || n.endsWith(".jpeg") || n.endsWith(".gif")
+                || n.endsWith(".webp") || n.endsWith(".bmp")
+                || n.endsWith(".mp4") || n.endsWith(".mkv")
+                || n.endsWith(".mov") || n.endsWith(".webm")
+                || n.endsWith(".avi") || n.endsWith(".3gp");
+    }
+
+    private static void loadThumb(ImageView icon, File f) {
+        String lower = f.getName().toLowerCase(Locale.ROOT);
+        if (!isThumbName(lower)) return;
+        String key = f.getAbsolutePath() + "@" + f.lastModified();
+        icon.setTag(R.id.fm_highlighted, key);
+        android.graphics.Bitmap hit = THUMB_CACHE.get(key);
+        if (hit != null) { applyThumb(icon, hit); return; }
+        if (THUMB_BAD.contains(key)) return;
+        THUMB_POOL.execute(() -> {
+            android.graphics.Bitmap bmp = null;
+            try {
+                boolean video = lower.endsWith(".mp4")
+                        || lower.endsWith(".mkv") || lower.endsWith(".mov")
+                        || lower.endsWith(".webm") || lower.endsWith(".avi")
+                        || lower.endsWith(".3gp");
+                if (video) {
+                    android.media.MediaMetadataRetriever mmr =
+                            new android.media.MediaMetadataRetriever();
+                    try {
+                        mmr.setDataSource(f.getAbsolutePath());
+                        bmp = mmr.getFrameAtTime(0,
+                                android.media.MediaMetadataRetriever
+                                        .OPTION_CLOSEST_SYNC);
+                    } finally { mmr.release(); }
+                } else {
+                    android.graphics.BitmapFactory.Options o =
+                            new android.graphics.BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeFile(
+                            f.getAbsolutePath(), o);
+                    if (o.outWidth > 0 && o.outHeight > 0) {
+                        int sample = 1;
+                        while (o.outWidth / (sample * 2) >= 96
+                                && o.outHeight / (sample * 2) >= 96)
+                            sample *= 2;
+                        o.inJustDecodeBounds = false;
+                        o.inSampleSize = sample;
+                        bmp = android.graphics.BitmapFactory.decodeFile(
+                                f.getAbsolutePath(), o);
+                    }
+                }
+                if (bmp != null && (bmp.getWidth() > 160
+                        || bmp.getHeight() > 160)) {
+                    float scale = 160f / Math.max(bmp.getWidth(),
+                            bmp.getHeight());
+                    bmp = android.graphics.Bitmap.createScaledBitmap(bmp,
+                            Math.max(1, (int) (bmp.getWidth() * scale)),
+                            Math.max(1, (int) (bmp.getHeight() * scale)),
+                            true);
+                }
+            } catch (Throwable ignored) { bmp = null; }
+            if (bmp == null) { THUMB_BAD.add(key); return; }
+            THUMB_CACHE.put(key, bmp);
+            final android.graphics.Bitmap done = bmp;
+            icon.post(() -> {
+                if (key.equals(icon.getTag(R.id.fm_highlighted)))
+                    applyThumb(icon, done);
+            });
+        });
+    }
+
+    private static void applyThumb(ImageView icon,
+            android.graphics.Bitmap bmp) {
+        icon.setColorFilter(null);
+        icon.setPadding(0, 0, 0, 0);
+        icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        icon.setImageBitmap(bmp);
+        Ui.addRipple(icon, 6);
     }
 
     /** Current file (warm gold tint) vs multi-selected (neutral
@@ -949,12 +1103,22 @@ public class DirectoryActivity extends Activity {
         }
     }
 
+    // One formatter per thread: fmMeta runs per row, and the
+    // directory scan now computes meta strings off the UI
+    // thread, where a shared SimpleDateFormat would race.
+    private static final ThreadLocal<SimpleDateFormat> FM_META_FORMAT =
+            new ThreadLocal<SimpleDateFormat>() {
+                @Override protected SimpleDateFormat initialValue() {
+                    return new SimpleDateFormat(
+                            "yyyy-MM-dd HH:mm", Locale.CHINA);
+                }
+            };
+
     public static String fmMeta(long modified, boolean dir, long size,
                                 int childCount) {
         StringBuilder sb = new StringBuilder();
         if (modified > 0) {
-            sb.append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
-                    .format(new Date(modified)));
+            sb.append(FM_META_FORMAT.get().format(new Date(modified)));
         }
         if (sb.length() > 0) sb.append(" · ");
         if (dir) {
@@ -984,6 +1148,9 @@ public class DirectoryActivity extends Activity {
     private final List<String> trailIds = new ArrayList<>();
     private final List<String> trailNames = new ArrayList<>();
     private String query = "";
+    private Runnable searchTask;
+    private final android.os.Handler searchHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean showBookmarks;
     private boolean selectMode;
     private final Set<String> selected = new LinkedHashSet<>();
@@ -993,6 +1160,19 @@ public class DirectoryActivity extends Activity {
     private boolean scrollToHighlight;
     private boolean firstRefresh = true;
     private View highlightRow;
+    // Bumped on every renderList: background scans and pending
+    // row batches from a superseded render drop themselves.
+    private volatile int renderGen;
+    private static final int ROW_BATCH_FIRST = 48;
+    private static final int ROW_BATCH = 32;
+    // Windowed building: rows past the first batch are built
+    // only as the user scrolls near the bottom, so a folder
+    // with thousands of files never builds thousands of rows
+    // the user may never look at.
+    private List<FmRowData> pendingRows;
+    private List<FmRowData> lastRows;
+    private int pendingFrom;
+    private int pendingGen;
     private List<Doc> clipDocs;
     private boolean clipDocsCut;
     private String clipDocsTree;
@@ -1175,7 +1355,7 @@ public class DirectoryActivity extends Activity {
         root.setBackgroundColor(Ui.BG); // same as status bar
         LinearLayout bar = Ui.row(this);
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
-                Ui.dp(this, 4), Ui.dp(this, 2));
+                Ui.dp(this, 8), Ui.dp(this, 2));
         upBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         upBtn.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         upBtn.setOnClickListener(v -> exitPage()); // top back exits page; .. goes up
@@ -1192,9 +1372,8 @@ public class DirectoryActivity extends Activity {
         // Accurate current path; tap to type a path and jump.
         pathView = Ui.text(this, "", 11.5f, Ui.MUTED, false);
         pathView.setTypeface(Typeface.MONOSPACE);
-        pathView.setSingleLine(false);
-        pathView.setMaxLines(3);
-        pathView.setEllipsize(null);
+        pathView.setSingleLine(true);
+        pathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         pathView.setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE);
         pathView.setBackground(Ui.bg(Ui.TRACK, Ui.R_SELECT, this));
         pathView.setPadding(Ui.dp(this, 10), Ui.dp(this, 7),
@@ -1216,12 +1395,14 @@ public class DirectoryActivity extends Activity {
         LinearLayout.LayoutParams pp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        pp.leftMargin = Ui.dp(this, 12);
-        pp.rightMargin = Ui.dp(this, 12);
+        pp.setMarginStart(Ui.dp(this, 12));
+        pp.setMarginEnd(Ui.dp(this, 12));
         pp.bottomMargin = Ui.dp(this, 8);
         root.addView(pathView, pp);
         root.addView(Ui.divider(this));
         scrollView = new ScrollView(this);
+        scrollView.setOnScrollChangeListener(
+                (v, x, y, ox, oy) -> maybeBuildMoreRows());
         scrollView.setVerticalScrollBarEnabled(false);
         scrollView.setFillViewport(true);
         listBox = Ui.col(this);
@@ -1259,26 +1440,105 @@ public class DirectoryActivity extends Activity {
     }
 
     private boolean matchesQuery(String name) {
-        return query.isEmpty() || name.toLowerCase(Locale.ROOT)
-                .contains(query.toLowerCase(Locale.ROOT));
+        return matchesQuery(name, query.toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean matchesQuery(String name, String lowerQuery) {
+        return lowerQuery.isEmpty() || name.toLowerCase(Locale.ROOT)
+                .contains(lowerQuery);
+    }
+
+    /** One scanned row: every stat/meta string is resolved during
+     *  the background scan, so building the View is pure UI work. */
+    private static final class FmRowData {
+        final File file;        // internal rows
+        final Doc doc;          // external rows
+        final String name;
+        final String sub;
+        final boolean isDir;
+        final String key;       // selection key + row tag
+        final String hlKey;     // compared against highlight
+
+        FmRowData(File file, Doc doc, String name, String sub,
+                  boolean isDir, String key, String hlKey) {
+            this.file = file;
+            this.doc = doc;
+            this.name = name;
+            this.sub = sub;
+            this.isDir = isDir;
+            this.key = key;
+            this.hlKey = hlKey;
+        }
+    }
+
+    private static final class FmScan {
+        final List<FmRowData> rows;
+        final boolean showAuth;
+        final String upSub;     // null = no ".." row
+
+        FmScan(List<FmRowData> rows, boolean showAuth, String upSub) {
+            this.rows = rows;
+            this.showAuth = showAuth;
+            this.upSub = upSub;
+        }
     }
 
     private void renderList() {
         if (listBox == null) return;
+        pendingRows = null;
+        final int gen = ++renderGen;
         int keepY = desiredScroll >= 0 ? desiredScroll
                 : scrollView != null ? scrollView.getScrollY() : 0;
         desiredScroll = -1;
-        highlightRow = null;
-        listBox.removeAllViews();
         if (showBookmarks) {
+            highlightRow = null;
+            listBox.removeAllViews();
             renderBookmarks();
-        } else if (external) {
-            renderExternal();
-        } else {
-            renderInternal();
+            postScrollRestore(gen, keepY);
+            return;
         }
+        // Scan off the UI thread (listFiles / SAF query, one stat
+        // snapshot per child, subfolder child counts, sorting,
+        // meta strings), then swap the list in one go and build
+        // rows in batches. The old list stays visible until the
+        // swap instead of freezing the UI on a big folder; a
+        // newer render (navigation, search keystroke, selection)
+        // supersedes this scan via the generation check.
+        final boolean ext = external;
+        final File scanDir = dir;
+        final String tree = treeUriStr;
+        final String docId = ext ? currentDocId() : null;
+        final String q = query;
+        final boolean selMode = selectMode;
+        final int trailSize = trailIds.size();
+        final boolean wantHighlight = scrollToHighlight;
+        final String hl = highlight;
+        Thread scanThread = new Thread(() -> {
+            FmScan scan;
+            try {
+                scan = ext
+                        ? scanExternal(tree, docId, q, selMode, trailSize)
+                        : scanInternal(scanDir, q, selMode, gen);
+            } catch (Exception e) {
+                scan = new FmScan(new ArrayList<>(), false, null);
+            }
+            if (scan == null) return; // superseded mid-scan
+            final FmScan result = scan;
+            runOnUiThread(() -> {
+                if (gen != renderGen || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                applyScan(result, gen, keepY, q, wantHighlight, hl);
+            });
+        });
+        scanThread.setDaemon(true);
+        scanThread.start();
+    }
+
+    private void postScrollRestore(int gen, int keepY) {
         // Instant restore, never a smooth slide back to the top.
         scrollView.post(() -> {
+            if (gen != renderGen) return;
             if (scrollToHighlight && highlightRow != null) {
                 scrollToHighlight = false;
                 scrollView.scrollTo(0, Math.max(0,
@@ -1290,6 +1550,98 @@ public class DirectoryActivity extends Activity {
         });
     }
 
+    /** Swap in a finished scan: header rows + first row batch
+     *  synchronously (small folders render exactly as before),
+     *  the rest one batch per frame. */
+    private void applyScan(FmScan scan, int gen, int keepY, String q,
+                           boolean wantHighlight, String hl) {
+        lastRows = scan.rows;
+        highlightRow = null;
+        listBox.removeAllViews();
+        if (scan.showAuth) {
+            addRow(fmRow(this, "授权「所有文件访问」显示全部文件",
+                    "未授权时系统会隐藏 .py 等文件", false, false, null,
+                    this::requestAllFilesAccess, null), false);
+        }
+        if (scan.upSub != null) {
+            addRow(fmRow(this, "..", scan.upSub,
+                    true, false, null, this::goUpOrExit, null), false);
+        }
+        if (scan.rows.isEmpty()) {
+            listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
+                    q.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
+                            : "当前目录没有匹配「" + q + "」的文件",
+                    q.isEmpty() ? "点右上角菜单新建文件"
+                            : "搜索只查当前目录，不含子文件夹"));
+            postScrollRestore(gen, keepY);
+            return;
+        }
+        // The first batch must cover the restored scroll position
+        // (or the highlighted row), otherwise scrollTo would
+        // clamp against a still-short list. Rows are at least
+        // 50dp tall, so keepY/50dp overestimates the count.
+        int first = ROW_BATCH_FIRST;
+        if (wantHighlight) {
+            for (int i = 0; i < scan.rows.size(); i++) {
+                if (scan.rows.get(i).hlKey.equals(hl)) {
+                    first = Math.max(first, i + 24);
+                    break;
+                }
+            }
+        } else if (keepY > 0) {
+            first = Math.max(first,
+                    keepY / Math.max(1, Ui.dp(this, 50)) + 24);
+        }
+        first = Math.min(first, scan.rows.size());
+        buildRows(scan.rows, 0, first);
+        postScrollRestore(gen, keepY);
+        if (first < scan.rows.size()) {
+            postRowBatch(scan.rows, first, gen);
+        }
+    }
+
+    private void buildRows(List<FmRowData> rows, int from, int to) {
+        for (int i = from; i < to; i++) {
+            FmRowData r = rows.get(i);
+            boolean hl = r.hlKey.equals(highlight);
+            addRow(fmRow(this, r.name, r.sub, r.isDir, hl,
+                    selectMode ? selected.contains(r.key) : null,
+                    r.file != null
+                            ? () -> onInternalClick(r.file)
+                            : () -> onExternalClick(r.doc),
+                    () -> onLongPress(r.key), r.file), hl, r.key);
+        }
+    }
+
+    private void postRowBatch(List<FmRowData> rows, int from, int gen) {
+        pendingRows = rows;
+        pendingFrom = from;
+        pendingGen = gen;
+        // If the first batch does not fill the screen (short
+        // rows / tall display), keep building until it does.
+        listBox.post(this::maybeBuildMoreRows);
+    }
+
+    private void maybeBuildMoreRows() {
+        if (pendingRows == null || pendingGen != renderGen
+                || isFinishing() || isDestroyed()
+                || scrollView == null || listBox == null) return;
+        int viewport = scrollView.getHeight();
+        if (viewport <= 0) return;
+        int remaining = listBox.getHeight()
+                - (scrollView.getScrollY() + viewport);
+        if (remaining > viewport * 2) return;
+        int to = Math.min(pendingRows.size(), pendingFrom + ROW_BATCH);
+        buildRows(pendingRows, pendingFrom, to);
+        pendingFrom = to;
+        if (pendingFrom >= pendingRows.size()) {
+            pendingRows = null;
+        } else {
+            // Still near the bottom after layout: build more.
+            listBox.post(this::maybeBuildMoreRows);
+        }
+    }
+
     private void addRow(View row, boolean highlighted) {
         listBox.addView(row);
         if (highlighted) highlightRow = row;
@@ -1297,7 +1649,7 @@ public class DirectoryActivity extends Activity {
         LinearLayout.LayoutParams lp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1,
                         Ui.dp(this, 1) / 2));
-        lp.leftMargin = Ui.dp(this, 52);
+        lp.setMarginStart(Ui.dp(this, 52));
         line.setLayoutParams(lp);
         listBox.addView(line);
     }
@@ -1307,99 +1659,85 @@ public class DirectoryActivity extends Activity {
         addRow(row, hl);
     }
 
-    private void renderInternal() {
-        if (needsAllFilesAccess(dir)) {
-            addRow(fmRow(this, "授权「所有文件访问」显示全部文件",
-                    "未授权时系统会隐藏 .py 等文件", false, false, null,
-                    this::requestAllFilesAccess, null), false);
-        }
-        File[] kids = dir.listFiles();
-        List<File> sorted = new ArrayList<>();
-        if (kids != null) {
-            for (File k : kids) {
-                String n = k.getName();
-                if (n.equals(".git") || n.equals("__pycache__")
-                        || n.equals(".external")) continue;
-                if (!matchesQuery(n)) continue;
-                sorted.add(k);
-            }
-        }
-        sorted.sort((a, b) -> {
-            if (a.isDirectory() != b.isDirectory()) {
-                return a.isDirectory() ? -1 : 1;
-            }
-            return a.getName().compareToIgnoreCase(b.getName());
-        });
+    /** Background scan of an internal folder. One stat snapshot
+     *  per child (the old sort comparator re-statted isDirectory
+     *  on every comparison, and each subfolder was re-listed on
+     *  the UI thread just for its child count). Returns null
+     *  when superseded mid-scan. */
+    private FmScan scanInternal(File scanDir, String q,
+                                boolean selMode, int gen) {
+        boolean auth = needsAllFilesAccess(scanDir);
         // ".." at the top goes up (projects root -> internal
         // storage); at the storage root it stays, as 返回.
         // Same row as the drawer file manager.
-        if (!selectMode && query.isEmpty()) {
+        String upSub = null;
+        if (!selMode && q.isEmpty()) {
             boolean atRoot = "/storage/emulated/0".equals(
-                    dir.getAbsolutePath());
-            addRow(fmRow(this, "..",
-                    atRoot ? "返回"
-                            : isProjectsRoot(dir)
-                                    || isProjectsAncestor(dir)
-                                    ? "返回内部存储" : "返回上一级",
-                    true, false, null, this::goUpOrExit, null), false);
+                    scanDir.getAbsolutePath());
+            upSub = atRoot ? "返回"
+                    : isProjectsRoot(scanDir)
+                            || isProjectsAncestor(scanDir)
+                            ? "返回内部存储" : "返回上一级";
         }
-        if (sorted.isEmpty()) {
-            listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
-                    query.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
-                            : "当前目录没有匹配「" + query + "」的文件",
-                    query.isEmpty() ? "点右上角菜单新建文件"
-                            : "搜索只查当前目录，不含子文件夹"));
-            return;
+        String lowerQ = q.toLowerCase(Locale.ROOT);
+        File[] kids = scanDir.listFiles();
+        List<FmRowData> rows = new ArrayList<>(
+                kids == null ? 0 : kids.length);
+        if (kids != null) {
+            int seen = 0;
+            for (File kid : kids) {
+                if ((++seen & 63) == 0 && gen != renderGen) return null;
+                String n = kid.getName();
+                if (n.equals(".git") || n.equals("__pycache__")
+                        || n.equals(".external")) continue;
+                if (!matchesQuery(n, lowerQ)) continue;
+                boolean isDir = kid.isDirectory();
+                // fmMeta ignores size for folders and childCount
+                // for files, so stat only what the row shows.
+                String sub;
+                if (isDir) {
+                    String[] names = kid.list();
+                    sub = fmMeta(kid.lastModified(), true, 0,
+                            names != null ? names.length : -1);
+                } else {
+                    sub = fmMeta(kid.lastModified(), false,
+                            kid.length(), -1);
+                }
+                String key = kid.getAbsolutePath();
+                rows.add(new FmRowData(kid, null, n, sub, isDir,
+                        key, key));
+            }
         }
-        for (File kid : sorted) {
-            boolean isDir = kid.isDirectory();
-            String key = kid.getAbsolutePath();
-            boolean hl = key.equals(highlight);
-            String[] names = isDir ? kid.list() : null;
-            addRow(fmRow(this, kid.getName(),
-                    fmMeta(kid.lastModified(), isDir, kid.length(),
-                            names != null ? names.length : -1),
-                    isDir, hl,
-                    selectMode ? selected.contains(key) : null,
-                    () -> onInternalClick(kid),
-                    () -> onLongPress(key)), hl, key);
-        }
+        rows.sort((a, b) -> {
+            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+            return a.name.compareToIgnoreCase(b.name);
+        });
+        return new FmScan(rows, auth, upSub);
     }
 
-    private void renderExternal() {
-        if (!selectMode && query.isEmpty()) {
-            addRow(fmRow(this, "..",
-                    trailIds.size() > 1 ? "返回上一级" : "返回",
-                    true, false, null, this::goUpOrExit, null), false);
-        }
-        List<Doc> docs = listChildrenOf(this, Uri.parse(treeUriStr),
-                currentDocId());
+    /** Background scan of a SAF folder (the provider query used
+     *  to block the UI thread). */
+    private FmScan scanExternal(String tree, String docId, String q,
+                                boolean selMode, int trailSize) {
+        String upSub = !selMode && q.isEmpty()
+                ? trailSize > 1 ? "返回上一级" : "返回" : null;
+        List<Doc> docs = listChildrenOf(this, Uri.parse(tree), docId);
         docs.sort((a, b) -> {
             if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
             return a.name.compareToIgnoreCase(b.name);
         });
-        int shown = 0;
+        String lowerQ = q.toLowerCase(Locale.ROOT);
+        List<FmRowData> rows = new ArrayList<>(docs.size());
         for (Doc d : docs) {
             if (d.name.equals(".git") || d.name.equals("__pycache__")) {
                 continue;
             }
-            if (!matchesQuery(d.name)) continue;
-            shown++;
-            boolean hl = d.uri.toString().equals(highlight);
-            addRow(fmRow(this, d.name,
+            if (!matchesQuery(d.name, lowerQ)) continue;
+            rows.add(new FmRowData(null, d, d.name,
                     fmMeta(d.lastModified, d.isDir, d.size, -1),
-                    d.isDir, hl,
-                    selectMode ? selected.contains(d.documentId) : null,
-                    () -> onExternalClick(d),
-                    () -> onLongPress(d.documentId)), hl, d.documentId);
+                    d.isDir, d.documentId, d.uri.toString()));
         }
-        if (shown == 0) {
-            listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
-                    query.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
-                            : "当前目录没有匹配「" + query + "」的文件",
-                    query.isEmpty() ? "点右上角菜单新建文件"
-                            : "搜索只查当前目录，不含子文件夹"));
-        }
+        return new FmScan(rows, false, upSub);
     }
 
     private void onInternalClick(File kid) {
@@ -1717,7 +2055,7 @@ public class DirectoryActivity extends Activity {
         return false;
     }
 
-    // ---------- Top menu: only 新建文件 / 加入书签 here ----------
+    // ---------- Top menu: 新建文件 / 新建文件夹 / 加入书签 ----------
 
     private void fileMenu(View anchor) {
         List<Ui.MenuItem> items = new ArrayList<>();
@@ -1729,7 +2067,15 @@ public class DirectoryActivity extends Activity {
                         promptCreateInternal(dir, false);
                     }
                 }));
-        items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+        items.add(new Ui.MenuItem(R.drawable.ic_folder_plus, "新建文件夹",
+                () -> {
+                    if (external) {
+                        promptCreateExternal(currentDocId(), true);
+                    } else {
+                        promptCreateInternal(dir, true);
+                    }
+                }));
+        items.add(new Ui.MenuItem(R.drawable.ic_bookmark, "加入书签",
                 this::addCurrentBookmark));
         Ui.showMenu(this, anchor, null, items, false);
     }
@@ -1773,7 +2119,7 @@ public class DirectoryActivity extends Activity {
                     () -> enterInternal(download)));
         }
         File projects = new File(getFilesDir(), "projects");
-        items.add(new Ui.MenuItem(R.drawable.ic_layers, "项目目录",
+        items.add(new Ui.MenuItem(R.drawable.ic_folder, "项目目录",
                 "App 私有目录", () -> {
                     if (!projects.exists()) projects.mkdirs();
                     enterInternal(projects);
@@ -1934,7 +2280,7 @@ public class DirectoryActivity extends Activity {
         }
         LinearLayout footer = Ui.row(this);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+        footer.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 8), Ui.dp(this, 10));
         EditText search = new EditText(this);
         search.setHint("搜索当前目录");
@@ -1954,11 +2300,17 @@ public class DirectoryActivity extends Activity {
                     int a, int b, int c) {}
             @Override public void afterTextChanged(
                     android.text.Editable s) {
+                // Debounce: each keystroke used to launch a full
+                // directory/SAF rescan immediately.
                 String next = s.toString().trim();
-                if (!next.equals(query)) {
-                    query = next;
-                    renderList();
-                }
+                searchHandler.removeCallbacks(searchTask);
+                searchTask = () -> {
+                    if (!next.equals(query)) {
+                        query = next;
+                        renderList();
+                    }
+                };
+                searchHandler.postDelayed(searchTask, 150);
             }
         });
         footer.addView(search, Ui.lp(0,
@@ -1970,7 +2322,7 @@ public class DirectoryActivity extends Activity {
             paste.setOnClickListener(v -> pasteHere());
             footer.addView(paste);
         }
-        ImageView star = Ui.iconBtn(this, R.drawable.ic_star, "书签菜单");
+        ImageView star = Ui.iconBtn(this, R.drawable.ic_bookmark, "书签菜单");
         star.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         star.setColorFilter(showBookmarks ? Ui.BLUE : Ui.MUTED);
         star.setOnClickListener(this::bookmarkMenu);
@@ -1989,51 +2341,89 @@ public class DirectoryActivity extends Activity {
     private View selectionBar() {
         LinearLayout bar = Ui.row(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
-                Ui.dp(this, 6), Ui.dp(this, 8));
+        bar.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 6), Ui.dp(this, 18));
         TextView count = Ui.text(this, "已选 " + selected.size(), 13,
                 Ui.TEXT, true);
+        count.setSingleLine(true);
+        count.setMinWidth(Ui.dp(this, 52));
         bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selIcon(R.drawable.ic_select_all, "全选", this::selectAllVisible));
-        bar.addView(selIcon(R.drawable.ic_invert, "反选", this::invertVisible));
-        bar.addView(selIcon(R.drawable.ic_archive, "压缩", this::compressSelected));
-        bar.addView(selIcon(R.drawable.ic_unarchive, "解压", this::unzipSelected));
-        bar.addView(selIcon(R.drawable.ic_dots, "更多", () -> selectionMoreMenu(bar)));
+        // Weight columns, not fixed 48dp x6: at 320dp the count
+        // was left 14dp and wrapped one character per line.
+        bar.addView(selIcon(R.drawable.ic_select_all, "全选", this::selectAllVisible),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(selIcon(R.drawable.ic_invert, "反选", this::invertVisible),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(selIcon(R.drawable.ic_archive, "压缩", this::compressSelected),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(selIcon(R.drawable.ic_unarchive, "解压", this::unzipSelected),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(selIconView(R.drawable.ic_dots, "更多", this::selectionMoreMenu),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         bar.addView(selIcon(R.drawable.ic_close, "取消", () -> {
             clearSelection();
             refresh();
-        }));
+        }), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         return bar;
     }
 
-    private ImageView selIcon(int icon, String desc, Runnable action) {
+    private View selIconView(int icon, String desc,
+                             java.util.function.Consumer<View> action) {
+        View[] ref = new View[1];
+        View v = selIcon(icon, desc, () -> action.accept(ref[0]));
+        ref[0] = v;
+        return v;
+    }
+
+    private View selIcon(int icon, String desc, Runnable action) {
+        // Icon + small label: bare icons were unreadable (Yue).
+        LinearLayout col = Ui.col(this);
+        col.setGravity(Gravity.CENTER);
+        col.setMinimumWidth(Ui.dp(this, 40));
+        col.setMinimumHeight(Ui.dp(this, 48));
+        col.setContentDescription(desc);
         ImageView b = Ui.iconBtn(this, icon, desc);
-        b.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
-        b.setOnClickListener(v -> action.run());
-        return b;
+        // iconBtn pads 11dp for 44dp targets; at 24dp that
+        // squeezes the glyph to nothing (Yue screenshot).
+        int ip = Ui.dp(this, 2);
+        b.setPadding(ip, ip, ip, ip);
+        b.setLayoutParams(Ui.lp(Ui.dp(this, 24), Ui.dp(this, 24)));
+        col.addView(b);
+        TextView label = Ui.text(this, desc, 11, Ui.MUTED, false);
+        label.setGravity(Gravity.CENTER);
+        col.addView(label);
+        col.setClickable(true);
+        Ui.addRipple(col, 8);
+        Ui.pressable(col);
+        col.setOnClickListener(v -> action.run());
+        return col;
     }
 
     private void invertVisible() {
-        java.util.Set<String> visible = new java.util.LinkedHashSet<>();
-        if (external) {
-            for (Doc doc : listChildrenOf(this, Uri.parse(treeUriStr),
-                    currentDocId())) {
-                if (matchesQuery(doc.name)) visible.add(doc.documentId);
+        if (lastRows != null) {
+            for (FmRowData r : lastRows) {
+                if (!selected.remove(r.key)) selected.add(r.key);
             }
-        } else {
-            File[] kids = dir.listFiles();
-            if (kids != null) for (File k : kids) {
-                if (matchesQuery(k.getName())) visible.add(k.getAbsolutePath());
-            }
-        }
-        for (String k : visible) {
-            if (!selected.remove(k)) selected.add(k);
         }
         selectMode = !selected.isEmpty();
-        renderList();
+        refreshSelectionInPlace();
         rebuildFooter();
         titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
         syncState();
+    }
+
+    private void refreshSelectionInPlace() {
+        if (!selectMode || lastRows == null || listBox == null) {
+            renderList();
+            return;
+        }
+        for (int i = 0; i < listBox.getChildCount(); i++) {
+            View row = listBox.getChildAt(i);
+            Object tag = row.getTag();
+            if (tag instanceof String) {
+                updateFmRowSelection(row, selected.contains(tag));
+            }
+        }
     }
 
     private TextView selBtn(String label, Runnable action) {
@@ -2092,24 +2482,14 @@ public class DirectoryActivity extends Activity {
 
     private void selectAllVisible() {
         selected.clear();
-        if (external) {
-            for (Doc d : listChildrenOf(this, Uri.parse(treeUriStr),
-                    currentDocId())) {
-                if (matchesQuery(d.name)) selected.add(d.documentId);
-            }
-        } else {
-            File[] kids = dir.listFiles();
-            if (kids != null) {
-                for (File k : kids) {
-                    if (matchesQuery(k.getName())) {
-                        selected.add(k.getAbsolutePath());
-                    }
-                }
-            }
+        if (lastRows != null) {
+            for (FmRowData r : lastRows) selected.add(r.key);
         }
         selectMode = !selected.isEmpty();
-        renderList();
+        refreshSelectionInPlace();
         rebuildFooter();
+        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        syncState();
     }
 
     private List<File> selectedFiles() {
@@ -2310,10 +2690,10 @@ public class DirectoryActivity extends Activity {
                     items.add(new Ui.MenuItem(R.drawable.ic_plus,
                             "在此新建文件",
                             () -> promptCreateExternal(d.documentId, false)));
-                    items.add(new Ui.MenuItem(R.drawable.ic_folder,
+                    items.add(new Ui.MenuItem(R.drawable.ic_folder_plus,
                             "在此新建文件夹",
                             () -> promptCreateExternal(d.documentId, true)));
-                    items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                    items.add(new Ui.MenuItem(R.drawable.ic_bookmark, "加入书签",
                             () -> {
                                 boolean added = addExtBookmark(this, d.name,
                                         treeUriStr, d.documentId, projectName);
@@ -2344,9 +2724,9 @@ public class DirectoryActivity extends Activity {
                 refresh();
                 Ui.notice(this, "已剪切 " + docs.size() + " 项");
             }));
-            items.add(new Ui.MenuItem(R.drawable.ic_package, "压缩",
+            items.add(new Ui.MenuItem(R.drawable.ic_archive, "压缩",
                     this::compressSelected));
-            items.add(new Ui.MenuItem(R.drawable.ic_package, "解压",
+            items.add(new Ui.MenuItem(R.drawable.ic_unarchive, "解压",
                     this::unzipSelected));
             items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
                     () -> confirmDeleteExternal(docs)));
@@ -2370,10 +2750,10 @@ public class DirectoryActivity extends Activity {
             if (f.isDirectory()) {
                 items.add(new Ui.MenuItem(R.drawable.ic_plus, "在此新建文件",
                         () -> promptCreateInternal(f, false)));
-                items.add(new Ui.MenuItem(R.drawable.ic_folder,
+                items.add(new Ui.MenuItem(R.drawable.ic_folder_plus,
                         "在此新建文件夹",
                         () -> promptCreateInternal(f, true)));
-                items.add(new Ui.MenuItem(R.drawable.ic_star, "加入书签",
+                items.add(new Ui.MenuItem(R.drawable.ic_bookmark, "加入书签",
                         () -> {
                             String p = f.getAbsolutePath();
                             if (prefs.bookmarks().contains(p)) {
@@ -2405,9 +2785,9 @@ public class DirectoryActivity extends Activity {
             refresh();
             Ui.notice(this, "已剪切 " + files.size() + " 项");
         }));
-        items.add(new Ui.MenuItem(R.drawable.ic_package, "压缩",
+        items.add(new Ui.MenuItem(R.drawable.ic_archive, "压缩",
                 this::compressSelected));
-        items.add(new Ui.MenuItem(R.drawable.ic_package, "解压",
+        items.add(new Ui.MenuItem(R.drawable.ic_unarchive, "解压",
                 this::unzipSelected));
         items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除", true,
                 () -> confirmDeleteInternal(files)));
@@ -2422,14 +2802,24 @@ public class DirectoryActivity extends Activity {
                 null, new String[]{"取消", "删除"},
                 new boolean[]{false, true},
                 new Ui.DialogButton[]{null, () -> {
-                    boolean ok = true;
-                    for (File f : files) {
-                        if (!Io.deleteRecursive(f)) ok = false;
-                        prefs.removeRecent(f.getAbsolutePath());
-                    }
-                    clearSelection();
-                    refresh();
-                    Ui.notice(this, ok ? "已删除" : "部分删除失败");
+                    // Big folders deleted on the UI thread froze
+                    // the page (ANR); compress/paste already run
+                    // in background, delete now does too.
+                    Ui.notice(this, "正在删除…");
+                    new Thread(() -> {
+                        boolean ok = true;
+                        for (File f : files) {
+                            if (!Io.deleteRecursive(f)) ok = false;
+                            prefs.removeRecent(f.getAbsolutePath());
+                        }
+                        final boolean done = ok;
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            clearSelection();
+                            refresh();
+                            Ui.notice(this, done ? "已删除" : "部分删除失败");
+                        });
+                    }).start();
                 }});
     }
 
@@ -2439,18 +2829,25 @@ public class DirectoryActivity extends Activity {
                 null, new String[]{"取消", "删除"},
                 new boolean[]{false, true},
                 new Ui.DialogButton[]{null, () -> {
-                    boolean ok = true;
-                    for (Doc d : docs) {
-                        try {
-                            if (!DocumentsContract.deleteDocument(
-                                    getContentResolver(), d.uri)) ok = false;
-                        } catch (Exception e) {
-                            ok = false;
+                    Ui.notice(this, "正在删除…");
+                    new Thread(() -> {
+                        boolean ok = true;
+                        for (Doc d : docs) {
+                            try {
+                                if (!DocumentsContract.deleteDocument(
+                                        getContentResolver(), d.uri)) ok = false;
+                            } catch (Exception e) {
+                                ok = false;
+                            }
                         }
-                    }
-                    clearSelection();
-                    refresh();
-                    Ui.notice(this, ok ? "已删除" : "部分删除失败");
+                        final boolean done = ok;
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            clearSelection();
+                            refresh();
+                            Ui.notice(this, done ? "已删除" : "部分删除失败");
+                        });
+                    }).start();
                 }});
     }
 

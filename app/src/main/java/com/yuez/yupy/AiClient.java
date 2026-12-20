@@ -12,7 +12,9 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeMap;
@@ -57,6 +59,14 @@ public final class AiClient {
     }
 
     private static final int MAX_ROUNDS = 96;
+    /** Streamed response budget per round (chars on the wire):
+     *  the non-stream path caps at 32M, the SSE path used to be
+     *  unbounded, so one endless/broken stream OOMed the app. */
+    private static final long MAX_STREAM_CHARS = 32_000_000L;
+    /** Tool calls executed per round; excess calls get a stub
+     *  result instead of running (a model emitting hundreds of
+     *  short write calls bypassed the result-size budget). */
+    private static final int MAX_TOOL_CALLS_PER_ROUND = 32;
 
     private final AiStore store;
     private final AiStore.Provider provider;
@@ -68,6 +78,54 @@ public final class AiClient {
      *  completed thinking and tool cards keep their order
      *  instead of collapsing into one merged blob. */
     public volatile JSONArray workSnapshot;
+    // Lazy snapshot: copying every message reference after each
+    // tool result was O(messages x tools). Keep ref + length and
+    // materialise only when stop/error actually reads it.
+    private volatile JSONArray workRef;
+    private volatile int workSnapshotLen;
+
+    private void markSnapshot(JSONArray work) {
+        workRef = work;
+        workSnapshotLen = work == null ? 0 : work.length();
+    }
+
+    /** Materialised snapshot as of the last completed round. */
+    public JSONArray snapshot() {
+        JSONArray work = workRef;
+        if (work == null) return workSnapshot;
+        int n = Math.min(workSnapshotLen, work.length());
+        JSONArray copy = new JSONArray();
+        for (int i = 0; i < n; i++) copy.put(work.opt(i));
+        return copy;
+    }
+
+    // Converted tool definitions are identical every round of a
+    // turn (same JSONArray instance): cache by identity+length
+    // instead of re-converting 80+ schemas per tool round.
+    private JSONArray cachedToolsSrc;
+    private int cachedToolsLen = -1;
+    private JSONArray cachedAnthropicTools;
+    private JSONArray cachedResponsesTools;
+    // Converted-message prefix caches, one per wire protocol.
+    // A tool turn appends assistant/tool messages and re-sends
+    // the whole history every round; converting all of it each
+    // time (tool-arg JSON re-parse, image data-URI substring,
+    // text re-concat) was O(rounds x history). Each entry is
+    // keyed by message-object identity plus a structural
+    // fingerprint (see fingerprintOf), so an unchanged prefix
+    // is reused and only appended/edited messages reconvert.
+    // Instance-scoped on purpose: one AiClient serves one turn,
+    // so nothing (least of all image payloads) is retained
+    // across conversations in a static cache. Only ever touched
+    // from the chat() thread, like the rest of the turn state.
+    private final PrefixCache wireCache = new PrefixCache();
+    private final PrefixCache anthropicCache = new PrefixCache();
+    private final PrefixCache anthropicSystemCache = new PrefixCache();
+    private final PrefixCache responsesCache = new PrefixCache();
+    /** Last assembled Anthropic system string + the segment
+     *  objects it was built from (identity-compared). */
+    private List<Object> cachedSystemSegments;
+    private String cachedSystemText;
     /** Chars streamed in the current round (retry guard). */
     private volatile int streamedThisRound;
     private volatile HttpURLConnection current;
@@ -131,7 +189,12 @@ public final class AiClient {
     }
 
     private boolean responseApi() {
-        return provider != null && provider.responseApi;
+        return provider != null && provider.responseApi && !anthropicApi();
+    }
+
+    private boolean anthropicApi() {
+        return provider != null && provider.protocol != null
+                && provider.protocol.toLowerCase(Locale.US).contains("anthropic");
     }
 
     private String chatUrl() {
@@ -139,6 +202,10 @@ public final class AiClient {
                 || provider.chatPath.trim().isEmpty()
                 ? "/chat/completions" : provider.chatPath.trim();
         if (!path.startsWith("/")) path = "/" + path;
+        if (anthropicApi() && path.endsWith("/chat/completions")) {
+            path = path.substring(0, path.length()
+                    - "/chat/completions".length()) + "/messages";
+        }
         if (responseApi() && path.endsWith("/chat/completions")) {
             path = path.substring(0, path.length()
                     - "/chat/completions".length()) + "/responses";
@@ -183,7 +250,13 @@ public final class AiClient {
                 String key = keys.next();
                 if ("model".equals(key) || "messages".equals(key)
                         || "input".equals(key) || "stream".equals(key)
-                        || "tools".equals(key)) continue;
+                        || "tools".equals(key) || "system".equals(key)
+                        || "reasoning".equals(key)
+                        || "reasoning_effort".equals(key)
+                        || "enable_thinking".equals(key)
+                        || "thinking".equals(key)
+                        || "chat_template_kwargs".equals(key)
+                        || "stream_options".equals(key)) continue;
                 payload.put(key, extra.opt(key));
             }
         } catch (Exception ignored) {
@@ -406,14 +479,24 @@ public final class AiClient {
                     ? probeModelDetail(id) : probeModelChat(id)));
         }
         pool.shutdown();
+        // Total deadline, not 60s per model: a long catalog with a
+        // dead gateway used to probe for many minutes. Remaining
+        // futures are cancelled and reported as inconclusive (-1).
+        long deadline = System.nanoTime()
+                + java.util.concurrent.TimeUnit.SECONDS.toNanos(90);
         for (int i = 0; i < futures.size(); i++) {
+            long left = deadline - System.nanoTime();
             try {
-                codes[i] = futures.get(i).get(60,
-                        java.util.concurrent.TimeUnit.SECONDS);
+                if (left <= 0) throw new java.util.concurrent
+                        .TimeoutException();
+                codes[i] = futures.get(i).get(left,
+                        java.util.concurrent.TimeUnit.NANOSECONDS);
             } catch (Exception e) {
                 codes[i] = -1;
+                futures.get(i).cancel(true);
             }
         }
+        pool.shutdownNow();
         return codes;
     }
 
@@ -859,6 +942,7 @@ public final class AiClient {
     }
 
     private static final int MAX_TOOL_IMAGES = 6;
+    private static final int MAX_TOOL_IMAGE_CHARS = 8_000_000;
 
     /**
      * Images embedded in a tool result JSON: a top-level
@@ -894,7 +978,7 @@ public final class AiClient {
     }
 
     private static void addToolImage(List<ToolImage> out, JSONObject obj) {
-        if (obj == null || out.size() >= MAX_TOOL_IMAGES) return;
+        if (obj == null || out.size() >= MAX_TOOL_IMAGES || obj.optBoolean("truncated", false)) return;
         String name = obj.optString("name", "").trim();
         String mime = obj.optString("mime", "").trim();
         String base64 = obj.optString("base64", "").trim();
@@ -913,6 +997,9 @@ public final class AiClient {
         }
         base64 = base64.replaceAll("\\s+", "");
         if (!isPlausibleBase64(base64)) return;
+        int used = 0;
+        for (ToolImage existing : out) used += existing.base64.length();
+        if (used + base64.length() > MAX_TOOL_IMAGE_CHARS) return;
         if (mime.isEmpty() || !mime.startsWith("image/")) {
             mime = "image/png";
         }
@@ -1024,28 +1111,391 @@ public final class AiClient {
     /**
      * Messages as they go on the wire for chat/completions: the
      * local tool-image marker never leaves the device (strict
-     * gateways reject unknown message fields). Only marked
-     * messages are copied; image payloads are shared by reference.
+     * gateways reject unknown message fields). Conversion
+     * deep-copies into the prefix cache (see wireMessage);
+     * image payload strings themselves are shared, being
+     * immutable.
      */
-    private static JSONArray wireMessages(JSONArray work) {
-        JSONArray out = new JSONArray();
-        for (int i = 0; i < work.length(); i++) {
-            JSONObject m = work.optJSONObject(i);
-            if (m == null || !m.has(TOOL_IMAGE_MARKER)) {
-                out.put(work.opt(i));
+    private static boolean hasLocalField(JSONObject m) {
+        java.util.Iterator<String> keys = m.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (TOOL_IMAGE_MARKER.equals(key) || key.startsWith("_")) return true;
+        }
+        return false;
+    }
+
+    /** Stop mid-tool-execution can persist assistant tool_calls
+     *  without every tool result; strict endpoints then 400 the
+     *  next turn. Stub the missing results in-place. */
+    private static void repairMissingToolResults(JSONArray work) {
+        try {
+            for (int i = 0; i < work.length(); i++) {
+                JSONObject m = work.optJSONObject(i);
+                if (m == null) continue;
+                JSONArray calls = m.optJSONArray("tool_calls");
+                if (calls == null || calls.length() == 0) continue;
+                java.util.Set<String> answered = new java.util.HashSet<>();
+                int j = i + 1;
+                while (j < work.length()) {
+                    JSONObject n = work.optJSONObject(j);
+                    if (n == null || !"tool".equals(n.optString("role"))) break;
+                    answered.add(n.optString("tool_call_id", ""));
+                    j++;
+                }
+                java.util.List<JSONObject> stubs = new java.util.ArrayList<>();
+                for (int k = 0; k < calls.length(); k++) {
+                    JSONObject call = calls.optJSONObject(k);
+                    if (call == null) continue;
+                    String id = call.optString("id", "");
+                    if (!id.isEmpty() && !answered.contains(id)) {
+                        JSONObject stub = new JSONObject();
+                        stub.put("role", "tool");
+                        stub.put("tool_call_id", id);
+                        stub.put("content",
+                                "用户已停止生成，工具未执行或结果未返回");
+                        stubs.add(stub);
+                    }
+                }
+                for (JSONObject stub : stubs) {
+                    // JSONArray has no insert; rebuild tail.
+                    java.util.List<Object> tail = new java.util.ArrayList<>();
+                    for (int t = j; t < work.length(); t++) tail.add(work.opt(t));
+                    while (work.length() > j) work.remove(work.length() - 1);
+                    work.put(stub);
+                    for (Object o : tail) work.put(o);
+                    j++;
+                }
+                i = j - 1;
+            }
+        } catch (Exception ignored) { }
+    }
+
+    // ---------- converted-message prefix cache ----------
+
+    /** One message -> its converted segment for one protocol.
+     *  Segment shape is protocol-private (wire: the message
+     *  object; Anthropic: AnthropicSegment or null; Responses:
+     *  List of items; Anthropic system: String or null) and is
+     *  never handed to a caller directly: assembly deep-copies
+     *  out of it, so payload mutation cannot poison the cache. */
+    private interface SegmentConverter {
+        Object convert(Object raw) throws Exception;
+    }
+
+    private static final class CachedSegment {
+        /** The exact work-array element this entry converted. */
+        final Object source;
+        /** Structural fingerprint of source at conversion time;
+         *  null when the message is uncacheable (too deep, too
+         *  many nodes, or a mutable non-JSON leaf), in which
+         *  case it reconverts every round. */
+        final List<Object> fingerprint;
+        final Object segment;
+
+        CachedSegment(Object source, List<Object> fingerprint,
+                      Object segment) {
+            this.source = source;
+            this.fingerprint = fingerprint;
+            this.segment = segment;
+        }
+    }
+
+    /** Entries aligned by work-array index. */
+    private static final class PrefixCache {
+        final ArrayList<CachedSegment> entries = new ArrayList<>();
+    }
+
+    /** Anthropic segment before same-role merging: merging is an
+     *  assembly step over segments, because whether a message
+     *  merges depends on its predecessor, while its blocks do
+     *  not. Caching pre-merge blocks keeps an appended tool
+     *  result from mutating the cached prefix it merges into. */
+    private static final class AnthropicSegment {
+        final String role;
+        final JSONArray blocks;
+
+        AnthropicSegment(String role, JSONArray blocks) {
+            this.role = role;
+            this.blocks = blocks;
+        }
+    }
+
+    /**
+     * Segments for every message in work, reusing the cached
+     * prefix. A position hits only when the element is the same
+     * object AND its fingerprint still matches, so in-place
+     * edits (content replaced, image URL swapped, tool args
+     * rewritten, nested part changed) and element replacement
+     * both miss and reconvert exactly that message; neighbours
+     * keep their entries because segments are per-message
+     * independent (Anthropic merging happens at assembly).
+     * Truncation drops the tail entries outright, releasing the
+     * removed messages instead of resurrecting them if the
+     * array later regrows with different content.
+     */
+    private List<Object> cachedSegments(PrefixCache cache,
+                                        JSONArray work,
+                                        SegmentConverter converter)
+            throws Exception {
+        int n = work.length();
+        while (cache.entries.size() > n) {
+            cache.entries.remove(cache.entries.size() - 1);
+        }
+        List<Object> segments = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Object raw = work.opt(i);
+            CachedSegment hit = i < cache.entries.size()
+                    ? cache.entries.get(i) : null;
+            if (hit != null && hit.source == raw
+                    && hit.fingerprint != null
+                    && fingerprintMatches(hit.fingerprint, raw)) {
+                segments.add(hit.segment);
                 continue;
             }
-            JSONObject copy = new JSONObject();
-            java.util.Iterator<String> keys = m.keys();
+            // Fingerprint first: it describes the state being
+            // converted, so a mutation landing mid-conversion
+            // mismatches next round and reconverts instead of
+            // being silently adopted as the cached state.
+            List<Object> fingerprint = fingerprintOf(raw);
+            Object segment = converter.convert(raw);
+            CachedSegment entry =
+                    new CachedSegment(raw, fingerprint, segment);
+            if (i < cache.entries.size()) cache.entries.set(i, entry);
+            else cache.entries.add(entry);
+            segments.add(segment);
+        }
+        return segments;
+    }
+
+    /** Depth/node caps for fingerprinting. Past them the
+     *  message is uncacheable rather than risking unbounded
+     *  recursion on a cyclic or pathological JSON tree. Real
+     *  messages are a handful of levels and nodes. */
+    private static final int MAX_FINGERPRINT_DEPTH = 64;
+    private static final int MAX_FINGERPRINT_NODES = 65536;
+
+    /**
+     * Exact structural fingerprint as a flat preorder token
+     * list: container identity + size, then key identities and
+     * child subtrees; leaves by identity. Identity is exact
+     * here, not a hash: Strings/Numbers/Booleans are immutable,
+     * so the same leaf object cannot have changed content, and
+     * any replacement (even with equal text, e.g. an edited
+     * message or a swapped image data URI) is a different
+     * object and misses. That also keeps validation O(nodes)
+     * with no character scanning, so a multi-MB image string
+     * costs one reference compare per round, not a re-hash.
+     * Key order is part of the fingerprint; a reorder misses
+     * and reconverts, which is safe. Returns null when
+     * uncacheable (caps exceeded, or a mutable non-JSON leaf
+     * whose in-place mutation identity could not detect).
+     */
+    private static List<Object> fingerprintOf(Object root) {
+        List<Object> tokens = new ArrayList<>();
+        int[] nodes = {0};
+        return fingerprintInto(root, 0, tokens, nodes) ? tokens : null;
+    }
+
+    private static boolean fingerprintInto(Object node, int depth,
+                                           List<Object> tokens,
+                                           int[] nodes) {
+        if (++nodes[0] > MAX_FINGERPRINT_NODES) return false;
+        if (node instanceof JSONObject) {
+            if (depth > MAX_FINGERPRINT_DEPTH) return false;
+            JSONObject obj = (JSONObject) node;
+            tokens.add(obj);
+            tokens.add(Integer.valueOf(obj.length()));
+            Iterator<String> keys = obj.keys();
             while (keys.hasNext()) {
                 String key = keys.next();
-                if (TOOL_IMAGE_MARKER.equals(key)) continue;
-                try {
-                    copy.put(key, m.opt(key));
-                } catch (Exception ignored) {
+                tokens.add(key);
+                if (!fingerprintInto(obj.opt(key), depth + 1,
+                        tokens, nodes)) return false;
+            }
+            return true;
+        }
+        if (node instanceof JSONArray) {
+            if (depth > MAX_FINGERPRINT_DEPTH) return false;
+            JSONArray array = (JSONArray) node;
+            tokens.add(array);
+            tokens.add(Integer.valueOf(array.length()));
+            for (int i = 0; i < array.length(); i++) {
+                if (!fingerprintInto(array.opt(i), depth + 1,
+                        tokens, nodes)) return false;
+            }
+            return true;
+        }
+        if (!isImmutableLeaf(node)) return false;
+        tokens.add(node);
+        return true;
+    }
+
+    private static boolean fingerprintMatches(List<Object> tokens,
+                                              Object root) {
+        int[] cursor = {0};
+        return fingerprintMatchInto(tokens, cursor, root, 0)
+                && cursor[0] == tokens.size();
+    }
+
+    private static boolean fingerprintMatchInto(List<Object> tokens,
+                                                int[] cursor,
+                                                Object node, int depth) {
+        if (depth > MAX_FINGERPRINT_DEPTH + 1
+                || cursor[0] >= tokens.size()) return false;
+        Object token = tokens.get(cursor[0]++);
+        if (node instanceof JSONObject) {
+            // A container where a leaf was cached (or a different
+            // container object) mismatches on identity alone.
+            if (token != node || cursor[0] >= tokens.size()) return false;
+            Object size = tokens.get(cursor[0]++);
+            JSONObject obj = (JSONObject) node;
+            if (!(size instanceof Integer)
+                    || ((Integer) size).intValue() != obj.length()) {
+                return false;
+            }
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                if (cursor[0] >= tokens.size()
+                        || tokens.get(cursor[0]++) != key) return false;
+                if (!fingerprintMatchInto(tokens, cursor,
+                        obj.opt(key), depth + 1)) return false;
+            }
+            return true;
+        }
+        if (node instanceof JSONArray) {
+            if (token != node || cursor[0] >= tokens.size()) return false;
+            Object size = tokens.get(cursor[0]++);
+            JSONArray array = (JSONArray) node;
+            if (!(size instanceof Integer)
+                    || ((Integer) size).intValue() != array.length()) {
+                return false;
+            }
+            for (int i = 0; i < array.length(); i++) {
+                if (!fingerprintMatchInto(tokens, cursor,
+                        array.opt(i), depth + 1)) return false;
+            }
+            return true;
+        }
+        return token == node;
+    }
+
+    private static boolean isImmutableLeaf(Object node) {
+        return node == null || node == JSONObject.NULL
+                || node instanceof String
+                || node instanceof Boolean
+                || node instanceof Character
+                || node instanceof Byte || node instanceof Short
+                || node instanceof Integer || node instanceof Long
+                || node instanceof Float || node instanceof Double
+                || node instanceof java.math.BigInteger
+                || node instanceof java.math.BigDecimal;
+    }
+
+    /** Deep copy of a JSON tree; immutable leaves are shared.
+     *  Iterative so a deeply nested tool-arg object cannot blow
+     *  the stack here (payload serialization is the caller's
+     *  existing recursion). This is what assembly hands out:
+     *  mutating a returned payload never reaches the cache. */
+    private static Object deepCopyJson(Object node) throws Exception {
+        if (!(node instanceof JSONObject)
+                && !(node instanceof JSONArray)) return node;
+        Object rootCopy = node instanceof JSONObject
+                ? new JSONObject() : new JSONArray();
+        // Containers on the current path, for cycle detection:
+        // a self-referencing tree must fail here instead of
+        // looping forever (shared non-cyclic subtrees are fine,
+        // they leave the path when their frame pops).
+        java.util.Set<Object> path = java.util.Collections
+                .newSetFromMap(new java.util.IdentityHashMap<>());
+        path.add(node);
+        ArrayDeque<Object[]> stack = new ArrayDeque<>();
+        stack.push(new Object[]{node, rootCopy, null, 0});
+        while (!stack.isEmpty()) {
+            Object[] frame = stack.peek();
+            Object src = frame[0];
+            if (src instanceof JSONObject) {
+                Iterator<String> keys = (Iterator<String>) frame[2];
+                if (keys == null) {
+                    keys = ((JSONObject) src).keys();
+                    frame[2] = keys;
+                }
+                if (!keys.hasNext()) {
+                    stack.pop();
+                    path.remove(src);
+                    continue;
+                }
+                String key = keys.next();
+                Object child = ((JSONObject) src).opt(key);
+                Object childCopy = shallowCopyJson(child);
+                ((JSONObject) frame[1]).put(key,
+                        childCopy == null ? JSONObject.NULL : childCopy);
+                if (childCopy != child) {
+                    if (!path.add(child)) {
+                        throw new IllegalStateException(
+                                "cyclic JSON message");
+                    }
+                    stack.push(new Object[]{child, childCopy, null, 0});
+                }
+            } else {
+                JSONArray srcArray = (JSONArray) src;
+                int index = (Integer) frame[3];
+                if (index >= srcArray.length()) {
+                    stack.pop();
+                    path.remove(src);
+                    continue;
+                }
+                frame[3] = index + 1;
+                Object child = srcArray.opt(index);
+                Object childCopy = shallowCopyJson(child);
+                ((JSONArray) frame[1]).put(childCopy);
+                if (childCopy != child) {
+                    if (!path.add(child)) {
+                        throw new IllegalStateException(
+                                "cyclic JSON message");
+                    }
+                    stack.push(new Object[]{child, childCopy, null, 0});
                 }
             }
-            out.put(copy);
+        }
+        return rootCopy;
+    }
+
+    /** Empty container for containers, the leaf itself otherwise;
+     *  identity change signals "needs filling" to deepCopyJson. */
+    private static Object shallowCopyJson(Object node) {
+        if (node instanceof JSONObject) return new JSONObject();
+        if (node instanceof JSONArray) return new JSONArray();
+        return node;
+    }
+
+    /** One message as it goes on the wire for chat/completions:
+     *  local fields stripped, everything else deep-copied so
+     *  the cached segment shares no container with the source
+     *  history (previously unmarked messages were shared by
+     *  reference into the payload). */
+    private static Object wireMessage(Object raw) throws Exception {
+        if (!(raw instanceof JSONObject)) return raw;
+        JSONObject m = (JSONObject) raw;
+        if (!hasLocalField(m)) return deepCopyJson(m);
+        JSONObject copy = new JSONObject();
+        Iterator<String> keys = m.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (TOOL_IMAGE_MARKER.equals(key)
+                    || key.startsWith("_")) continue;
+            Object value = deepCopyJson(m.opt(key));
+            copy.put(key, value == null ? JSONObject.NULL : value);
+        }
+        return copy;
+    }
+
+    private JSONArray wireMessages(JSONArray work) throws Exception {
+        JSONArray out = new JSONArray();
+        for (Object segment : cachedSegments(
+                wireCache, work, AiClient::wireMessage)) {
+            out.put(deepCopyJson(segment));
         }
         return out;
     }
@@ -1062,6 +1512,15 @@ public final class AiClient {
         /** Stream ended abnormally (drop / truncated tool call):
          *  the turn must auto-continue instead of ending here. */
         boolean dropped;
+        String streamErrorMessage = "";
+        boolean incomplete;
+        boolean terminal;
+        boolean fatalError;
+        String reasoningSource = "";
+        /** Anthropic thinking-block signature, replayed verbatim. */
+        String thinkingSignature = "";
+        /** Raw Responses reasoning items (JSON array text) for replay. */
+        String responsesReasoning = "";
     }
 
     /** HTTP failure carrying its status for retry decisions. */
@@ -1070,6 +1529,17 @@ public final class AiClient {
         HttpStatusException(int code, String message) {
             super(message);
             this.code = code;
+        }
+    }
+
+    /** Backoff that wakes within 100ms of a stop tap instead of
+     *  sleeping out the full 1.5/4/9s with WakeLock held. */
+    private void sleepCancellable(long ms) throws InterruptedException {
+        long end = System.currentTimeMillis() + ms;
+        while (!cancelled) {
+            long left = end - System.currentTimeMillis();
+            if (left <= 0) return;
+            Thread.sleep(Math.min(100, left));
         }
     }
 
@@ -1097,14 +1567,17 @@ public final class AiClient {
         // the caller's history (a serialize+reparse deep copy of a
         // long, image-carrying context was a multi-MB transient on
         // every send). The tool loop only appends new messages and
-        // stripReasoning/wireMessages copy-on-write the few existing
-        // ones they change, so shared messages are never mutated.
+        // stripReasoning copies-on-write the few existing ones it
+        // changes, so shared messages are never mutated; wire
+        // conversion deep-copies into the prefix cache instead of
+        // sharing them into the payload.
         JSONArray work = new JSONArray();
         if (messages != null) {
             for (int i = 0; i < messages.length(); i++) {
                 work.put(messages.opt(i));
             }
         }
+        repairMissingToolResults(work);
         if (!configured()) {
             cb.onError("AI 未配置：先在设置里填供应商 Base URL 并选择模型");
             return;
@@ -1142,11 +1615,22 @@ public final class AiClient {
                             | ToolsUnsupportedException e) {
                         throw e;
                     } catch (Exception e) {
+                        boolean timeout = e instanceof
+                                java.net.SocketTimeoutException;
                         if (cancelled || streamedThisRound > 0
-                                || attempt >= 3 || !retryable(e)) {
+                                || attempt >= 3 || !retryable(e)
+                                || (timeout && attempt >= 1)) {
+                            // First-byte timeouts retry once, then
+                            // surface a clear error in-chat instead
+                            // of four silent 45s waits.
+                            if (timeout) throw new Exception(
+                                    "AI 接口长时间没有返回内容"
+                                    + "（已自动重试一次），"
+                                    + "可能是模型思考太久或网关卡住，"
+                                    + "换个模型或稍后重试。");
                             throw e;
                         }
-                        Thread.sleep(attempt == 0 ? 1500
+                        sleepCancellable(attempt == 0 ? 1500
                                 : attempt == 1 ? 4000 : 9000);
                         if (cancelled) {
                             finishCancelled(cb, fullText, work, "");
@@ -1154,8 +1638,18 @@ public final class AiClient {
                         }
                     }
                 }
-                if (r.dropped && r.toolCalls.isEmpty()
-                        && autoContinues < 3 && !cancelled) {
+                if (r.fatalError) {
+                    fullText.append(r.content);
+                    try { cb.onErrorHistory(work); } catch (Exception ignored) {}
+                    cb.onError(r.streamErrorMessage.isEmpty()
+                            ? "接口返回错误" : r.streamErrorMessage);
+                    return;
+                }
+                if (r.dropped && autoContinues < 5 && !cancelled) {
+                    // Truncated/filtered stream: tool calls in it
+                    // are not confirmed complete, never execute
+                    // them; auto-continue re-issues whole.
+                    r.toolCalls.clear();
                     // Mid-stream drop: keep the partial text and
                     // ask the model to continue from the break
                     // point in the next round instead of ending
@@ -1168,16 +1662,26 @@ public final class AiClient {
                     if (!r.reasoning.isEmpty()) {
                         partialMsg.put("reasoning_content", r.reasoning);
                     }
+                    if (!r.thinkingSignature.isEmpty()) {
+                        partialMsg.put("_thinking_signature",
+                                r.thinkingSignature);
+                    }
                     work.put(partialMsg);
                     JSONObject cont = new JSONObject();
                     cont.put("role", "user");
                     cont.put("content", "（网络中断，上一条回复被截断）"
                             + "请从截断处继续，不要重复已输出的内容，"
                             + "也不要提及这次中断。");
+                    cont.put("_auto_continue", true);
                     work.put(cont);
                     reportUsage(r, promptSnapshot, cb);
-                    Thread.sleep(1200);
+                    sleepCancellable(1200);
                     continue;
+                }
+                if (!r.dropped) autoContinues = 0;
+                else if (autoContinues >= 5) {
+                    r.content = r.content
+                            + "\n\n（回复多次中断，以上内容可能不完整）";
                 }
                 fullText.append(r.content);
 
@@ -1192,6 +1696,13 @@ public final class AiClient {
                 if (!r.reasoning.isEmpty()) {
                     assistant.put("reasoning_content", r.reasoning);
                 }
+                if (!r.thinkingSignature.isEmpty()) {
+                    assistant.put("_thinking_signature", r.thinkingSignature);
+                }
+                if (!r.responsesReasoning.isEmpty()) {
+                    assistant.put("_responses_reasoning",
+                            r.responsesReasoning);
+                }
                 if (!r.toolCalls.isEmpty()) {
                     JSONArray calls = new JSONArray();
                     for (int i = 0; i < r.toolCalls.size(); i++) {
@@ -1204,7 +1715,7 @@ public final class AiClient {
                     assistant.put("tool_calls", calls);
                 }
                 work.put(assistant);
-                workSnapshot = snapshotOf(work);
+                markSnapshot(work);
 
                 reportUsage(r, promptSnapshot, cb);
 
@@ -1228,6 +1739,14 @@ public final class AiClient {
                         retryAssistant.put("content", retry.content);
                         if (!retry.reasoning.isEmpty()) {
                             retryAssistant.put("reasoning_content", retry.reasoning);
+                        }
+                        if (!retry.thinkingSignature.isEmpty()) {
+                            retryAssistant.put("_thinking_signature",
+                                    retry.thinkingSignature);
+                        }
+                        if (!retry.responsesReasoning.isEmpty()) {
+                            retryAssistant.put("_responses_reasoning",
+                                    retry.responsesReasoning);
                         }
                         if (!retry.toolCalls.isEmpty()) {
                             // The nudge worked and the model wants
@@ -1276,6 +1795,7 @@ public final class AiClient {
                 // results of one assistant turn is rejected by
                 // strict OpenAI-compatible endpoints.
                 List<JSONObject> pendingImageMsgs = new ArrayList<>();
+                long roundImageChars = 0;
                 for (JSONObject call : r.toolCalls) {
                     JSONObject fn = call.optJSONObject("function");
                     String name = fn == null ? "" : fn.optString("name", "");
@@ -1330,9 +1850,21 @@ public final class AiClient {
                     }
                     toolMsg.put("content", modelResult);
                     work.put(toolMsg);
-                    workSnapshot = snapshotOf(work);
+                    markSnapshot(work);
                     if (!images.isEmpty()) {
-                        pendingImageMsgs.add(toolImageMessage(name, images));
+                        // Per-result cap exists in parseToolImages;
+                        // aggregate per round too, or many calls
+                        // each under the cap blow the context.
+                        long imgChars = 0;
+                        for (ToolImage im : images) {
+                            imgChars += im.base64.length();
+                        }
+                        if (roundImageChars + imgChars
+                                <= MAX_TOOL_IMAGE_CHARS) {
+                            roundImageChars += imgChars;
+                            pendingImageMsgs.add(
+                                    toolImageMessage(name, images));
+                        }
                     }
                 }
                 for (JSONObject imageMsg : pendingImageMsgs) {
@@ -1392,7 +1924,16 @@ public final class AiClient {
         if (messages == null) return;
         for (int i = 0; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
-            if (m != null && (m.has("reasoning_content")
+            // Assistant messages carrying tool_calls keep their
+            // reasoning regardless of the pass-back switch:
+            // DeepSeek-class providers 400 when a tool round's
+            // reasoning_content is dropped, and Anthropic signed
+            // thinking must replay with its tool_use.
+            boolean signedToolThinking = m != null
+                    && m.optJSONArray("tool_calls") != null
+                    && m.optJSONArray("tool_calls").length() > 0;
+            if (m != null && !signedToolThinking
+                    && (m.has("reasoning_content")
                     || m.has("reasoning"))) {
                 // Copy-on-write: work shares message objects with
                 // the stored history, which keeps its reasoning.
@@ -1405,15 +1946,10 @@ public final class AiClient {
         }
     }
 
-    private static JSONArray snapshotOf(JSONArray work) {
-        JSONArray copy = new JSONArray();
-        for (int i = 0; i < work.length(); i++) copy.put(work.opt(i));
-        return copy;
-    }
 
     private void finishCancelled(Callback cb, StringBuilder fullText,
                                  JSONArray work, String partial) {
-        workSnapshot = snapshotOf(work);
+        markSnapshot(work);
         try {
             if (partial != null && !partial.isEmpty()) {
                 fullText.append(partial);
@@ -1476,13 +2012,45 @@ public final class AiClient {
         if (cancelled) throw new CancelledException("");
         boolean includeUsage = true;
         boolean includeEffort = true;
+        boolean includeDisable = true;
+        AiStore.ModelConfig cfg0 = modelConfig();
+        int anthropicCap = cfg0 != null && cfg0.contextLength > 0
+                ? Math.max(4096, Math.min(32768,
+                        cfg0.contextLength / 2))
+                : 32768;
         while (true) {
             JSONObject payload = new JSONObject();
             payload.put("model", model);
             payload.put("stream", true);
-            if (responseApi()) {
+            if (anthropicApi()) {
+                payload.put("max_tokens", anthropicCap);
+                String system = anthropicSystem(work);
+                if (!system.isEmpty()) payload.put("system", system);
+                payload.put("messages", anthropicMessages(work));
+                if (tools != null) {
+                    if (cachedToolsSrc != tools
+                            || cachedToolsLen != tools.length()
+                            || cachedAnthropicTools == null) {
+                        cachedToolsSrc = tools;
+                        cachedToolsLen = tools.length();
+                        cachedAnthropicTools = anthropicTools(tools);
+                        cachedResponsesTools = null;
+                    }
+                    payload.put("tools", cachedAnthropicTools);
+                }
+            } else if (responseApi()) {
                 payload.put("input", responsesInput(work));
-                if (tools != null) payload.put("tools", responsesTools(tools));
+                if (tools != null) {
+                    if (cachedToolsSrc != tools
+                            || cachedToolsLen != tools.length()
+                            || cachedResponsesTools == null) {
+                        cachedToolsSrc = tools;
+                        cachedToolsLen = tools.length();
+                        cachedResponsesTools = responsesTools(tools);
+                        cachedAnthropicTools = null;
+                    }
+                    payload.put("tools", cachedResponsesTools);
+                }
             } else {
                 payload.put("messages", wireMessages(work));
                 if (includeUsage) {
@@ -1495,22 +2063,69 @@ public final class AiClient {
                     payload.put("tool_choice", "auto");
                 }
             }
-            if (includeEffort && store != null && reasoningEnabled()) {
-                int depth = store.thinkingDepth();
-                payload.put("reasoning_effort",
-                        depth < 25 ? "low" : depth < 60 ? "medium" : "high");
+            if (store != null && reasoningEnabled()) {
+                if (includeEffort) {
+                    int depth = store.thinkingDepth();
+                    String effort = depth < 25 ? "low"
+                            : depth < 60 ? "medium" : "high";
+                    if (responseApi()) {
+                        JSONObject reasoning = new JSONObject();
+                        reasoning.put("effort", effort);
+                        payload.put("reasoning", reasoning);
+                        // Stateless tool rounds must replay the
+                        // reasoning item; encrypted_content is the
+                        // only portable form of it.
+                        payload.put("include", new JSONArray()
+                                .put("reasoning.encrypted_content"));
+                    } else if (anthropicApi()) {
+                        JSONObject thinking = new JSONObject();
+                        thinking.put("type", "enabled");
+                        int budget = "low".equals(effort) ? 1024
+                                        : "medium".equals(effort) ? 4096 : 8192;
+                        budget = Math.max(1024,
+                                Math.min(budget, anthropicCap - 1024));
+                        thinking.put("budget_tokens", budget);
+                        payload.put("thinking", thinking);
+                        payload.put("max_tokens", anthropicCap);
+                    } else {
+                        payload.put("reasoning_effort", effort);
+                    }
+                }
+            } else if (includeDisable && responseApi()) {
+                JSONObject reasoning = new JSONObject();
+                reasoning.put("effort", "none");
+                payload.put("reasoning", reasoning);
+            } else if (includeDisable && !anthropicApi()) {
+                // Thinking switch off must actually stop the model
+                // thinking, not just hide it: previously no param
+                // was sent, reasoning models streamed minutes of
+                // reasoning_content that emitReasoning dropped,
+                // so the reply looked blank/non-streaming until
+                // content finally arrived (Yue, real device).
+                // Cover the common gateway conventions; a 400
+                // naming any of them retries without them below.
+                payload.put("enable_thinking", false);
+                JSONObject thinking = new JSONObject();
+                thinking.put("type", "disabled");
+                payload.put("thinking", thinking);
+                JSONObject kwargs = new JSONObject();
+                kwargs.put("enable_thinking", false);
+                payload.put("chat_template_kwargs", kwargs);
             }
             applyCustomBody(payload);
 
             HttpURLConnection conn = connect(chatUrl(), "POST");
+            // First-byte deadline: a gateway that accepts the
+            // request then goes silent used to hang the turn for
+            // the full 300s read timeout with a blank reply.
+            // 45s to response headers; readStream then relaxes
+            // to a 120s idle timeout once data is flowing.
+            conn.setReadTimeout(90_000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Accept", "text/event-stream");
             // No gzip / proxy buffering: tokens must arrive (and render)
             // one by one, not in decompressed batches.
             conn.setRequestProperty("Accept-Encoding", "identity");
-            conn.setRequestProperty("Accept", "text/event-stream");
-            conn.setRequestProperty("Cache-Control", "no-cache");
-            conn.setRequestProperty("X-Accel-Buffering", "no");
             conn.setRequestProperty("Cache-Control", "no-cache");
             conn.setRequestProperty("X-Accel-Buffering", "no");
             current = conn;
@@ -1529,15 +2144,33 @@ public final class AiClient {
                         continue;
                     }
                     if (includeEffort && code == 400
-                            && lower.contains("reasoning")) {
+                            && (lower.contains("reasoning")
+                                    || lower.contains("thinking")
+                                    || lower.contains("budget_tokens"))) {
                         includeEffort = false;
+                        continue;
+                    }
+                    if (includeDisable && code == 400
+                            && (lower.contains("enable_thinking")
+                                    || lower.contains("thinking")
+                                    || lower.contains("reasoning")
+                                    || lower.contains(
+                                            "chat_template"))) {
+                        includeDisable = false;
+                        continue;
+                    }
+                    if (anthropicApi() && code == 400
+                            && lower.contains("max_tokens")
+                            && anthropicCap > 4096) {
+                        anthropicCap = Math.max(4096,
+                                anthropicCap / 2);
                         continue;
                     }
                     if (tools != null && code == 400
                             && (lower.contains("tool") || lower.contains("function"))) {
                         throw new ToolsUnsupportedException(friendly(code, body));
                     }
-                    throw new Exception(friendly(code, body));
+                    throw new HttpStatusException(code, friendly(code, body));
                 }
                 return readStream(conn, cb);
             } catch (CancelledException | ToolsUnsupportedException e) {
@@ -1552,6 +2185,25 @@ public final class AiClient {
         }
     }
 
+    private static String readBoundedLine(BufferedReader reader)
+            throws Exception {
+        StringBuilder line = new StringBuilder();
+        int ch;
+        boolean any = false;
+        while ((ch = reader.read()) >= 0) {
+            any = true;
+            if (ch == '\n') break;
+            if (ch != '\r') {
+                line.append((char) ch);
+                if (line.length() > 8_000_000) {
+                    throw new java.io.IOException(
+                            "响应单行过大，已中止读取");
+                }
+            }
+        }
+        return any ? line.toString() : null;
+    }
+
     private RoundResult readStream(HttpURLConnection conn, Callback cb) throws Exception {
         RoundResult result = new RoundResult();
         StringBuilder content = new StringBuilder();
@@ -1562,43 +2214,114 @@ public final class AiClient {
         boolean sawDone = false;
         boolean streamError = false;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                conn.getInputStream(), StandardCharsets.UTF_8), 1024)) {
+                conn.getInputStream(), StandardCharsets.UTF_8), 8192)) {
             String line;
-            while ((line = reader.readLine()) != null) {
+            long streamChars = 0;
+            StringBuilder pendingData = new StringBuilder();
+            boolean fromPending = false;
+            boolean firstLine = true;
+            while ((line = readBoundedLine(reader)) != null) {
+                streamChars += line.length() + 1L;
+                if (streamChars > MAX_STREAM_CHARS) {
+                    throw new java.io.IOException(
+                            "响应过大（上限 32MB），已中止读取");
+                }
+                if (firstLine) {
+                    firstLine = false;
+                    conn.setReadTimeout(120_000);
+                }
                 if (cancelled) throw new CancelledException(content.toString());
-                if (raw.length() < 200000) raw.append(line).append('\n');
+                if (!sawSse) raw.append(line).append('\n');
                 String trimmed = Io.stripBom(line.trim());
+                fromPending = false;
+                if (trimmed.isEmpty()) {
+                    if (pendingData.length() == 0) continue;
+                    trimmed = "data:" + pendingData.toString();
+                    pendingData.setLength(0);
+                    fromPending = true;
+                }
                 if (!trimmed.startsWith("data:")) continue;
                 sawSse = true;
                 String data = trimmed.substring(5).trim();
-                if (data.equals("[DONE]")) { sawDone = true; break; }
+                if (data.equals("[DONE]")) { if (pendingData.length() > 0) streamError = true; sawDone = true; break; }
                 if (data.isEmpty()) continue;
                 JSONObject chunk;
                 try {
                     chunk = new JSONObject(data);
                 } catch (Exception ignored) {
-                    continue;
+                    if (fromPending) {
+                        // Bad event dispatched at blank line: drop
+                        // it, never poison the next event.
+                        streamError = true;
+                        continue;
+                    }
+                    // SSE allows one event split over several
+                    // data: lines; join until JSON parses.
+                    if (pendingData.length() > 0) pendingData.append('\n');
+                    pendingData.append(data);
+                    try {
+                        chunk = new JSONObject(pendingData.toString());
+                        pendingData.setLength(0);
+                    } catch (Exception stillBad) {
+                        if (pendingData.length() > 1000000) {
+                            pendingData.setLength(0);
+                        }
+                        continue;
+                    }
                 }
                 applyUsage(chunk, result);
+                JSONObject chunkError = chunk.optJSONObject("error");
+                if (chunkError != null) {
+                    result.fatalError = true;
+                    result.terminal = true;
+                    result.streamErrorMessage =
+                            chunkError.optString("message", "stream error");
+                    if (content.length() == 0 && callsByIndex.isEmpty()) {
+                        throw new java.io.IOException(
+                                result.streamErrorMessage);
+                    }
+                    continue;
+                }
+                if (anthropicApi()) {
+                    parseAnthropicEvent(chunk, result, content, reasoningAll,
+                            callsByIndex, cb);
+                    if (result.terminal) break;
+                    continue;
+                }
                 if (responseApi()) {
                     parseResponsesEvent(chunk, result, content, reasoningAll,
                             callsByIndex, cb);
+                    if (result.terminal) break;
                     continue;
                 }
                 JSONArray choices = chunk.optJSONArray("choices");
                 if (choices == null || choices.length() == 0) continue;
                 JSONObject choice = choices.optJSONObject(0);
                 if (choice == null) continue;
-                if (!choice.isNull("finish_reason")
-                        && !choice.optString("finish_reason", "")
-                                .isEmpty()) {
-                    sawDone = true;
+                String finish = choice.optString("finish_reason", "");
+                if (!choice.isNull("finish_reason") && !finish.isEmpty()) {
+                    if ("length".equals(finish)
+                            || "content_filter".equals(finish)) {
+                        // Truncated by token limit: auto-continue
+                        // instead of ending mid-answer.
+                        result.incomplete = true;
+                    } else if ("error".equals(finish)) {
+                        streamError = true;
+                    } else {
+                        sawDone = true;
+                        // Usage usually follows immediately; do not
+                        // wait the full idle timeout if the gateway
+                        // keeps the connection open without [DONE].
+                        conn.setReadTimeout(2000);
+                    }
                 }
                 JSONObject delta = choice.optJSONObject("delta");
                 if (delta == null) delta = choice.optJSONObject("message");
                 if (delta == null) continue;
                 String reasoning = optText(delta, "reasoning_content");
                 if (reasoning.isEmpty()) reasoning = optText(delta, "reasoning");
+                if (reasoning.isEmpty()) reasoning = optText(delta, "reasoning_text");
+                if (reasoning.isEmpty()) reasoning = optText(delta, "thinking");
                 if (!reasoning.isEmpty()) {
                     reasoningAll.append(reasoning);
                     emitReasoning(cb, reasoning);
@@ -1612,22 +2335,27 @@ public final class AiClient {
                 if (fragments != null) mergeToolFragments(callsByIndex, fragments);
             }
         } catch (CancelledException e) {
+            flushToolArguments(callsByIndex.values());
             throw e;
         } catch (Exception e) {
+            flushToolArguments(callsByIndex.values());
             if (cancelled) throw new CancelledException(content.toString());
-            if (content.length() == 0 && callsByIndex.isEmpty()
+            if (sawDone || result.terminal) {
+                // Terminal already received; keep-alive timeout
+                // after completion is not a truncation.
+            } else if (content.length() == 0 && callsByIndex.isEmpty()
                     && reasoningAll.length() == 0) throw e;
             // Mid-stream drop after partial content: keep what
             // arrived and flag it so the caller auto-continues
             // instead of treating the truncation as the end.
-            streamError = true;
+            if (!sawDone && !result.terminal) streamError = true;
         }
         if (!sawSse && content.length() == 0 && callsByIndex.isEmpty()) {
-            parseWholeJson(raw.toString(), result, content, callsByIndex, cb);
+            parseWholeJson(raw.toString(), result, content, reasoningAll, callsByIndex, cb);
         }
         result.content = content.toString();
-        result.reasoning = reasoningEnabled()
-                ? reasoningAll.toString() : "";
+        result.reasoning = reasoningAll.toString();
+        flushToolArguments(callsByIndex.values());
         result.toolCalls = new ArrayList<>(callsByIndex.values());
         // Truncated tool calls (arguments cut mid-JSON by a drop)
         // must not execute: drop them and auto-continue so the
@@ -1637,19 +2365,23 @@ public final class AiClient {
             JSONObject fn = call.optJSONObject("function");
             String name = fn == null ? "" : fn.optString("name", "");
             String args = fn == null ? "" : fn.optString("arguments", "");
-            if (name.isEmpty()) { badCall = true; break; }
+            if (name.isEmpty() || (fn != null && fn.optBoolean("_args_too_large"))) { badCall = true; break; }
             if (!args.trim().isEmpty()) {
                 try { new JSONObject(args); }
                 catch (Exception bad) { badCall = true; break; }
             }
         }
         if (badCall) result.toolCalls.clear();
-        result.dropped = sawSse && (streamError || badCall
-                || (!sawDone && !responseApi()
+        if (sawSse && (responseApi() || anthropicApi())
+                && !result.terminal) result.incomplete = true;
+        result.dropped = (result.incomplete && !result.fatalError)
+                || (sawSse && (streamError || badCall
+                || (!sawDone && !responseApi() && !anthropicApi()
                         && (content.length() > 0
-                                || !callsByIndex.isEmpty())));
+                                || !callsByIndex.isEmpty()))));
         if (result.dropped && !result.toolCalls.isEmpty()
-                && !badCall && !streamError) {
+                && !badCall && !streamError && !result.incomplete
+                && !result.fatalError) {
             // Clean close with complete tool calls but no DONE
             // marker (some gateways): the calls are whole, run
             // them; only text truncation needs auto-continue.
@@ -1658,100 +2390,397 @@ public final class AiClient {
         return result;
     }
 
+
+    // ---------- Anthropic Messages API ----------
+
+    /** System-text contribution of one message, or null. */
+    private static Object anthropicSystemSegment(Object raw) {
+        if (!(raw instanceof JSONObject)) return null;
+        JSONObject m = (JSONObject) raw;
+        if (!"system".equals(m.optString("role", ""))) return null;
+        String text = deltaText(m);
+        return text.isEmpty() ? null : text;
+    }
+
+    private String anthropicSystem(JSONArray work) throws Exception {
+        List<Object> segments = cachedSegments(anthropicSystemCache,
+                work, AiClient::anthropicSystemSegment);
+        // Segments are identity-stable across cache hits, so an
+        // unchanged system prefix reuses the assembled string
+        // instead of re-concatenating it every round/retry.
+        if (cachedSystemText != null && cachedSystemSegments != null
+                && cachedSystemSegments.size() == segments.size()) {
+            boolean same = true;
+            for (int i = 0; i < segments.size(); i++) {
+                if (cachedSystemSegments.get(i) != segments.get(i)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return cachedSystemText;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Object segment : segments) {
+            if (segment == null) continue;
+            if (sb.length() > 0) sb.append("\n\n");
+            sb.append((String) segment);
+        }
+        cachedSystemSegments = new ArrayList<>(segments);
+        cachedSystemText = sb.toString();
+        return cachedSystemText;
+    }
+
+    private JSONArray anthropicMessages(JSONArray work) throws Exception {
+        JSONArray out = new JSONArray();
+        for (Object rawSegment : cachedSegments(
+                anthropicCache, work, AiClient::anthropicSegment)) {
+            if (rawSegment == null) continue;
+            AnthropicSegment segment = (AnthropicSegment) rawSegment;
+            // Anthropic requires alternating roles; merge
+            // consecutive same-role segments (tool results +
+            // image hand-backs) at assembly. Blocks are deep-
+            // copied out of the cache, so merging an appended
+            // segment never mutates a cached prefix entry.
+            JSONObject prev = out.length() == 0 ? null
+                    : out.optJSONObject(out.length() - 1);
+            JSONArray target;
+            if (prev != null
+                    && segment.role.equals(prev.optString("role"))) {
+                target = prev.optJSONArray("content");
+            } else {
+                JSONObject item = new JSONObject();
+                item.put("role", segment.role);
+                target = new JSONArray();
+                item.put("content", target);
+                out.put(item);
+            }
+            for (int j = 0; j < segment.blocks.length(); j++) {
+                target.put(deepCopyJson(segment.blocks.opt(j)));
+            }
+        }
+        return out;
+    }
+
+    /** One message -> pre-merge Anthropic blocks, or null for
+     *  system/empty/non-object messages. A tool result is a
+     *  user segment, matching the merge it used to do inline. */
+    private static Object anthropicSegment(Object raw) throws Exception {
+        if (!(raw instanceof JSONObject)) return null;
+        JSONObject m = (JSONObject) raw;
+        String role = m.optString("role", "user");
+        if ("system".equals(role)) return null;
+        JSONArray blocks = new JSONArray();
+        if ("tool".equals(role)) {
+            JSONObject block = new JSONObject();
+            block.put("type", "tool_result");
+            block.put("tool_use_id", m.optString("tool_call_id", ""));
+            block.put("content", optText(m, "content"));
+            blocks.put(block);
+            return new AnthropicSegment("user", blocks);
+        }
+        // Anthropic extended thinking + tools: the thinking block
+        // (with its signature) must be replayed verbatim before
+        // tool_use in the same turn, or the API rejects the round.
+        // Unsigned reasoning is never fabricated into a block.
+        if ("assistant".equals(role)) {
+            String sig = m.optString("_thinking_signature", "");
+            String think = m.optString("reasoning_content", "");
+            if (!sig.isEmpty() && !think.isEmpty()) {
+                JSONObject tb = new JSONObject();
+                tb.put("type", "thinking");
+                tb.put("thinking", think);
+                tb.put("signature", sig);
+                blocks.put(tb);
+            }
+        }
+        JSONArray parts = m.optJSONArray("content");
+        if (parts != null) {
+            for (int j = 0; j < parts.length(); j++) {
+                JSONObject part = parts.optJSONObject(j);
+                if (part == null) continue;
+                String type = part.optString("type", "");
+                if ("image_url".equals(type)) {
+                    JSONObject imageUrl = part.optJSONObject("image_url");
+                    String url = imageUrl == null
+                            ? part.optString("image_url", "")
+                            : imageUrl.optString("url", "");
+                    JSONObject block = anthropicImageBlock(url);
+                    if (block != null) blocks.put(block);
+                } else {
+                    String text = optText(part, "text");
+                    if (!text.isEmpty()) {
+                        JSONObject block = new JSONObject();
+                        block.put("type", "text");
+                        block.put("text", text);
+                        blocks.put(block);
+                    }
+                }
+            }
+        } else {
+            String text = deltaText(m);
+            if (!text.isEmpty()) {
+                JSONObject block = new JSONObject();
+                block.put("type", "text");
+                block.put("text", text);
+                blocks.put(block);
+            }
+        }
+        JSONArray calls = m.optJSONArray("tool_calls");
+        if (calls != null) {
+            for (int j = 0; j < calls.length(); j++) {
+                JSONObject call = calls.optJSONObject(j);
+                JSONObject fn = call == null ? null : call.optJSONObject("function");
+                if (fn == null) continue;
+                JSONObject block = new JSONObject();
+                block.put("type", "tool_use");
+                block.put("id", call.optString("id", ""));
+                block.put("name", fn.optString("name", ""));
+                String args = fn.optString("arguments", "{}");
+                try { block.put("input", new JSONObject(args)); }
+                catch (Exception bad) { block.put("input", new JSONObject()); }
+                blocks.put(block);
+            }
+        }
+        if (blocks.length() == 0) return null;
+        return new AnthropicSegment(
+                "assistant".equals(role) ? "assistant" : "user",
+                blocks);
+    }
+
+    private static JSONObject anthropicImageBlock(String url) throws Exception {
+        if (url == null || url.isEmpty()) return null;
+        JSONObject source = new JSONObject();
+        if (url.startsWith("data:")) {
+            int comma = url.indexOf(',');
+            int semi = url.indexOf(';');
+            if (comma < 0 || semi < 0) return null;
+            source.put("type", "base64");
+            source.put("media_type", url.substring(5, semi));
+            source.put("data", url.substring(comma + 1));
+        } else {
+            source.put("type", "url");
+            source.put("url", url);
+        }
+        JSONObject block = new JSONObject();
+        block.put("type", "image");
+        block.put("source", source);
+        return block;
+    }
+
+    private static JSONArray anthropicTools(JSONArray tools) throws Exception {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < tools.length(); i++) {
+            JSONObject entry = tools.optJSONObject(i);
+            JSONObject fn = entry == null ? null : entry.optJSONObject("function");
+            if (fn == null) continue;
+            JSONObject tool = new JSONObject();
+            tool.put("name", fn.optString("name", ""));
+            tool.put("description", fn.optString("description", ""));
+            JSONObject schema = fn.optJSONObject("parameters");
+            tool.put("input_schema", schema == null
+                    ? new JSONObject().put("type", "object") : schema);
+            out.put(tool);
+        }
+        return out;
+    }
+
+    private void parseAnthropicEvent(JSONObject chunk, RoundResult result,
+                                     StringBuilder content,
+                                     StringBuilder reasoningAll,
+                                     TreeMap<Integer, JSONObject> callsByIndex,
+                                     Callback cb) {
+        String type = chunk.optString("type", "");
+        try {
+            if ("content_block_start".equals(type)) {
+                JSONObject block = chunk.optJSONObject("content_block");
+                if (block != null && "tool_use".equals(block.optString("type", ""))) {
+                    int index = chunk.optInt("index", callsByIndex.size());
+                    JSONObject call = new JSONObject();
+                    call.put("id", block.optString("id", ""));
+                    call.put("type", "function");
+                    JSONObject fn = new JSONObject();
+                    fn.put("name", block.optString("name", ""));
+                    JSONObject input = block.optJSONObject("input");
+                    fn.put("arguments", input == null || input.length() == 0
+                            ? "" : input.toString());
+                    call.put("function", fn);
+                    callsByIndex.put(index, call);
+                }
+            } else if ("content_block_delta".equals(type)) {
+                JSONObject delta = chunk.optJSONObject("delta");
+                if (delta == null) return;
+                String deltaType = delta.optString("type", "");
+                if ("text_delta".equals(deltaType)) {
+                    String text = optText(delta, "text");
+                    if (!text.isEmpty()) {
+                        content.append(text);
+                        emitToken(cb, text);
+                    }
+                } else if ("thinking_delta".equals(deltaType)) {
+                    String text = optText(delta, "thinking");
+                    if (!text.isEmpty()) {
+                        reasoningAll.append(text);
+                        emitReasoning(cb, text);
+                    }
+                } else if ("signature_delta".equals(deltaType)) {
+                    result.thinkingSignature += optText(delta, "signature");
+                } else if ("input_json_delta".equals(deltaType)) {
+                    int index = chunk.optInt("index", -1);
+                    JSONObject call = callsByIndex.get(index);
+                    JSONObject fn = call == null ? null : call.optJSONObject("function");
+                    if (fn != null) {
+                        appendToolArguments(fn,
+                                optText(delta, "partial_json"));
+                    }
+                }
+            } else if ("message_delta".equals(type)) {
+                JSONObject delta = chunk.optJSONObject("delta");
+                String stop = delta == null ? "" : delta.optString("stop_reason", "");
+                if ("max_tokens".equals(stop)) result.incomplete = true;
+                else if (!stop.isEmpty()) result.terminal = true;
+                JSONObject usage = chunk.optJSONObject("usage");
+                if (usage != null) {
+                    int out = usage.optInt("output_tokens", -1);
+                    if (out >= 0) result.completionTokens = out;
+                }
+            } else if ("message_stop".equals(type)) {
+                result.terminal = true;
+                flushToolArguments(callsByIndex.values());
+                for (JSONObject call : callsByIndex.values()) {
+                    JSONObject fn = call.optJSONObject("function");
+                    if (fn != null && fn.optString("arguments", "").trim().isEmpty()) {
+                        fn.put("arguments", "{}");
+                    }
+                }
+            } else if ("error".equals(type)) {
+                JSONObject err = chunk.optJSONObject("error");
+                result.streamErrorMessage = err == null ? "stream error"
+                        : err.optString("message", "stream error");
+                result.fatalError = true;
+                result.terminal = true;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     // ---------- OpenAI Responses API ----------
 
     /** Chat messages -> Responses input items. */
-    private static JSONArray responsesInput(JSONArray work) throws Exception {
+    private JSONArray responsesInput(JSONArray work) throws Exception {
         JSONArray input = new JSONArray();
-        for (int i = 0; i < work.length(); i++) {
-            JSONObject m = work.optJSONObject(i);
-            if (m == null) continue;
-            String role = m.optString("role", "user");
-            if ("tool".equals(role)) {
-                JSONObject item = new JSONObject();
-                item.put("type", "function_call_output");
-                item.put("call_id", m.optString("tool_call_id", ""));
-                item.put("output", optText(m, "content"));
-                input.put(item);
-                continue;
-            }
-            String text = deltaText(m);
-            JSONArray parts = m.optJSONArray("content");
-            boolean hasImage = false;
-            if (parts != null) {
-                for (int j = 0; j < parts.length(); j++) {
-                    JSONObject part = parts.optJSONObject(j);
-                    if (part != null && "image_url".equals(
-                            part.optString("type", ""))) hasImage = true;
-                }
-            }
-            if (hasImage) {
-                // Multimodal user message (uploaded photos and
-                // tool image hand-backs alike): keep the original
-                // part order, text -> input_text and image_url ->
-                // input_image with the data URI as image_url.
-                JSONArray content = new JSONArray();
-                for (int j = 0; j < parts.length(); j++) {
-                    JSONObject part = parts.optJSONObject(j);
-                    if (part == null) continue;
-                    String type = part.optString("type", "");
-                    if ("image_url".equals(type)) {
-                        String url = "";
-                        JSONObject imageUrl =
-                                part.optJSONObject("image_url");
-                        if (imageUrl != null) {
-                            url = imageUrl.optString("url", "");
-                        } else {
-                            url = part.optString("image_url", "");
-                        }
-                        if (url.isEmpty()) continue;
-                        JSONObject ip = new JSONObject();
-                        ip.put("type", "input_image");
-                        ip.put("image_url", url);
-                        content.put(ip);
-                    } else if ("text".equals(type)
-                            || "input_text".equals(type)) {
-                        String partText = optText(part, "text");
-                        if (partText.isEmpty()) continue;
-                        JSONObject tp = new JSONObject();
-                        tp.put("type", "input_text");
-                        tp.put("text", partText);
-                        content.put(tp);
-                    }
-                }
-                if (content.length() == 0 && !text.isEmpty()) {
-                    JSONObject tp = new JSONObject();
-                    tp.put("type", "input_text");
-                    tp.put("text", text);
-                    content.put(tp);
-                }
-                JSONObject item = new JSONObject();
-                item.put("role", role);
-                item.put("content", content);
-                input.put(item);
-            } else if (!text.isEmpty() || !"assistant".equals(role)) {
-                JSONObject item = new JSONObject();
-                item.put("role", role);
-                item.put("content", text);
-                input.put(item);
-            }
-            JSONArray calls = m.optJSONArray("tool_calls");
-            if (calls != null) {
-                for (int j = 0; j < calls.length(); j++) {
-                    JSONObject call = calls.optJSONObject(j);
-                    JSONObject fn = call == null ? null
-                            : call.optJSONObject("function");
-                    if (fn == null) continue;
-                    JSONObject item = new JSONObject();
-                    item.put("type", "function_call");
-                    item.put("call_id", call.optString("id", ""));
-                    item.put("name", fn.optString("name", ""));
-                    item.put("arguments", fn.optString("arguments", "{}"));
-                    input.put(item);
-                }
+        for (Object rawSegment : cachedSegments(
+                responsesCache, work, AiClient::responsesSegment)) {
+            for (Object item : (List<?>) rawSegment) {
+                input.put(deepCopyJson(item));
             }
         }
         return input;
+    }
+
+    /** One message -> its Responses items (message item plus
+     *  one function_call per tool call; empty for non-objects). */
+    private static Object responsesSegment(Object raw) throws Exception {
+        List<JSONObject> items = new ArrayList<>();
+        if (!(raw instanceof JSONObject)) return items;
+        JSONObject m = (JSONObject) raw;
+        String role = m.optString("role", "user");
+        if ("tool".equals(role)) {
+            JSONObject item = new JSONObject();
+            item.put("type", "function_call_output");
+            item.put("call_id", m.optString("tool_call_id", ""));
+            item.put("output", optText(m, "content"));
+            items.add(item);
+            return items;
+        }
+        if ("assistant".equals(role)) {
+            String rawReasoning = m.optString("_responses_reasoning", "");
+            if (!rawReasoning.isEmpty()) {
+                try {
+                    JSONArray arr = new JSONArray(rawReasoning);
+                    for (int j = 0; j < arr.length(); j++) {
+                        JSONObject item = arr.optJSONObject(j);
+                        if (item != null) items.add(item);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        String text = deltaText(m);
+        JSONArray parts = m.optJSONArray("content");
+        boolean hasImage = false;
+        if (parts != null) {
+            for (int j = 0; j < parts.length(); j++) {
+                JSONObject part = parts.optJSONObject(j);
+                if (part != null && "image_url".equals(
+                        part.optString("type", ""))) hasImage = true;
+            }
+        }
+        if (hasImage) {
+            // Multimodal user message (uploaded photos and
+            // tool image hand-backs alike): keep the original
+            // part order, text -> input_text and image_url ->
+            // input_image with the data URI as image_url.
+            JSONArray content = new JSONArray();
+            for (int j = 0; j < parts.length(); j++) {
+                JSONObject part = parts.optJSONObject(j);
+                if (part == null) continue;
+                String type = part.optString("type", "");
+                if ("image_url".equals(type)) {
+                    String url = "";
+                    JSONObject imageUrl =
+                            part.optJSONObject("image_url");
+                    if (imageUrl != null) {
+                        url = imageUrl.optString("url", "");
+                    } else {
+                        url = part.optString("image_url", "");
+                    }
+                    if (url.isEmpty()) continue;
+                    JSONObject ip = new JSONObject();
+                    ip.put("type", "input_image");
+                    ip.put("image_url", url);
+                    content.put(ip);
+                } else if ("text".equals(type)
+                        || "input_text".equals(type)) {
+                    String partText = optText(part, "text");
+                    if (partText.isEmpty()) continue;
+                    JSONObject tp = new JSONObject();
+                    tp.put("type", "input_text");
+                    tp.put("text", partText);
+                    content.put(tp);
+                }
+            }
+            if (content.length() == 0 && !text.isEmpty()) {
+                JSONObject tp = new JSONObject();
+                tp.put("type", "input_text");
+                tp.put("text", text);
+                content.put(tp);
+            }
+            JSONObject item = new JSONObject();
+            item.put("role", role);
+            item.put("content", content);
+            items.add(item);
+        } else if (!text.isEmpty() || !"assistant".equals(role)) {
+            JSONObject item = new JSONObject();
+            item.put("role", role);
+            item.put("content", text);
+            items.add(item);
+        }
+        JSONArray calls = m.optJSONArray("tool_calls");
+        if (calls != null) {
+            for (int j = 0; j < calls.length(); j++) {
+                JSONObject call = calls.optJSONObject(j);
+                JSONObject fn = call == null ? null
+                        : call.optJSONObject("function");
+                if (fn == null) continue;
+                JSONObject item = new JSONObject();
+                item.put("type", "function_call");
+                item.put("call_id", call.optString("id", ""));
+                item.put("name", fn.optString("name", ""));
+                item.put("arguments", fn.optString("arguments", "{}"));
+                items.add(item);
+            }
+        }
+        return items;
     }
 
     /** Chat tools ({type:function,function:{...}}) -> Responses tools. */
@@ -1787,6 +2816,11 @@ public final class AiClient {
                     emitToken(cb, delta);
                 }
             } else if (type.contains("reasoning") && type.endsWith(".delta")) {
+                String source = type.contains("summary") ? "summary" : "text";
+                if (result.reasoningSource.isEmpty()) {
+                    result.reasoningSource = source;
+                }
+                if (!source.equals(result.reasoningSource)) return;
                 String delta = optText(chunk, "delta");
                 if (!delta.isEmpty()) {
                     reasoningAll.append(delta);
@@ -1794,6 +2828,9 @@ public final class AiClient {
                 }
             } else if ("response.output_item.done".equals(type)) {
                 JSONObject item = chunk.optJSONObject("item");
+                if (item != null && "reasoning".equals(item.optString("type", ""))) {
+                    addResponsesReasoning(result, item);
+                }
                 if (item != null && "function_call".equals(item.optString("type", ""))) {
                     JSONObject call = new JSONObject();
                     call.put("id", item.optString("call_id",
@@ -1805,10 +2842,40 @@ public final class AiClient {
                     call.put("function", fn);
                     callsByIndex.put(callsByIndex.size(), call);
                 }
+            } else if ("response.failed".equals(type)
+                    || "error".equals(type)) {
+                JSONObject err = chunk.optJSONObject("error");
+                JSONObject resp = chunk.optJSONObject("response");
+                if (err == null && resp != null) err = resp.optJSONObject("error");
+                result.streamErrorMessage = err == null
+                        ? "response failed"
+                        : err.optString("message", "response failed");
+                result.fatalError = true;
+                result.terminal = true;
+            } else if ("response.incomplete".equals(type)) {
+                result.incomplete = true;
+                result.terminal = true;
+                JSONObject resp = chunk.optJSONObject("response");
+                if (resp != null) collectResponsesCalls(resp, callsByIndex, result);
+                if (resp != null && content.length() == 0) {
+                    String text = responsesOutputText(resp);
+                    if (!text.isEmpty()) {
+                        content.append(text);
+                        emitToken(cb, text);
+                    }
+                }
+            } else if ("response.refusal.delta".equals(type)) {
+                String delta = optText(chunk, "delta");
+                if (!delta.isEmpty()) {
+                    content.append(delta);
+                    emitToken(cb, delta);
+                }
             } else if ("response.completed".equals(type)
                     || "response.done".equals(type)) {
+                result.terminal = true;
                 JSONObject response = chunk.optJSONObject("response");
                 if (response != null) {
+                    collectResponsesCalls(response, callsByIndex, result);
                     JSONObject usage = response.optJSONObject("usage");
                     if (usage != null) {
                         result.promptTokens = usage.optInt("input_tokens",
@@ -1828,6 +2895,59 @@ public final class AiClient {
                 }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    /** Some gateways only send function_call inside the final
+     *  response.output[] (no output_item.done): collect those,
+     *  deduped by call id against already-collected calls. */
+    private static void addResponsesReasoning(RoundResult result,
+                                              JSONObject item) {
+        try {
+            JSONArray arr = result.responsesReasoning.isEmpty()
+                    ? new JSONArray()
+                    : new JSONArray(result.responsesReasoning);
+            String id = item.optString("id", "");
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject old = arr.optJSONObject(i);
+                if (old != null && !id.isEmpty()
+                        && id.equals(old.optString("id", ""))) return;
+            }
+            arr.put(new JSONObject(item.toString()));
+            result.responsesReasoning = arr.toString();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void collectResponsesCalls(JSONObject response,
+            TreeMap<Integer, JSONObject> callsByIndex,
+            RoundResult result) throws Exception {
+        JSONArray output = response.optJSONArray("output");
+        if (output == null) return;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (JSONObject c : callsByIndex.values()) {
+            seen.add(c.optString("id", ""));
+        }
+        for (int i = 0; i < output.length(); i++) {
+            JSONObject item = output.optJSONObject(i);
+            if (item != null && "reasoning".equals(
+                    item.optString("type", ""))) {
+                addResponsesReasoning(result, item);
+                continue;
+            }
+            if (item == null || !"function_call".equals(
+                    item.optString("type", ""))) continue;
+            String id = item.optString("call_id", item.optString("id", ""));
+            if (!id.isEmpty() && seen.contains(id)) continue;
+            JSONObject call = new JSONObject();
+            call.put("id", id);
+            call.put("type", "function");
+            JSONObject fn = new JSONObject();
+            fn.put("name", item.optString("name", ""));
+            fn.put("arguments", item.optString("arguments", "{}"));
+            call.put("function", fn);
+            callsByIndex.put(callsByIndex.size(), call);
+            seen.add(id);
         }
     }
 
@@ -1853,12 +2973,61 @@ public final class AiClient {
     /** Endpoints that ignore stream=true return one JSON body. */
     private void parseWholeJson(String body, RoundResult result,
                                 StringBuilder content,
+                                StringBuilder reasoningAll,
                                 TreeMap<Integer, JSONObject> callsByIndex,
                                 Callback cb) {
         try {
             JSONObject json = new JSONObject(Io.stripBom(body.trim()));
             applyUsage(json, result);
-            if (responseApi()) {
+            JSONObject topErr = json.optJSONObject("error");
+            if (topErr != null) {
+                result.fatalError = true;
+                result.terminal = true;
+                result.streamErrorMessage =
+                        topErr.optString("message", "接口返回错误");
+            }
+            if ("incomplete".equals(json.optString("status", ""))) {
+                result.incomplete = true;
+            }
+            if (anthropicApi()) {
+                JSONArray blocks = json.optJSONArray("content");
+                if (blocks != null) {
+                    for (int i = 0; i < blocks.length(); i++) {
+                        JSONObject block = blocks.optJSONObject(i);
+                        if (block == null) continue;
+                        String type = block.optString("type", "");
+                        if ("text".equals(type)) {
+                            String text = optText(block, "text");
+                            if (!text.isEmpty()) {
+                                content.append(text);
+                                emitToken(cb, text);
+                            }
+                        } else if ("thinking".equals(type)) {
+                            String text = optText(block, "thinking");
+                            if (!text.isEmpty()) {
+                                reasoningAll.append(text);
+                                emitReasoning(cb, text);
+                            }
+                            result.thinkingSignature +=
+                                    block.optString("signature", "");
+                        } else if ("tool_use".equals(type)) {
+                            JSONObject call = new JSONObject();
+                            call.put("id", block.optString("id", ""));
+                            call.put("type", "function");
+                            JSONObject fn = new JSONObject();
+                            fn.put("name", block.optString("name", ""));
+                            JSONObject input = block.optJSONObject("input");
+                            fn.put("arguments", input == null ? "{}" : input.toString());
+                            call.put("function", fn);
+                            callsByIndex.put(callsByIndex.size(), call);
+                        }
+                    }
+                }
+                if ("max_tokens".equals(json.optString("stop_reason", ""))) {
+                    result.incomplete = true;
+                }
+                result.terminal = true;
+            } else if (responseApi()) {
                 String text = responsesOutputText(json);
                 if (!text.isEmpty()) {
                     content.append(text);
@@ -1868,6 +3037,10 @@ public final class AiClient {
                 if (output != null) {
                     for (int i = 0; i < output.length(); i++) {
                         JSONObject item = output.optJSONObject(i);
+                        if (item != null && "reasoning".equals(
+                                item.optString("type", ""))) {
+                            addResponsesReasoning(result, item);
+                        }
                         if (item != null && "function_call".equals(
                                 item.optString("type", ""))) {
                             JSONObject call = new JSONObject();
@@ -1896,6 +3069,11 @@ public final class AiClient {
             }
             JSONArray choices = json.optJSONArray("choices");
             if (choices == null || choices.length() == 0) return;
+            String finish = choices.getJSONObject(0)
+                    .optString("finish_reason", "");
+            if ("length".equals(finish) || "content_filter".equals(finish)) {
+                result.incomplete = true;
+            }
             JSONObject message = choices.getJSONObject(0).optJSONObject("message");
             if (message == null) return;
             String reasoning = optText(message, "reasoning_content");
@@ -1954,7 +3132,7 @@ public final class AiClient {
             return usage.optInt("prompt_cache_hit_tokens", -1);
         }
         if (usage.has("cache_read_input_tokens")) {
-            return usage.optInt("cache_read_input_tokens", -1);
+            return Math.max(0, usage.optInt("cache_read_input_tokens", 0));
         }
         if (usage.has("cached_tokens")) {
             return usage.optInt("cached_tokens", -1);
@@ -1976,7 +3154,11 @@ public final class AiClient {
         if (usage.has("prompt_tokens")) {
             result.promptTokens = usage.optInt("prompt_tokens", -1);
         } else if (usage.has("input_tokens")) {
-            result.promptTokens = usage.optInt("input_tokens", -1);
+            // Anthropic input_tokens excludes cache read/creation;
+            // total prompt is the sum (all supplier numbers).
+            result.promptTokens = usage.optInt("input_tokens", -1)
+                    + Math.max(0, usage.optInt("cache_read_input_tokens", 0))
+                    + Math.max(0, usage.optInt("cache_creation_input_tokens", 0));
         }
         if (usage.has("completion_tokens")) {
             result.completionTokens = usage.optInt("completion_tokens", -1);
@@ -1999,6 +3181,43 @@ public final class AiClient {
         }
     }
 
+    // Streamed tool arguments accumulate in builders keyed by the
+    // function object: concatenating the whole string per fragment
+    // is O(n^2) on a large write_file (1M-char cap, tiny fragments).
+    // flushToolArguments materialises them before any reader runs.
+    private static final java.util.Map<JSONObject, StringBuilder>
+            TOOL_ARG_BUILDERS = java.util.Collections.synchronizedMap(
+                    new java.util.IdentityHashMap<>());
+
+    static void appendToolArguments(JSONObject fn, String piece) {
+        if (fn == null || piece == null || piece.isEmpty()) return;
+        StringBuilder b = TOOL_ARG_BUILDERS.get(fn);
+        if (b == null) {
+            b = new StringBuilder(fn.optString("arguments", ""));
+            TOOL_ARG_BUILDERS.put(fn, b);
+        }
+        if (b.length() + piece.length() <= 4_000_000) {
+            b.append(piece);
+        } else {
+            try { fn.put("_args_too_large", true); }
+            catch (Exception ignored) { }
+        }
+    }
+
+    static void flushToolArguments(
+            java.util.Collection<JSONObject> calls) {
+        for (JSONObject call : calls) {
+            JSONObject fn = call == null ? null
+                    : call.optJSONObject("function");
+            if (fn == null) continue;
+            StringBuilder b = TOOL_ARG_BUILDERS.remove(fn);
+            if (b != null) {
+                try { fn.put("arguments", b.toString()); }
+                catch (Exception ignored) { }
+            }
+        }
+    }
+
     /**
      * Merges streamed tool_calls fragments (keyed by index; id and
      * function.name usually arrive once, arguments in pieces) into
@@ -2011,6 +3230,10 @@ public final class AiClient {
             if (fragment == null) continue;
             int index = fragment.has("index") ? fragment.optInt("index", i) : i;
             JSONObject call = byIndex.get(index);
+            if (call == null && byIndex.size()
+                    >= MAX_TOOL_CALLS_PER_ROUND) {
+                continue;
+            }
             if (call == null) {
                 call = new JSONObject();
                 try {
@@ -2037,9 +3260,7 @@ public final class AiClient {
                         fn.put("name", fn.optString("name", "") + name);
                     }
                     String args = fnFragment.optString("arguments", "");
-                    if (!args.isEmpty()) {
-                        fn.put("arguments", fn.optString("arguments", "") + args);
-                    }
+                    if (!args.isEmpty()) appendToolArguments(fn, args);
                 }
             } catch (Exception ignored) {
             }
@@ -2053,8 +3274,19 @@ public final class AiClient {
             StringBuilder sb = new StringBuilder();
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                char[] buf = new char[8192];
+                int read;
+                while ((read = r.read(buf)) > 0) {
+                    sb.append(buf, 0, read);
+                    // Non-stream bodies were unbounded: a broken
+                    // gateway streaming forever OOMed the app.
+                    // 32M chars still covers long replies and
+                    // base64 tool images.
+                    if (sb.length() > 32_000_000) {
+                        return "{\"error\":{\"message\":"
+                                + "\"响应过大（上限 32MB），已中止读取\"}}";
+                    }
+                }
             }
             return sb.toString();
         } catch (Exception e) {
@@ -2114,7 +3346,10 @@ public final class AiClient {
     }
 
     private void emitReasoning(Callback cb, String token) {
-        if (!reasoningEnabled()) return;
+        // Even with the thinking switch off: if the gateway
+        // ignores the disable params and streams reasoning
+        // anyway, show it live instead of a blank reply that
+        // only appears when content starts.
         if (token != null) streamedThisRound += token.length();
         cb.onReasoning(token);
     }

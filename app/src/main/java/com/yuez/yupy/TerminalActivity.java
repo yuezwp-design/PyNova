@@ -39,6 +39,8 @@ import java.util.concurrent.Executors;
  */
 public class TerminalActivity extends Activity {
     private static final String MARKER = "__YUPY_DONE_";
+    private static final java.util.regex.Pattern MARKER_PATTERN =
+            java.util.regex.Pattern.compile(MARKER + "(\\d+)__(.*)__\\n?");
     private Prefs prefs;
     private InlineConsoleView console;
     private Process process;
@@ -60,7 +62,7 @@ public class TerminalActivity extends Activity {
     private boolean pyAwaitingInput;
     private boolean pyReplReady;
     private final Queue<String> pyQueue = new ArrayDeque<>();
-    private final ExecutorService pipExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService pipExec = Ui.safeExec();
     private boolean pipBusy;
     private final StringBuilder termOutput = new StringBuilder();
     private Integer lastExit;
@@ -228,8 +230,8 @@ public class TerminalActivity extends Activity {
                 }));
             }
             items.add(Ui.MenuItem.sub(R.drawable.ic_terminal, "快捷命令", quick));
-            items.add(new Ui.MenuItem(R.drawable.ic_history, "上一条历史", () -> historyStep(-1)));
-            items.add(new Ui.MenuItem(R.drawable.ic_history, "下一条历史", () -> historyStep(1)));
+            items.add(new Ui.MenuItem(R.drawable.ic_chevron_up, "上一条历史", () -> historyStep(-1)));
+            items.add(new Ui.MenuItem(R.drawable.ic_chevron_down, "下一条历史", () -> historyStep(1)));
             items.add(new Ui.MenuItem(R.drawable.ic_refresh, "重启终端", () -> {
                 termAppend("\n[重启终端]\n");
                 console.flushOutput();
@@ -476,7 +478,7 @@ public class TerminalActivity extends Activity {
             String a1 = args.get(1);
             if (a1.equals("--version") || a1.equals("-V") || a1.equals("-v")) {
                 lastExit = 0;
-                printLine("Python 3.12");
+                printLine("Python " + BuildConfig.PY_VERSION);
                 prompt();
                 return true;
             }
@@ -501,9 +503,26 @@ public class TerminalActivity extends Activity {
                 handlePip(args.subList(2, args.size()));
                 return true;
             }
+            if (a1.equals("-m") && args.size() >= 3
+                    && args.get(2).matches("[A-Za-z_][A-Za-z0-9_.]*")) {
+                try {
+                    File tmp = new File(tempRunDirCleaned(), "terminal-m.py");
+                    Io.write(tmp, "import runpy, sys\n"
+                            + "sys.argv = ['" + args.get(2) + "']"
+                            + " + sys.argv[1:]\n"
+                            + "runpy.run_module('" + args.get(2)
+                            + "', run_name='__main__')\n");
+                    printLine("[python -m " + args.get(2) + "]");
+                    runPythonFile(tmp, args.subList(3, args.size()));
+                } catch (Exception e) {
+                    failLine("运行失败：" + e.getMessage(), 1);
+                    prompt();
+                }
+                return true;
+            }
             if (a1.startsWith("-")) {
                 failLine("不支持的 python 参数 " + a1
-                        + "；支持：python / python 文件.py / python -c 代码 / python -m pip", 2);
+                        + "；支持：python / python 文件.py / python -c 代码 / python -m 模块", 2);
                 prompt();
                 return true;
             }
@@ -523,6 +542,42 @@ public class TerminalActivity extends Activity {
         return false;
     }
 
+    /**
+     * requirements.txt: keep the WHOLE spec line (constraints,
+     * extras, markers) for PipCore -- splitting on whitespace used
+     * to drop "flask>=2, <3" down to "flask>=2," and markers were
+     * lost. Inline comments, backslash continuations, --hash
+     * tokens and nested -r (relative to the including file) are
+     * handled; other option lines are skipped.
+     */
+    private void collectRequirements(File req, List<String> names,
+            int depth, java.util.Set<String> seen) throws Exception {
+        if (depth > 8 || !seen.add(req.getCanonicalPath())) return;
+        String joined = Io.read(req).replace("\\\r\n", " ")
+                .replace("\\\n", " ");
+        for (String line : joined.split("\n")) {
+            String t = line.trim();
+            int hash = t.indexOf(" #");
+            if (hash >= 0) t = t.substring(0, hash).trim();
+            if (t.isEmpty() || t.startsWith("#")) continue;
+            if (t.startsWith("-r ") || t.startsWith("--requirement ")) {
+                String rel = t.substring(t.indexOf(' ') + 1).trim();
+                File nested = new File(req.getParentFile(), rel);
+                if (!nested.isFile()) nested = resolvePythonFile(rel);
+                if (nested == null || !nested.isFile()) {
+                    throw new Exception("找不到嵌套的 " + rel);
+                }
+                collectRequirements(nested, names, depth + 1, seen);
+                continue;
+            }
+            if (t.startsWith("-")) {
+                throw new Exception("requirements 里暂不支持选项行：" + t);
+            }
+            t = t.replaceAll("\\s+--hash=\\S+", "").trim();
+            if (!t.isEmpty()) names.add(t);
+        }
+    }
+
     private void handlePip(List<String> args) {
         PipCore core = new PipCore(this);
         String sub = args.size() > 1 ? args.get(1) : "";
@@ -530,7 +585,7 @@ public class TerminalActivity extends Activity {
             case "--version":
             case "-V":
                 lastExit = 0;
-                printLine("pip (PyNova 内置 · " + core.sourceName() + ") · Python 3.12");
+                printLine("pip (PyNova 内置 · " + core.sourceName() + ") · Python " + BuildConfig.PY_VERSION);
                 prompt();
                 break;
             case "list": {
@@ -558,17 +613,59 @@ public class TerminalActivity extends Activity {
                     break;
                 }
                 pipBusy = true;
-                List<String> names = new ArrayList<>(args.subList(2, args.size()));
+                List<String> names = new ArrayList<>();
+                boolean upgrade = false;
+                String reqError = null;
+                for (int i = 2; i < args.size(); i++) {
+                    String a = args.get(i);
+                    if (a.equals("-U") || a.equals("--upgrade")) {
+                        upgrade = true;
+                    } else if (a.equals("-r") || a.equals("--requirement")) {
+                        if (i + 1 >= args.size()) {
+                            reqError = "用法：pip install -r requirements.txt";
+                            break;
+                        }
+                        File req = resolvePythonFile(args.get(++i));
+                        if (req == null) {
+                            reqError = "找不到 " + args.get(i);
+                            break;
+                        }
+                        try {
+                            collectRequirements(req, names, 0,
+                                    new java.util.HashSet<>());
+                        } catch (Exception e) {
+                            reqError = "读不了 " + args.get(i)
+                                    + "：" + e.getMessage();
+                            break;
+                        }
+                    } else if (a.startsWith("-")) {
+                        reqError = "暂不支持 pip 参数 " + a
+                                + "（支持 -U/--upgrade、-r/--requirement）";
+                        break;
+                    } else {
+                        names.add(a);
+                    }
+                }
+                if (reqError != null || names.isEmpty()) {
+                    pipBusy = false;
+                    failLine(reqError != null ? reqError
+                            : "用法：pip install 包名 / -r requirements.txt", 2);
+                    prompt();
+                    break;
+                }
+                final boolean doUpgrade = upgrade;
                 printLine("使用" + core.sourceName() + "安装 …");
                 console.flushOutput();
                 pipExec.execute(() -> {
                     for (String name : names) {
-                        if (name.startsWith("-")) continue;
                         try {
-                            List<String> notes = core.install(name, msg -> ui.post(() -> {
+                            PipCore.Progress prog = msg -> ui.post(() -> {
                                 printLine(msg);
                                 console.flushOutput();
-                            }));
+                            });
+                            List<String> notes = doUpgrade
+                                    ? core.installUpgrade(name, prog)
+                                    : core.install(name, prog);
                             ui.post(() -> {
                                 for (String n : notes) printLine(n);
                                 console.flushOutput();
@@ -746,7 +843,7 @@ public class TerminalActivity extends Activity {
                     welcomed = true;
                     // One welcome line with cwd + Python version;
                     // the prompt itself stays just "$" (Yue).
-                    termAppend("PyNova 终端 · Python 3.12\n当前目录："
+                    termAppend("PyNova 终端 · Python " + BuildConfig.PY_VERSION + "\n当前目录："
                             + Io.displayPath(workDir.getAbsolutePath())
                             + "\n输入 help 查看可用命令\n");
                 }
@@ -757,10 +854,26 @@ public class TerminalActivity extends Activity {
             readerThread = new Thread(() -> {
                 try (BufferedReader reader = new BufferedReader(
                         new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                    char[] buf = new char[1024];
+                    char[] buf = new char[8192];
                     int n;
+                    StringBuilder batch = new StringBuilder();
                     while (alive && (n = reader.read(buf)) != -1) {
-                        final String chunk = new String(buf, 0, n);
+                        batch.append(buf, 0, n);
+                        if (batch.length() > 262144) {
+                            int cut = batch.length() - 262144;
+                            while (cut < batch.length() && batch.charAt(cut) != '\n') cut++;
+                            batch.delete(0, Math.min(cut + 1, batch.length()));
+                            batch.insert(0, "\n[输出过多，已省略]\n");
+                        }
+                        // Coalesce: one UI message per batch, not per read.
+                        if (batch.length() >= 16384 || !reader.ready()) {
+                            final String chunk = batch.toString();
+                            batch.setLength(0);
+                            ui.post(() -> appendChunk(chunk));
+                        }
+                    }
+                    if (batch.length() > 0) {
+                        final String chunk = batch.toString();
                         ui.post(() -> appendChunk(chunk));
                     }
                 } catch (Exception ignored) {}
@@ -891,8 +1004,7 @@ public class TerminalActivity extends Activity {
         pending += chunk;
         int holdFrom = pending.length();
         int markerAt = pending.lastIndexOf(MARKER);
-        java.util.regex.Pattern markerPattern = java.util.regex.Pattern
-                .compile(MARKER + "(\\d+)__(.*)__\\n?");
+        java.util.regex.Pattern markerPattern = MARKER_PATTERN;
         if (markerAt >= 0
                 && !markerPattern.matcher(pending.substring(markerAt)).find()) {
             // Marker started but its line has not fully arrived.
@@ -911,8 +1023,7 @@ public class TerminalActivity extends Activity {
         boolean commandDone = flush.contains(MARKER);
         if (commandDone) {
             busy = false;
-            java.util.regex.Matcher exitMatcher = java.util.regex.Pattern
-                    .compile(MARKER + "(\\d+)__(.*)__\\n?").matcher(flush);
+            java.util.regex.Matcher exitMatcher = MARKER_PATTERN.matcher(flush);
             if (exitMatcher.find()) {
                 try {
                     lastExit = Integer.parseInt(exitMatcher.group(1));
@@ -979,7 +1090,7 @@ public class TerminalActivity extends Activity {
                             ? TempFiles.labelFor(lastConsoleFile) : "原文件");
             fields.put("consoleMode", "terminal");
             fields.put("consoleCwd", promptDir != null ? promptDir : "");
-            AiContextSnapshotWriter.merge(this, fields);
+            AiContextSnapshotWriter.mergeAsync(this, fields);
         } catch (Exception ignored) {
         }
     }

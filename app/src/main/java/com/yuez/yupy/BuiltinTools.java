@@ -57,13 +57,13 @@ public final class BuiltinTools {
         boolean confirm(String tool, String title, String detail);
     }
 
-    static final int MAX_FILE_CHARS = 12000;
+    static final int MAX_FILE_CHARS = 60000;
     static final int MAX_PROJECT_FILES = 200;
-    static final int MAX_CONSOLE_CHARS = 6000;
-    static final int MAX_WRITE_CHARS = 200000;
-    static final int MAX_COMMAND_OUTPUT = 12000;
+    static final int MAX_CONSOLE_CHARS = 20000;
+    static final int MAX_WRITE_CHARS = 1000000;
+    static final int MAX_COMMAND_OUTPUT = 30000;
     static final int DEFAULT_COMMAND_TIMEOUT = 30;
-    static final int MAX_COMMAND_TIMEOUT = 120;
+    static final int MAX_COMMAND_TIMEOUT = 600;
 
     private final Context ctx;
     private final EditConfirmer confirmer;
@@ -93,6 +93,19 @@ public final class BuiltinTools {
     /** Permission category of a tool (AiStore.CAT_*). */
     public static String categoryOf(String name) {
         if (name == null) return AiStore.CAT_READ;
+        // Sensitive reads are gated even though they write nothing:
+        // shared-storage files, clipboard, chat history and arbitrary
+        // URL fetch are the exfiltration chain prompt injection needs.
+        switch (name) {
+            case "read_external_file":
+            case "read_clipboard":
+            case "read_conversation":
+            case "list_conversations":
+            case "fetch_url":
+                return AiStore.CAT_SENSITIVE;
+            default:
+                break;
+        }
         if (ExtraEditTools.isExtra(name)) return ExtraEditTools.categoryOf(name);
         if (ExtraRunTools.isExtra(name)) return ExtraRunTools.categoryOf(name);
         if (ExtraDevTools.isExtra(name)) return ExtraDevTools.categoryOf(name);
@@ -324,7 +337,7 @@ public final class BuiltinTools {
             termProps.put("stdin", stringProp(
                     "可选：喂给命令标准输入的文本，多行用换行分隔；喂完即关闭 stdin（读输入的命令如 cat/read 用它）"));
             termProps.put("timeoutSeconds", intProp(
-                    "超时秒数，1-120，默认 30；超时会终止命令并在 message/lastOutputLine 报最后输出行"));
+                    "超时秒数，1-600，默认 30；超时会终止命令并在 message/lastOutputLine 报最后输出行"));
             tools.put(tool("run_terminal_command",
                     "在终端里执行一条 sh 命令（工作目录 cwd 为当前项目，无项目用默认项目，结果带 cwd），返回退出码和输出（整行截断，带 omittedLines/totalLines）。"
                             + "危险命令（删系统目录、mkfs、写块设备、关机重启等）任何权限下都拒绝",
@@ -365,7 +378,7 @@ public final class BuiltinTools {
                             + "pip 装包/settings 设置/projects 项目/examples 示例/"
                             + "snippets 代码库/ai AI 聊天/ai_settings AI 设置/about 关于/learn 学习。"
                             + "跳页不中断聊天生成，跳下一页前先退出上一个页面、不叠栈，本轮执行完会自动退回 AI 对话页；"
-                            + "自检逐页检查时也可跳页",
+                            + (BuildConfig.DEV_TOOLS ? "自检逐页检查时也可跳页" : "需要查看其他页面时也可跳页"),
                     pageProps, new JSONArray().put("page")));
 
             JSONObject runCurProps = new JSONObject();
@@ -373,7 +386,7 @@ public final class BuiltinTools {
             runCurProps.put("argv", argvProp());
             runCurProps.put("env", envProp());
             runCurProps.put("cwd", cwdProp());
-            runCurProps.put("timeoutSeconds", intProp("超时秒数 1-120，默认 30"));
+            runCurProps.put("timeoutSeconds", intProp("超时秒数 1-600，默认 30"));
             tools.put(tool("run_current_file",
                     "后台无界面运行编辑器当前文件（不打开控制台），输出与退出码直接返回；受终端权限等级控制",
                     runCurProps, new JSONArray()));
@@ -397,7 +410,7 @@ public final class BuiltinTools {
             runCodeProps.put("cwd", cwdProp());
             runCodeProps.put("stdin", stringProp(
                     "可选：预置标准输入，多行用换行分隔，依次喂给 input()；用完后 input() 抛 EOFError"));
-            runCodeProps.put("timeoutSeconds", intProp("超时秒数 1-120，默认 30，超时自动停并返回已产生输出"));
+            runCodeProps.put("timeoutSeconds", intProp("超时秒数 1-600，默认 30，超时自动停并返回已产生输出"));
             tools.put(tool("run_python_code",
                     "后台无界面单次执行一段 Python 代码（不打开控制台），"
                             + "stdout/stderr/退出码直接作为工具结果返回；受终端权限等级控制",
@@ -410,7 +423,7 @@ public final class BuiltinTools {
             runFileProps.put("cwd", cwdProp());
             runFileProps.put("stdin", stringProp(
                     "可选：预置标准输入，多行用换行分隔，依次喂给 input()；不够时结果 note 会提示补 stdin"));
-            runFileProps.put("timeoutSeconds", intProp("超时秒数 1-120，默认 30"));
+            runFileProps.put("timeoutSeconds", intProp("超时秒数 1-600，默认 30"));
             tools.put(tool("run_python_file",
                     "后台无界面运行当前项目里的一个 Python 文件（不打开控制台），"
                             + "stdout/stderr/退出码直接返回；受终端权限等级控制",
@@ -544,7 +557,9 @@ public final class BuiltinTools {
         String result;
         long startedAt = System.currentTimeMillis();
         try {
-            result = executeInner(name == null ? "" : name, args);
+            String invalid = validateArgs(name, args);
+            result = invalid != null ? invalid
+                    : executeInner(name == null ? "" : name, args);
         } catch (Exception e) {
             String msg = e.getMessage();
             result = errorJson("exception",
@@ -564,6 +579,210 @@ public final class BuiltinTools {
                 statusOf(result), permission, message,
                 System.currentTimeMillis() - startedAt);
         return result;
+    }
+
+
+    /**
+     * Strict schema validation before any tool runs. Schemas declare
+     * additionalProperties=false, but execution used optString/optInt
+     * coercion: a numeric path, object content, string boolean or
+     * unknown key was silently reinterpreted instead of rejected.
+     * Known snake_case/camelCase aliases the handlers accept stay
+     * allowed; everything else must match the published schema.
+     * Returns an error JSON string, or null when valid/unknown tool.
+     */
+    static String validateArgs(String name, JSONObject args) {
+        if (name == null || args == null) return null;
+        JSONObject params = null;
+        JSONArray all = schemas();
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject fn = all.optJSONObject(i) == null ? null
+                    : all.optJSONObject(i).optJSONObject("function");
+            if (fn != null && name.equals(fn.optString("name"))) {
+                params = fn.optJSONObject("parameters");
+                break;
+            }
+        }
+        if (params == null) return null; // unknown_tool handled later
+        JSONObject props = params.optJSONObject("properties");
+        if (props == null) props = new JSONObject();
+        JSONArray required = params.optJSONArray("required");
+        if (required != null) {
+            for (int i = 0; i < required.length(); i++) {
+                String key = required.optString(i);
+                if (!args.has(key) || args.isNull(key)) {
+                    return errorJson("invalid_arguments",
+                            "工具 " + name + " 缺少必填参数 " + key);
+                }
+            }
+        }
+        java.util.Iterator<String> keys = args.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object value = args.opt(key);
+            if (value == null || value == JSONObject.NULL) {
+                return errorJson("invalid_arguments",
+                        "工具 " + name + " 参数 " + key + " 不能为 null");
+            }
+            JSONObject spec = props.optJSONObject(key);
+            if (spec == null) spec = props.optJSONObject(aliasOf(key));
+            if (spec == null) {
+                return errorJson("invalid_arguments",
+                        "工具 " + name + " 不接受未知参数 " + key);
+            }
+            String err = checkType(name, key, value, spec);
+            if (err != null) return err;
+        }
+        return null;
+    }
+
+    private static String aliasOf(String key) {
+        // include_temp<->includeTemp, allow_empty<->allowEmpty,
+        // dry_run<->dryRun and any future snake/camel pair.
+        if (key.contains("_")) {
+            StringBuilder out = new StringBuilder();
+            boolean up = false;
+            for (char c : key.toCharArray()) {
+                if (c == '_') { up = true; continue; }
+                out.append(up ? Character.toUpperCase(c) : c);
+                up = false;
+            }
+            return out.toString();
+        }
+        StringBuilder out = new StringBuilder();
+        for (char c : key.toCharArray()) {
+            if (Character.isUpperCase(c)) {
+                out.append('_').append(Character.toLowerCase(c));
+            } else out.append(c);
+        }
+        return out.toString();
+    }
+
+    private static String checkType(String tool, String key,
+                                    Object value, JSONObject spec) {
+        String type = spec.optString("type", "");
+        boolean ok;
+        switch (type) {
+            case "string": ok = value instanceof String; break;
+            case "boolean": ok = value instanceof Boolean; break;
+            case "integer":
+                // Reject beyond int range: handlers use optInt,
+                // which would wrap 4294967297 to 1.
+                ok = value instanceof Number
+                        && ((Number) value).doubleValue()
+                        == Math.floor(((Number) value).doubleValue())
+                        && ((Number) value).doubleValue()
+                        >= Integer.MIN_VALUE
+                        && ((Number) value).doubleValue()
+                        <= Integer.MAX_VALUE;
+                break;
+            case "number": ok = value instanceof Number; break;
+            case "array": {
+                ok = value instanceof JSONArray;
+                if (ok) {
+                    JSONObject items = spec.optJSONObject("items");
+                    JSONArray arr = (JSONArray) value;
+                    if (arr.length() > 1000) {
+                        return errorJson("invalid_arguments",
+                                "工具 " + tool + " 参数 " + key + " 项数过多");
+                    }
+                    if (items != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            String err = checkType(tool, key + "[" + i + "]",
+                                    arr.opt(i), items);
+                            if (err != null) return err;
+                        }
+                    }
+                }
+                break;
+            }
+            case "object": {
+                ok = value instanceof JSONObject;
+                if (ok) {
+                    JSONObject add = spec.optJSONObject("additionalProperties");
+                    JSONObject obj = (JSONObject) value;
+                    if (obj.length() > 200) {
+                        return errorJson("invalid_arguments",
+                                "工具 " + tool + " 参数 " + key + " 键数过多");
+                    }
+                    if (add != null) {
+                        java.util.Iterator<String> ks = obj.keys();
+                        while (ks.hasNext()) {
+                            String k = ks.next();
+                            String err = checkType(tool, key + "." + k,
+                                    obj.opt(k), add);
+                            if (err != null) return err;
+                        }
+                    }
+                    // Nested object schema (e.g. edits[] items):
+                    // properties / required / additionalProperties.
+                    JSONObject nprops = spec.optJSONObject("properties");
+                    if (nprops != null) {
+                        JSONArray nreq = spec.optJSONArray("required");
+                        if (nreq != null) {
+                            for (int i = 0; i < nreq.length(); i++) {
+                                String rk = nreq.optString(i);
+                                if (!obj.has(rk) || obj.isNull(rk)) {
+                                    return errorJson("invalid_arguments",
+                                            "工具 " + tool + " 参数 " + key
+                                            + " 缺少必填字段 " + rk);
+                                }
+                            }
+                        }
+                        boolean noExtra = spec.has("additionalProperties")
+                                && !spec.optBoolean(
+                                        "additionalProperties", true);
+                        java.util.Iterator<String> ks = obj.keys();
+                        while (ks.hasNext()) {
+                            String k = ks.next();
+                            JSONObject fs = nprops.optJSONObject(k);
+                            if (fs == null) {
+                                if (noExtra) {
+                                    return errorJson("invalid_arguments",
+                                            "工具 " + tool + " 参数 " + key
+                                            + " 不接受未知字段 " + k);
+                                }
+                                continue;
+                            }
+                            if (obj.opt(k) == JSONObject.NULL) {
+                                return errorJson("invalid_arguments",
+                                        "工具 " + tool + " 参数 " + key
+                                        + "." + k + " 不能为 null");
+                            }
+                            String err = checkType(tool, key + "." + k,
+                                    obj.opt(k), fs);
+                            if (err != null) return err;
+                        }
+                    }
+                }
+                break;
+            }
+            default: ok = true; break;
+        }
+        if (!ok) {
+            return errorJson("invalid_arguments",
+                    "工具 " + tool + " 参数 " + key + " 类型应为 " + type);
+        }
+        int stringCap = key.endsWith("content") || key.endsWith("code")
+                || key.endsWith("new_text") || key.endsWith("text")
+                ? 1000000 : 600000;
+        if (value instanceof String
+                && ((String) value).length() > stringCap) {
+            return errorJson("invalid_arguments",
+                    "工具 " + tool + " 参数 " + key + " 过长");
+        }
+        JSONArray options = spec.optJSONArray("enum");
+        if (options != null && value instanceof String) {
+            boolean found = false;
+            for (int i = 0; i < options.length(); i++) {
+                if (value.equals(options.optString(i))) found = true;
+            }
+            if (!found) {
+                return errorJson("invalid_arguments",
+                        "工具 " + tool + " 参数 " + key + " 值不在可选范围内");
+            }
+        }
+        return null;
     }
 
     private String executeInner(String name, JSONObject args) throws Exception {
@@ -593,6 +812,20 @@ public final class BuiltinTools {
                     "当前" + AiStore.categoryLabel(category)
                             + "权限为只读，已拒绝 " + name
                             + "。用户可在 AI 设置的「工具权限」里改等级。");
+        }
+        // Sensitive-read gate: unconditional tools above, plus
+        // path-aware escalation for generic read tools touching
+        // secret-looking names, paths outside the projects tree, or
+        // secret-search queries. Project-internal ordinary reads stay
+        // ungated so normal coding is not interrupted.
+        String privateDeny = privateDataDeny(name, args);
+        if (privateDeny != null) return privateDeny;
+        if (AiStore.CAT_SENSITIVE.equals(category)
+                || (AiStore.CAT_READ.equals(category)
+                        && sensitiveRead(name, args))) {
+            String denied = gate(name, AiStore.CAT_SENSITIVE,
+                    "敏感读取", sensitiveDetail(name, args));
+            if (denied != null) return denied;
         }
         switch (name) {
             case "get_current_code":
@@ -790,6 +1023,10 @@ public final class BuiltinTools {
      * propose_edit does not use this: its ask-mode confirmation is the
      * diff dialog (see proposeEdit).
      */
+    public String gateExternal(String tool, String detail) {
+        return gate(tool, AiStore.CAT_APP, "外部 MCP 工具", detail);
+    }
+
     private String gate(String tool, String category, String title, String detail) {
         String level = store.effectiveToolPermission(category);
         if (AiStore.PERM_FULL.equals(level)) return null;
@@ -804,6 +1041,115 @@ public final class BuiltinTools {
             return errorJson("user_rejected", "用户拒绝了 " + tool);
         }
         return null;
+    }
+
+    // ---------- sensitive-read classification ----------
+
+    private static String argPath(JSONObject args) {
+        String p = args.optString("path", "");
+        if (p.isEmpty()) p = args.optString("name", "");
+        if (p.isEmpty()) p = args.optString("file", "");
+        return p == null ? "" : p.trim();
+    }
+
+    private static boolean secretLookingName(String path) {
+        String base = path.replace('\\', '/');
+        int slash = base.lastIndexOf('/');
+        if (slash >= 0) base = base.substring(slash + 1);
+        String lower = base.toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith(".env") || lower.endsWith(".pem")
+                || lower.endsWith(".key") || lower.endsWith(".p12")
+                || lower.endsWith(".pfx") || lower.startsWith("id_rsa")
+                || lower.startsWith("id_ed25519")
+                || lower.startsWith("credentials")
+                || lower.equals(".git-credentials")
+                || lower.equals("netrc") || lower.equals(".netrc")
+                || path.replace('\\', '/').contains("/.git/config");
+    }
+
+    /** Generic file tools must never reach AI private data stores. */
+    private String privateDataDeny(String name, JSONObject args) {
+        switch (name) {
+            case "read_file_range": case "read_binary": case "file_info":
+            case "preview_edit": case "outline": case "data_preview":
+            case "show_image": case "read_project_file":
+            case "read_external_file":
+                break;
+            default:
+                return null;
+        }
+        String rawPath = argPath(args);
+        java.io.File resolved = rawPath.startsWith("/")
+                ? new java.io.File(rawPath)
+                : new java.io.File(workDirPath(), rawPath);
+        if (!rawPath.isEmpty() && Io.isAppPrivateData(ctx, resolved)) {
+            return errorJson("permission_denied",
+                    "该路径是 App 私有数据（会话/备份/草稿），文件工具不开放；"
+                            + "会话请用 read_conversation。");
+        }
+        String p = rawPath.replace('\\', '/');
+        if (p.contains("/ai_conversations/") || p.contains("/ai_backups/")
+                || p.contains("/drafts/") || p.endsWith("/ai_context.json")
+                || p.endsWith("/terminal_history.txt")
+                || p.equals("ai_context.json")
+                || p.equals("terminal_history.txt")) {
+            return errorJson("permission_denied",
+                    "该路径是 App 私有数据（会话/备份/草稿），文件工具不开放；"
+                            + "会话请用 read_conversation。");
+        }
+        return null;
+    }
+
+    private boolean sensitiveRead(String name, JSONObject args) {
+        switch (name) {
+            case "read_file_range": case "read_binary": case "file_info":
+            case "preview_edit": case "outline": case "data_preview":
+            case "show_image": case "git_status": case "git_log":
+            case "git_diff": case "run_lint": case "read_project_file":
+                break;
+            case "search_project": {
+                String q = args.optString("query",
+                        args.optString("pattern", ""))
+                        .toLowerCase(java.util.Locale.ROOT);
+                return q.contains("api_key") || q.contains("apikey")
+                        || q.contains("password") || q.contains("secret")
+                        || q.contains("private_key") || q.contains("token");
+            }
+            default:
+                return false;
+        }
+        String p = argPath(args);
+        if (p.isEmpty()) return false;
+        if (secretLookingName(p)) return true;
+        String norm = p.replace('\\', '/');
+        if (norm.contains("/../") || norm.startsWith("../")
+                || norm.endsWith("/..")) return true;
+        if (norm.startsWith("/")) {
+            try {
+                String projects = new File(ctx.getFilesDir(), "projects")
+                        .getCanonicalPath().replace('\\', '/');
+                String canon = new File(p).getCanonicalPath()
+                        .replace('\\', '/');
+                return !canon.equals(projects)
+                        && !canon.startsWith(projects + "/");
+            } catch (Exception e) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String sensitiveDetail(String name, JSONObject args) {
+        String p = argPath(args);
+        if (!p.isEmpty()) return name + " 将读取：" + p;
+        String url = args.optString("url", "");
+        if (!url.isEmpty()) return name + " 将访问：" + url;
+        if ("read_clipboard".equals(name)) return "将读取剪贴板全文";
+        if ("read_conversation".equals(name)
+                || "list_conversations".equals(name)) {
+            return "将读取历史会话内容";
+        }
+        return name;
     }
 
     private JSONObject snapshot() {
@@ -2369,8 +2715,8 @@ public final class BuiltinTools {
     private String getSettings() throws Exception {
         JSONObject settings = new JSONObject();
         settings.put("theme_mode", prefs.themeMode());
-        settings.put("editor_theme", prefs.editorDark() ? "dark" : "light");
-        settings.put("font_family", prefs.fontFamily());
+        settings.put("editor_theme", prefs.editorThemeMode());
+        settings.put("font_family", prefs.codeFont());
         settings.put("font_size", prefs.fontSize());
         settings.put("terminal_font_size", prefs.termFontSize());
         settings.put("tab_width", prefs.tabWidth());
@@ -2475,6 +2821,7 @@ public final class BuiltinTools {
                 String v = asText(raw).toLowerCase(Locale.US);
                 if (v.equals("dark") || v.equals("深色")) return "dark";
                 if (v.equals("light") || v.equals("浅色")) return "light";
+                if (v.equals("follow") || v.equals("跟随")) return "follow";
                 return null;
             }
             case "font_family": {
@@ -2555,7 +2902,7 @@ public final class BuiltinTools {
     private Object currentSettingValue(String key) {
         switch (key) {
             case "theme_mode": return prefs.themeMode();
-            case "editor_theme": return prefs.editorDark() ? "dark" : "light";
+            case "editor_theme": return prefs.editorThemeMode();
             case "font_family": return prefs.fontFamily();
             case "font_size": return prefs.fontSize();
             case "terminal_font_size": return prefs.termFontSize();
@@ -2581,10 +2928,10 @@ public final class BuiltinTools {
                 prefs.setThemeMode((String) value);
                 break;
             case "editor_theme":
-                prefs.setEditorDark("dark".equals(value));
+                prefs.setEditorThemeMode((String) value);
                 break;
             case "font_family":
-                prefs.setFontFamily((String) value);
+                prefs.setCodeFont((String) value);
                 break;
             case "font_size":
                 prefs.setFontSize(((Number) value).floatValue());
@@ -2678,6 +3025,9 @@ public final class BuiltinTools {
         if (cls == AiSettingsActivity.class) return "ai_settings";
         if (cls == AboutActivity.class) return "about";
         if (cls == LearnActivity.class) return "learn";
+        if (cls == OutlineActivity.class) return "outline";
+        if (cls == ImportAnalysisActivity.class) return "import_analysis";
+        if (cls == HtmlPreviewActivity.class) return "html_preview";
         return null;
     }
 
@@ -2759,10 +3109,37 @@ public final class BuiltinTools {
                 label = "学习";
                 intent = new Intent(ctx, activity);
                 break;
+            case "outline":
+            case "import_analysis": {
+                // Both pages need the current code on disk, same
+                // hand-off MainActivity uses; snapshot code is the
+                // editor's latest (incl. unsaved) text.
+                JSONObject snap = snapshot();
+                String code = snap.optString("code", "");
+                boolean outline = "outline".equals(target);
+                File f = new File(ctx.getFilesDir(), outline
+                        ? "outline-code.txt" : "import-analysis.txt");
+                Io.write(f, code);
+                activity = outline ? OutlineActivity.class
+                        : ImportAnalysisActivity.class;
+                label = outline ? "代码大纲" : "导入分析";
+                intent = new Intent(ctx, activity);
+                intent.putExtra("codePath", f.getAbsolutePath());
+                intent.putExtra("name",
+                        snap.optString("currentFile", "main.py"));
+                if (!outline) {
+                    String cp = snap.optString("currentPath", "");
+                    String parent = cp.isEmpty() ? ""
+                            : new File(cp).getParent();
+                    intent.putExtra("projectDir",
+                            parent == null ? "" : parent);
+                }
+                break;
+            }
             default:
                 return errorJson("bad_page",
                         "未知页面 " + page + "；可选 editor/terminal/repl/pip/settings/"
-                                + "projects/directory/symbol_bar/examples/snippets/ai/ai_settings/about/learn");
+                                + "projects/directory/symbol_bar/examples/snippets/ai/ai_settings/about/learn/outline/import_analysis");
         }
         String denied = gate("open_page", AiStore.CAT_APP, "AI 想打开页面",
                 "工具：open_page\n打开页面：" + label + "（" + target + "）");
@@ -3509,7 +3886,7 @@ public final class BuiltinTools {
             try (InputStream in = ctx.getContentResolver()
                     .openInputStream(Uri.parse(uri))) {
                 if (in != null) {
-                    return new String(Io.readAll(in), StandardCharsets.UTF_8);
+                    return new String(Io.readAll(in, 4L * 1024 * 1024), StandardCharsets.UTF_8);
                 }
             } catch (Exception ignored) {
             }
@@ -3534,12 +3911,16 @@ public final class BuiltinTools {
         try {
             String canonical = file.getCanonicalPath();
             String projectDir = snap.optString("projectDir", "");
-            if (!projectDir.isEmpty()
-                    && canonical.startsWith(new File(projectDir).getCanonicalPath())) {
-                return true;
+            if (!projectDir.isEmpty()) {
+                String pd = new File(projectDir).getCanonicalPath();
+                if (canonical.equals(pd)
+                        || canonical.startsWith(pd + File.separator)) {
+                    return true;
+                }
             }
             String filesDir = ctx.getFilesDir().getCanonicalPath();
-            return canonical.startsWith(filesDir);
+            return canonical.equals(filesDir)
+                    || canonical.startsWith(filesDir + File.separator);
         } catch (Exception e) {
             return false;
         }

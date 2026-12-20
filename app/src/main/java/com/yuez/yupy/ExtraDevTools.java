@@ -49,7 +49,7 @@ public final class ExtraDevTools {
     private ExtraDevTools() {}
 
     private static final int DEFAULT_TIMEOUT = 60;
-    private static final int MAX_TIMEOUT = 120;
+    private static final int MAX_TIMEOUT = 600;
 
     /** Display catalogue: {name, chinese label, description}. */
     public static final String[][] CATALOG = {
@@ -118,7 +118,7 @@ public final class ExtraDevTools {
         testProps.put("env", envProp());
         testProps.put("cwd", cwdProp());
         testProps.put("timeoutSeconds", intProp(
-                "超时秒数 1-120，默认 60（测试套件通常比单文件运行慢）"));
+                "超时秒数 1-600，默认 60（测试套件通常比单文件运行慢）"));
         tools.put(tool("run_tests",
                 "真运行项目测试并返回结构化结果：passed/failed/errors/skipped/total、"
                         + "durationMs、details 每条含 name/status/message/durationMs、"
@@ -1219,47 +1219,236 @@ public final class ExtraDevTools {
     // ---------- fetch_url / data_preview / diff / pip_check /
     // rename_symbol / editor insert ----------
 
+    /** CGNAT, documentation, benchmarking, ULA and other
+     *  non-public ranges Java's isSiteLocal misses. */
+    private static boolean isReservedAddress(java.net.InetAddress addr) {
+        byte[] b = addr.getAddress();
+        if (b.length == 4) {
+            int a = b[0] & 0xFF, c = b[1] & 0xFF;
+            if (a == 100 && c >= 64 && c <= 127) return true;
+            if (a == 192 && c == 0) return true;
+            if (a == 198 && (c == 18 || c == 19 || c == 51)) return true;
+            if (a == 203 && c == 0) return true;
+            if (a >= 240) return true;
+            return false;
+        }
+        if (b.length == 16) {
+            int a = b[0] & 0xFF;
+            if ((a & 0xFE) == 0xFC) return true;
+            // IPv4-mapped ::ffff:a.b.c.d recheck as IPv4.
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) mapped = false;
+            if (mapped && (b[10] & 0xFF) == 0xFF && (b[11] & 0xFF) == 0xFF) {
+                try {
+                    return isReservedAddress(java.net.InetAddress
+                            .getByAddress(new byte[]{b[12], b[13], b[14], b[15]}))
+                            || (b[12] & 0xFF) == 127 || (b[12] & 0xFF) == 10
+                            || ((b[12] & 0xFF) == 172
+                                && (b[13] & 0xFF) >= 16 && (b[13] & 0xFF) <= 31)
+                            || ((b[12] & 0xFF) == 192 && (b[13] & 0xFF) == 168)
+                            || ((b[12] & 0xFF) == 169 && (b[13] & 0xFF) == 254);
+                } catch (Exception ignored) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * SSRF-safe fetch: resolve once, validate every address, then
+     * connect to the validated IP directly (DNS rebinding / TOCTOU
+     * between check and connect cannot swap in a private address).
+     * HTTPS keeps SNI + hostname verification against the original
+     * host. Redirects re-run the whole validation per hop.
+     */
     private static String fetchUrl(String url, int maxChars) throws Exception {
         if (url == null || !(url.startsWith("http://")
                 || url.startsWith("https://"))) {
             return errorJson("bad_url", "只支持 http/https URL");
         }
-        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
-                new java.net.URL(url).openConnection();
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(30000);
-        conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent", "PyNova/"
-                + BuildConfig.VERSION_NAME);
-        int code = conn.getResponseCode();
-        String type = conn.getContentType();
-        java.io.InputStream in = code >= 400 ? conn.getErrorStream()
-                : conn.getInputStream();
-        String body = "";
-        if (in != null) {
-            java.io.ByteArrayOutputStream out =
-                    new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            int cap = Math.max(1000, Math.min(500000,
-                    maxChars <= 0 ? 100000 : maxChars)) * 3;
-            while ((n = in.read(buf)) > 0 && out.size() < cap) {
-                out.write(buf, 0, Math.min(n, cap - out.size()));
+        String current = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            java.net.URL u = new java.net.URL(current);
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) {
+                return errorJson("bad_url", "URL 缺少主机名");
             }
-            in.close();
-            body = out.toString("UTF-8");
+            java.net.InetAddress[] addrs =
+                    java.net.InetAddress.getAllByName(host);
+            for (java.net.InetAddress addr : addrs) {
+                if (addr.isLoopbackAddress() || addr.isSiteLocalAddress()
+                        || addr.isLinkLocalAddress()
+                        || addr.isAnyLocalAddress()
+                        || addr.isMulticastAddress()
+                        || isReservedAddress(addr)) {
+                    return errorJson("private_address",
+                            "拒绝访问内网/本机地址：" + host);
+                }
+            }
+            boolean https = "https".equals(u.getProtocol());
+            int port = u.getPort() >= 0 ? u.getPort()
+                    : (https ? 443 : 80);
+            String path = u.getFile();
+            if (path == null || path.isEmpty()) path = "/";
+            java.net.Socket socket = new java.net.Socket();
+            try {
+                socket.connect(new java.net.InetSocketAddress(
+                        addrs[0], port), 15000);
+                socket.setSoTimeout(30000);
+                if (https) {
+                    javax.net.ssl.SSLSocketFactory factory =
+                            (javax.net.ssl.SSLSocketFactory)
+                                    javax.net.ssl.SSLSocketFactory
+                                            .getDefault();
+                    javax.net.ssl.SSLSocket ssl =
+                            (javax.net.ssl.SSLSocket) factory.createSocket(
+                                    socket, host, port, true);
+                    javax.net.ssl.SSLParameters params =
+                            ssl.getSSLParameters();
+                    params.setServerNames(java.util.Collections
+                            .singletonList(
+                                    new javax.net.ssl.SNIHostName(host)));
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                    ssl.setSSLParameters(params);
+                    ssl.startHandshake();
+                    socket = ssl;
+                }
+                String hostHeader = host.contains(":")
+                        ? "[" + host + "]" : host;
+                if (u.getPort() >= 0) hostHeader += ":" + port;
+                String request = "GET " + path + " HTTP/1.1\r\n"
+                        + "Host: " + hostHeader + "\r\n"
+                        + "User-Agent: PyNova/" + BuildConfig.VERSION_NAME
+                        + "\r\nAccept-Encoding: identity\r\n"
+                        + "Connection: close\r\n\r\n";
+                java.io.OutputStream out = socket.getOutputStream();
+                out.write(request.getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8));
+                out.flush();
+                java.io.InputStream in = new java.io.BufferedInputStream(
+                        socket.getInputStream());
+                String statusLine = readHttpLine(in);
+                if (statusLine == null) {
+                    return errorJson("fetch_failed", "服务器无响应");
+                }
+                String[] parts = statusLine.split(" ", 3);
+                int code = parts.length > 1
+                        ? Integer.parseInt(parts[1]) : 0;
+                java.util.Map<String, String> headers =
+                        new java.util.HashMap<>();
+                String line;
+                while ((line = readHttpLine(in)) != null
+                        && !line.isEmpty()) {
+                    int colon = line.indexOf(':');
+                    if (colon > 0) {
+                        headers.put(line.substring(0, colon).trim()
+                                        .toLowerCase(java.util.Locale.US),
+                                line.substring(colon + 1).trim());
+                    }
+                }
+                if (code == 301 || code == 302 || code == 303
+                        || code == 307 || code == 308) {
+                    String loc = headers.get("location");
+                    if (loc == null || hop == 5) {
+                        return errorJson("redirect",
+                                "重定向过多或无 Location");
+                    }
+                    current = new java.net.URL(u, loc).toString();
+                    continue;
+                }
+                int limit = maxChars <= 0 ? 100000
+                        : Math.min(500000, maxChars);
+                int cap = Math.max(1000, limit) * 3;
+                byte[] bodyBytes = readHttpBody(in, headers, cap);
+                String body = new String(bodyBytes,
+                        java.nio.charset.StandardCharsets.UTF_8);
+                boolean truncated = body.length() > limit
+                        || bodyBytes.length >= cap;
+                if (body.length() > limit) {
+                    body = body.substring(0, limit);
+                }
+                JSONObject o = okJson();
+                o.put("url", url);
+                o.put("status", code);
+                o.put("contentType",
+                        headers.getOrDefault("content-type", ""));
+                o.put("truncated", truncated);
+                o.put("text", body);
+                return o.toString();
+            } finally {
+                try { socket.close(); } catch (Exception ignored) {}
+            }
         }
-        conn.disconnect();
-        int limit = maxChars <= 0 ? 100000 : Math.min(500000, maxChars);
-        boolean truncated = body.length() > limit;
-        if (truncated) body = body.substring(0, limit);
-        JSONObject o = okJson();
-        o.put("url", url);
-        o.put("status", code);
-        o.put("contentType", type == null ? "" : type);
-        o.put("truncated", truncated);
-        o.put("text", body);
-        return o.toString();
+        return errorJson("redirect", "重定向过多");
+    }
+
+    private static String readHttpLine(java.io.InputStream in)
+            throws Exception {
+        java.io.ByteArrayOutputStream buf =
+                new java.io.ByteArrayOutputStream();
+        int b;
+        boolean any = false;
+        while ((b = in.read()) >= 0) {
+            any = true;
+            if (b == '\n') break;
+            if (b != '\r') buf.write(b);
+            if (buf.size() > 16384) break;
+        }
+        if (!any && buf.size() == 0) return null;
+        return buf.toString("UTF-8");
+    }
+
+    private static byte[] readHttpBody(java.io.InputStream in,
+            java.util.Map<String, String> headers, int cap)
+            throws Exception {
+        java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        String encoding = headers.getOrDefault(
+                "transfer-encoding", "");
+        if (encoding.toLowerCase(java.util.Locale.US)
+                .contains("chunked")) {
+            while (out.size() < cap) {
+                String sizeLine = readHttpLine(in);
+                if (sizeLine == null) break;
+                int semi = sizeLine.indexOf(';');
+                if (semi >= 0) sizeLine = sizeLine.substring(0, semi);
+                int size;
+                try {
+                    size = Integer.parseInt(sizeLine.trim(), 16);
+                } catch (NumberFormatException e) {
+                    break;
+                }
+                if (size <= 0) break;
+                int remaining = size;
+                while (remaining > 0 && out.size() < cap) {
+                    int n = in.read(buf, 0,
+                            Math.min(buf.length, remaining));
+                    if (n < 0) break;
+                    out.write(buf, 0,
+                            Math.min(n, cap - out.size()));
+                    remaining -= n;
+                }
+                readHttpLine(in); // trailing CRLF
+            }
+            return out.toByteArray();
+        }
+        long length = -1;
+        try {
+            length = Long.parseLong(
+                    headers.getOrDefault("content-length", "-1"));
+        } catch (NumberFormatException ignored) {}
+        long read = 0;
+        int n;
+        while (out.size() < cap
+                && (length < 0 || read < length)
+                && (n = in.read(buf, 0, (int) Math.min(buf.length,
+                        length < 0 ? buf.length : length - read))) > 0) {
+            out.write(buf, 0, Math.min(n, cap - out.size()));
+            read += n;
+        }
+        return out.toByteArray();
     }
 
     private static String dataPreview(Context ctx, String path, int rows)
@@ -1268,7 +1457,11 @@ public final class ExtraDevTools {
         File f = resolveTarget(ctx, path, err);
         if (f == null) return err[0];
         if (!f.isFile()) return errorJson("not_found", "文件不存在：" + path);
-        String text = Io.read(f);
+        String text;
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            text = Io.stripBom(new String(Io.readUpTo(in, 2L * 1024 * 1024),
+                    java.nio.charset.StandardCharsets.UTF_8));
+        }
         int limit = rows <= 0 ? 20 : Math.min(200, rows);
         JSONObject o = okJson();
         o.put("path", f.getAbsolutePath());
@@ -1341,7 +1534,7 @@ public final class ExtraDevTools {
                         + "\ndiff " + diff.length() + " 字符", true);
         if (denied != null) return denied;
         java.util.List<String> lines = new ArrayList<>(
-                java.util.Arrays.asList(Io.read(f).split("\n", -1)));
+                java.util.Arrays.asList(Io.read(f, 8L * 1024 * 1024).split("\n", -1)));
         // Drop trailing empty from final newline; re-added on write.
         boolean trailingNl = !lines.isEmpty()
                 && lines.get(lines.size() - 1).isEmpty();
@@ -1388,6 +1581,10 @@ public final class ExtraDevTools {
             hunks++;
         }
         if (hunks == 0) return errorJson("bad_diff", "diff 里没有 hunk");
+        String backupId = ExtraEditTools.backupFile(ctx, f);
+        if (backupId == null) {
+            return errorJson("backup_failed", "备份原文件失败，未应用 diff");
+        }
         StringBuilder sb = new StringBuilder();
         for (String l : lines) sb.append(l).append('\n');
         Io.write(f, sb.toString());
@@ -1395,6 +1592,7 @@ public final class ExtraDevTools {
         o.put("path", f.getAbsolutePath());
         o.put("hunks", hunks);
         o.put("lines", lines.size());
+        o.put("backupId", backupId);
         return o.toString();
     }
 
@@ -1495,8 +1693,11 @@ public final class ExtraDevTools {
         int total = 0;
         java.util.Map<File, String> rewritten =
                 new java.util.LinkedHashMap<>();
+        long renameBudget = 16L * 1024 * 1024;
         for (File f : files) {
-            String text = Io.read(f);
+            if (f.length() > 2L * 1024 * 1024 || f.length() > renameBudget) continue;
+            renameBudget -= f.length();
+            String text = Io.read(f, 2L * 1024 * 1024);
             java.util.regex.Matcher m = pat.matcher(text);
             int count = 0;
             while (m.find()) count++;
@@ -1522,10 +1723,20 @@ public final class ExtraDevTools {
                         + "\n共 " + total + " 处、" + hits.length() + " 个文件",
                 true);
         if (denied != null) return denied;
+        JSONArray backupIds = new JSONArray();
+        for (File f : rewritten.keySet()) {
+            String bid = ExtraEditTools.backupFile(ctx, f);
+            if (bid == null) {
+                return errorJson("backup_failed",
+                        "备份失败，未重命名任何文件：" + f.getAbsolutePath());
+            }
+            backupIds.put(bid);
+        }
         for (java.util.Map.Entry<File, String> e : rewritten.entrySet()) {
             Io.write(e.getKey(), e.getValue());
         }
         o.put("renamed", true);
+        o.put("backupIds", backupIds);
         o.put("note", "按词边界文本替换（字符串/注释里的同名也会改），改完建议 run_lint 复查");
         return o.toString();
     }

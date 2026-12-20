@@ -128,13 +128,11 @@ def completions(code, line, col, path=""):
                     completions=[], items=[])
     script = _jedi_script(code, path)
     out = []
-    for c in script.complete(int(line), int(col))[:100]:
+    for c in script.complete(int(line), int(col))[:40]:
+        # No docstring() here: it forces jedi to resolve every
+        # candidate (the slow path) and the editor only shows
+        # names. description is already computed by jedi.
         desc = _s(getattr(c, "description", ""))
-        if not desc:
-            try:
-                desc = (c.docstring() or "").strip().splitlines()[0]
-            except Exception:
-                desc = ""
         out.append({
             "name": _s(c.name),
             "type": _s(getattr(c, "type", "")),
@@ -352,9 +350,9 @@ def _open_repo(repo, init=False):
     if os.path.isdir(os.path.join(repo, ".git")):
         return Repo(repo), False
     if not init:
-        # Still init: spec says git_* initialise a missing repo so the
-        # first status/commit from the UI just works.
-        pass
+        # Read-only git views must not create .git as a side effect;
+        # only an explicit commit initialises a missing repo.
+        raise ValueError("no_repo")
     os.makedirs(repo, exist_ok=True)
     r = porcelain.init(repo)
     return (r if r is not None else Repo(repo)), True
@@ -394,7 +392,11 @@ def _status_dict(r):
 @_guard
 def git_status(repo):
     try:
-        r, initialized = _open_repo(repo, init=True)
+        r, initialized = _open_repo(repo, init=False)
+    except ValueError:
+        return _ok(no_repo=True, initialized=False, branch="", head="",
+                   clean=False, staged={}, unstaged=[], untracked=[],
+                   commits=[], log=[], count=0, diff="")
     except ImportError:
         return _err("missing_dependency",
                     "dulwich 未预置，Git 功能不可用（需在打包时预置 dulwich）")
@@ -469,7 +471,11 @@ def git_diff(repo):
     and unstaged combined). Untracked files are listed, not diffed,
     matching `git diff`. Text truncated to _DIFF_CAP chars."""
     try:
-        r, initialized = _open_repo(repo, init=True)
+        r, initialized = _open_repo(repo, init=False)
+    except ValueError:
+        return _ok(no_repo=True, initialized=False, branch="", head="",
+                   clean=False, staged={}, unstaged=[], untracked=[],
+                   commits=[], log=[], count=0, diff="")
     except ImportError:
         return _err("missing_dependency",
                     "dulwich 未预置，Git 功能不可用（需在打包时预置 dulwich）")
@@ -526,7 +532,11 @@ def git_diff(repo):
 @_guard
 def git_log(repo, limit=50):
     try:
-        r, initialized = _open_repo(repo, init=True)
+        r, initialized = _open_repo(repo, init=False)
+    except ValueError:
+        return _ok(no_repo=True, initialized=False, branch="", head="",
+                   clean=False, staged={}, unstaged=[], untracked=[],
+                   commits=[], log=[], count=0, diff="")
     except ImportError:
         return _err("missing_dependency",
                     "dulwich 未预置，Git 功能不可用（需在打包时预置 dulwich）")
@@ -558,7 +568,11 @@ def git_rollback(repo, commit):
     if not commit:
         return _err("empty_commit", "要回滚到的提交不能为空")
     try:
-        r, initialized = _open_repo(repo, init=True)
+        r, initialized = _open_repo(repo, init=False)
+    except ValueError:
+        return _ok(no_repo=True, initialized=False, branch="", head="",
+                   clean=False, staged={}, unstaged=[], untracked=[],
+                   commits=[], log=[], count=0, diff="")
     except ImportError:
         return _err("missing_dependency",
                     "dulwich 未预置，Git 功能不可用（需在打包时预置 dulwich）")
@@ -636,7 +650,8 @@ def git_rollback(repo, commit):
 # ---------------------------------------------------------------------------
 
 @_guard
-def search_replace(root, pattern, replacement, regex=False, apply=False):
+def search_replace(root, pattern, replacement, regex=False, apply=False,
+                   backup_root=""):
     """Preview (apply=False) or perform (apply=True) a search/replace
     across text files under root. Skips .git/__pycache__/site-packages
     etc. and binary files. Returns per-file hit counts + preview
@@ -668,8 +683,10 @@ def search_replace(root, pattern, replacement, regex=False, apply=False):
         return replacement
 
     files = []
+    errors = []
     total_matches = 0
     preview_budget = 200
+    backup_root = _s(backup_root) if apply else ""
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
         for name in sorted(filenames):
@@ -709,6 +726,16 @@ def search_replace(root, pattern, replacement, regex=False, apply=False):
                 })
                 preview_budget -= 1
             if apply:
+                if backup_root:
+                    try:
+                        dest = os.path.join(backup_root, rel)
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        with open(dest, "wb") as fh:
+                            fh.write(raw)
+                    except OSError as e:
+                        errors.append({"path": rel,
+                                       "error": "backup_failed: %s" % e})
+                        continue
                 new_text = rx.sub(_repl, text)
                 with open(full, "w", encoding="utf-8", newline="") as fh:
                     fh.write(new_text)
@@ -717,7 +744,8 @@ def search_replace(root, pattern, replacement, regex=False, apply=False):
             total_matches += len(matches)
     return _ok(root=root, applied=bool(apply), regex=bool(regex),
                files=files, totalFiles=len(files),
-               totalMatches=total_matches)
+               totalMatches=total_matches, errors=errors,
+               backupDir=backup_root)
 
 
 # ---------------------------------------------------------------------------

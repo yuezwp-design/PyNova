@@ -259,6 +259,23 @@ public class YuPyApp extends Application {
         }
     }
 
+    public static void applyOrientation(Activity activity) {
+        Prefs prefs = new Prefs(activity);
+        int orientation;
+        if (prefs.landscapeVersion()) {
+            orientation = prefs.lockRotation()
+                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        } else if (prefs.lockRotation()) {
+            orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        } else {
+            orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        }
+        if (activity.getRequestedOrientation() != orientation) {
+            activity.setRequestedOrientation(orientation);
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -289,9 +306,21 @@ public class YuPyApp extends Application {
                         // too, or every page switch flashes warm
                         // white before applyTheme runs. Sheet pages
                         // keep their translucent theme.
-                        if (!(activity instanceof SnippetsActivity)
-                                && new Prefs(activity).shellDark()) {
+                        // Orientation before the window is shown:
+                        // applying only in onCreated let the new
+                        // page flash the opposite orientation first
+                        // (portrait jump flashing landscape and back).
+                        applyOrientation(activity);
+                        boolean dark = new Prefs(activity).shellDark();
+                        if (activity instanceof SnippetsActivity) {
+                            if (dark) activity.setTheme(
+                                    R.style.Theme_YuPy_Sheet_Dark);
+                        } else if (dark) {
                             activity.setTheme(R.style.Theme_YuPy_Dark);
+                        } else {
+                            // Manual light must win over system night
+                            // starting window too (no black flash).
+                            activity.setTheme(R.style.Theme_YuPy_Light);
                         }
                     }
 
@@ -299,6 +328,7 @@ public class YuPyApp extends Application {
                     public void onActivityCreated(Activity activity,
                                                   Bundle savedInstanceState) {
                         trackCreated(activity);
+                        applyOrientation(activity);
                     }
 
                     @Override
@@ -308,6 +338,8 @@ public class YuPyApp extends Application {
                     @Override
                     public void onActivityResumed(Activity activity) {
                         trackResumed(activity);
+                        applyOrientation(activity);
+                        I18n.apply(activity);
                     }
 
                     @Override

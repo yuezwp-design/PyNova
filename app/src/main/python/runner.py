@@ -1,4 +1,5 @@
 import ast
+import codecs
 import builtins
 import code
 import glob
@@ -38,6 +39,9 @@ class _RawOutput(io.RawIOBase):
     def __init__(self, bridge, name):
         self._bridge = bridge
         self.name = name
+        # Incremental decoder: a UTF-8 sequence split across buffer
+        # writes must not become replacement characters.
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def writable(self):
         return True
@@ -58,15 +62,17 @@ class _RawOutput(io.RawIOBase):
         if data:
             # The bridge carries Java strings; undecodable bytes written
             # via .buffer become U+FFFD instead of crashing the console.
-            self._bridge.onOutput(data.decode("utf-8", "replace"))
+            text = self._decoder.decode(data)
+            if text:
+                self._bridge.onOutput(text)
         return len(data)
 
 
 class _RawInput(io.RawIOBase):
     """Line source fed by bridge.requestInput, one line per read.
 
-    EOF (the bridge sentinel) is sticky like a pipe at EOF: further
-    reads return b"" instead of prompting again.
+    EOF is not sticky: like a real terminal, the next read prompts
+    again, so catching EOFError and retrying input() works.
     """
 
     def __init__(self, bridge):
@@ -90,10 +96,10 @@ class _RawInput(io.RawIOBase):
     def readinto(self, b):
         if self.closed:
             raise ValueError("I/O operation on closed file.")
-        if not self._pending and not self._eof:
+        if not self._pending:
             value = self._bridge.requestInput("")
             if value is None or value == _EOF_SENTINEL:
-                self._eof = True
+                pass
             else:
                 self._pending = (str(value) + "\n").encode("utf-8", "replace")
         if not self._pending:
@@ -122,7 +128,7 @@ class _ConsoleBufferedWriter(io.BufferedWriter):
 def _make_output(bridge, name):
     raw = _RawOutput(bridge, name)
     return io.TextIOWrapper(_ConsoleBufferedWriter(raw), encoding="utf-8",
-                            errors="strict", line_buffering=True,
+                            errors="backslashreplace", line_buffering=True,
                             write_through=True)
 
 
@@ -221,6 +227,9 @@ def _guard_tokens(tokens, via):
         if re.match(r"[A-Za-z_]\w*=", token):
             i += 1
             continue
+        if base == "command" and i + 1 < len(tokens) \
+                and tokens[i + 1] in ("-v", "-V"):
+            return  # query only, runs nothing
         if base in _PREFIXES:
             i += 1
             # Skip simple options of the prefix (env -i, sudo -u root...).
@@ -242,22 +251,28 @@ def _guard_tokens(tokens, via):
 
 def _guard_shell(command, via):
     command = str(command)
-    for inner in re.findall(r"\$\(\s*([^\s;|&)]+)", command):
-        kind = _classify(inner)
-        if kind:
-            _raise_blocked(kind, via)
-    for inner in re.findall(r"`\s*([^\s;|&`]+)", command):
-        kind = _classify(inner)
-        if kind:
-            _raise_blocked(kind, via)
-    for segment in re.split(r"\|\||&&|[;|\n]", command):
-        segment = segment.strip().lstrip("({ ")
-        if not segment:
-            continue
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            tokens = segment.split()
+    # No $()/backtick regex scan: it false-positived on quoted text
+    # (echo "$(python3)"). A real nested invocation still hits the
+    # command-position guard or the shell's own not-found.
+    # Lex with shell rules so quoted separators/text are not
+    # mistaken for commands: echo "a; python3" passes, a real
+    # `ls; python3 x.py` is still caught at command position.
+    try:
+        lexer = shlex.shlex(command, posix=True,
+                            punctuation_chars=";|&\n")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        segments = [[]]
+        for token in lexer:
+            if token in (";", "|", "&", "&&", "||", "\n"):
+                segments.append([])
+            else:
+                segments[-1].append(token)
+    except ValueError:
+        segments = [command.split()]
+    for tokens in segments:
+        while tokens and tokens[0] in ("(", "{"):
+            tokens = tokens[1:]
         if tokens:
             _guard_tokens(tokens, via)
 
@@ -307,32 +322,646 @@ def _patch_subprocess(module):
     module._yupy_guarded = True
 
 
+_ACTIVE_PROCESSES = set()
+_MP_LOCAL = threading.local()
+_MP_COUNTER = [0]
+
+
+class _ThreadProcess:
+    """multiprocessing.Process over a thread: Android has no
+    fork/spawn for embedded Python, but most user code only
+    needs start/join/is_alive/terminate semantics."""
+
+    def __init__(self, group=None, target=None, name=None,
+                 args=(), kwargs=None, daemon=None):
+        self._target = target
+        self._args = args or ()
+        self._kwargs = kwargs or {}
+        _MP_COUNTER[0] += 1
+        self.name = name or ("Process-%d" % _MP_COUNTER[0])
+        self.daemon = (threading.current_thread().daemon
+                       if daemon is None else daemon)
+        self.exitcode = None
+        self._thread = None
+        self.pid = None
+        _ACTIVE_PROCESSES.add(self)
+
+    def run(self):
+        if self._target is not None:
+            self._target(*self._args, **self._kwargs)
+
+    def _run(self):
+        _MP_LOCAL.process = self
+        try:
+            self.run()
+            if self.exitcode is None:
+                self.exitcode = 0
+        except SystemExit as e:
+            self.exitcode = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except BaseException:
+            traceback.print_exc()
+            self.exitcode = 1
+
+    @property
+    def sentinel(self):
+        return -1
+
+    @property
+    def ident(self):
+        return self._thread.ident if self._thread else None
+
+    authkey = b"pynova"
+
+    def start(self):
+        if self._thread is not None:
+            raise RuntimeError("cannot start a process twice")
+        self._thread = threading.Thread(
+            target=self._run, name=self.name,
+            daemon=bool(self.daemon))
+        self._thread.start()
+        self.pid = self._thread.ident
+
+    def join(self, timeout=None):
+        if self._thread is not None:
+            # Async-exc cannot interrupt a C sleep; after
+            # terminate() do not hang join() forever.
+            if timeout is None and self.exitcode == -15:
+                timeout = 1.0
+            self._thread.join(timeout)
+            if not self._thread.is_alive():
+                _ACTIVE_PROCESSES.discard(self)
+
+    def is_alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def terminate(self):
+        if self.exitcode is None:
+            self.exitcode = -15
+        # Inject SystemExit so terminate();join() does not hang
+        # waiting for the thread to finish naturally.
+        t = self._thread
+        if t is not None and t.is_alive() and t.ident:
+            try:
+                import ctypes
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(t.ident),
+                    ctypes.py_object(SystemExit))
+            except Exception:
+                pass
+
+    kill = terminate
+
+    def close(self):
+        pass
+
+
+class _SharedMemory:
+    """multiprocessing.shared_memory over a process-local registry:
+    single embedded process, so name lookup + bytearray buf gives
+    the same observable semantics without /dev/shm."""
+    _registry = {}
+
+    def __init__(self, name=None, create=False, size=0, *, track=True):
+        if create:
+            if name is None:
+                name = "pynova_shm_%x" % id(self)
+            if name in self._registry:
+                raise FileExistsError(name)
+            self._buf = bytearray(size)
+            self._registry[name] = self._buf
+        else:
+            if name not in self._registry:
+                raise FileNotFoundError(name)
+            self._buf = self._registry[name]
+        self._name = name
+        self._size = len(self._buf)
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def size(self):
+        return self._size
+
+    @property
+    def buf(self):
+        return memoryview(self._buf)
+
+    def close(self):
+        pass
+
+    def unlink(self):
+        self._registry.pop(self._name, None)
+
+
+class _SharedMemoryModule:
+    SharedMemory = _SharedMemory
+
+
+class _AsyncResult:
+    def __init__(self, fut, callback=None, error_callback=None):
+        self._fut = fut
+        if callback is not None or error_callback is not None:
+            def _done(f):
+                if f.exception() is None:
+                    if callback: callback(f.result())
+                elif error_callback:
+                    error_callback(f.exception())
+            fut.add_done_callback(_done)
+    def get(self, timeout=None):
+        return self._fut.result(timeout)
+    def wait(self, timeout=None):
+        try: self._fut.result(timeout)
+        except Exception: pass
+    def ready(self):
+        return self._fut.done()
+    def successful(self):
+        return self._fut.done() and self._fut.exception() is None
+
+
+class _ThreadPool:
+    """multiprocessing.Pool over ThreadPoolExecutor."""
+
+    def __init__(self, processes=None, initializer=None,
+                 initargs=(), maxtasksperchild=None, context=None):
+        if processes is not None and processes < 1:
+            raise ValueError("Number of processes must be at least 1")
+        from concurrent.futures import ThreadPoolExecutor
+        self._exec = ThreadPoolExecutor(
+            max_workers=processes or (os.cpu_count() or 4))
+        self._initializer = initializer
+        self._initargs = initargs
+        self._init_local = threading.local()
+
+    def _wrap(self, func):
+        def run(x):
+            if self._initializer is not None and not getattr(
+                    self._init_local, 'done', False):
+                self._initializer(*self._initargs)
+                self._init_local.done = True
+            return func(x)
+        return run
+
+    def _check_open(self):
+        if getattr(self, '_closed', False):
+            raise ValueError('Pool not running')
+
+    def map(self, func, iterable, chunksize=None):
+        self._check_open()
+        return list(self._exec.map(self._wrap(func), iterable))
+
+    def starmap(self, func, iterable, chunksize=None):
+        self._check_open()
+        return list(self._exec.map(
+            self._wrap(lambda a: func(*a)), iterable))
+
+    def imap(self, func, iterable, chunksize=1):
+        self._check_open()
+        return self._exec.map(self._wrap(func), iterable)
+
+    def imap_unordered(self, func, iterable, chunksize=1):
+        self._check_open()
+        from concurrent.futures import as_completed
+        futs = [self._exec.submit(self._wrap(func), x)
+                for x in iterable]
+        for fut in as_completed(futs):
+            yield fut.result()
+
+    def apply(self, func, args=(), kwds=None):
+        self._check_open()
+        return self._exec.submit(
+            self._wrap(lambda a: func(*a[0], **a[1])),
+            (args, kwds or {})).result()
+
+    def apply_async(self, func, args=(), kwds=None, callback=None,
+                    error_callback=None):
+        if getattr(self, '_closed', False):
+            raise ValueError('Pool not running')
+        fut = self._exec.submit(self._wrap(lambda a: func(*a[0], **a[1])), (args, kwds or {}))
+        return _AsyncResult(fut, callback, error_callback)
+
+    def map_async(self, func, iterable, chunksize=None, callback=None, error_callback=None):
+        if getattr(self, '_closed', False):
+            raise ValueError('Pool not running')
+        # Run the map in the calling worker sequentially: submitting
+        # a wrapper that itself submits to the same executor
+        # deadlocks Pool(1) (wrapper holds the only worker).
+        items = list(iterable)
+        futs = [self._exec.submit(self._wrap(func), x) for x in items]
+        from concurrent.futures import Future
+        agg = Future()
+        def collect():
+            try:
+                agg.set_result([f.result() for f in futs])
+            except BaseException as e:
+                agg.set_exception(e)
+        threading.Thread(target=collect, daemon=True).start()
+        return _AsyncResult(agg, callback, error_callback)
+
+    def starmap_async(self, func, iterable, chunksize=None, callback=None, error_callback=None):
+        if getattr(self, '_closed', False):
+            raise ValueError('Pool not running')
+        items = list(iterable)
+        futs = [self._exec.submit(self._wrap(lambda a: func(*a)), x)
+                for x in items]
+        from concurrent.futures import Future
+        agg = Future()
+        def collect():
+            try:
+                agg.set_result([f.result() for f in futs])
+            except BaseException as e:
+                agg.set_exception(e)
+        threading.Thread(target=collect, daemon=True).start()
+        return _AsyncResult(agg, callback, error_callback)
+
+    def close(self):
+        self._closed = True
+
+    def terminate(self):
+        self._exec.shutdown(wait=False, cancel_futures=True)
+
+    def join(self):
+        self._exec.shutdown(wait=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.terminate()
+        self.join()
+        return False
+
+
+class _MpValue:
+    def __init__(self, typecode_or_type, *args, lock=True):
+        self._type = typecode_or_type
+        self._value = self._convert(args[0] if args else 0)
+        self._lock = threading.RLock()
+
+    def _convert(self, v):
+        t = self._type
+        if t in ('i', 'l', 'q', 'h', 'b', 'I', 'L', 'Q', 'H', 'B') or t is int:
+            return int(v)
+        if t in ('f', 'd') or t is float:
+            return float(v)
+        if t in ('c',):
+            return bytes(v)[:1] if isinstance(v, (bytes, bytearray)) else str(v).encode()[:1]
+        return v
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, v):
+        self._value = self._convert(v)
+
+    def get_lock(self):
+        return self._lock
+
+    def get_obj(self):
+        return self
+
+
+class _MpArray:
+    def __init__(self, typecode_or_type, size_or_initializer,
+                 lock=True):
+        if isinstance(size_or_initializer, int):
+            self._data = [0] * size_or_initializer
+        else:
+            self._data = list(size_or_initializer)
+        self._lock = threading.RLock()
+
+    def __len__(self):
+        return len(self._data)
+
+    def __getitem__(self, i):
+        return self._data[i]
+
+    def __setitem__(self, i, v):
+        self._data[i] = v
+
+    def get_lock(self):
+        return self._lock
+
+    def get_obj(self):
+        return self
+
+
+def _mp_pipe(duplex=True):
+    import queue as _queue
+    q1, q2 = _queue.Queue(), _queue.Queue()
+
+    _EOF = object()
+
+    class _Conn:
+        def __init__(self, inbox, outbox):
+            self._in, self._out = inbox, outbox
+            self._closed = False
+            self._peeked = None
+            self._has_peek = False
+
+        def send_bytes(self, buf, offset=0, size=None):
+            data = bytes(buf)[offset:None if size is None
+                               else offset + size]
+            self.send(('__bytes__', data))
+
+        def recv_bytes(self, maxlength=None):
+            obj = self.recv()
+            if isinstance(obj, tuple) and obj and obj[0] == '__bytes__':
+                data = obj[1]
+            else:
+                import pickle as _pickle
+                data = _pickle.dumps(obj)
+            return data if maxlength is None else data[:maxlength]
+
+        def fileno(self):
+            return -1
+
+        def send(self, obj):
+            if self._closed:
+                raise BrokenPipeError('connection closed')
+            self._out.put(obj)
+
+        def recv(self):
+            if self._has_peek:
+                self._has_peek = False
+                obj = self._peeked
+            else:
+                obj = self._in.get()
+            if obj is _EOF:
+                raise EOFError('connection closed')
+            return obj
+
+        def poll(self, timeout=0):
+            if self._has_peek:
+                return True
+            try:
+                self._peeked = self._in.get(timeout=timeout)
+                self._has_peek = True
+                return True
+            except Exception:
+                return False
+
+        def close(self):
+            if not self._closed:
+                self._closed = True
+                self._out.put(_EOF)
+
+    return _Conn(q1, q2), _Conn(q2, q1)
+
+
+class _MpManager:
+    def dict(self, *a, **k):
+        return dict(*a, **k)
+
+    def list(self, *a, **k):
+        return list(*a, **k)
+
+    def Value(self, *a, **k):
+        return _MpValue(*a, **k)
+
+    def Lock(self):
+        return threading.Lock()
+
+    def RLock(self):
+        return threading.RLock()
+
+    def Event(self):
+        return threading.Event()
+
+    def Array(self, *a, **k):
+        return _MpArray(*a, **k)
+
+    def Namespace(self):
+        class _Ns:
+            pass
+        return _Ns()
+
+    def Condition(self):
+        return threading.Condition()
+
+    def Semaphore(self, value=1):
+        return threading.Semaphore(value)
+
+    def BoundedSemaphore(self, value=1):
+        return threading.BoundedSemaphore(value)
+
+    def Barrier(self, parties):
+        return threading.Barrier(parties)
+
+    def Queue(self, maxsize=0):
+        import queue as _queue
+        return _queue.Queue(maxsize)
+
+    address = None
+
+    def register(self, *a, **k):
+        pass
+
+    def start(self, *a, **k):
+        pass
+
+    def shutdown(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+import queue as _queue_mod
+
+
+class _MpQueue(_queue_mod.Queue):
+    def close(self):
+        pass
+
+    def join_thread(self):
+        pass
+
+    def cancel_join_thread(self):
+        pass
+
+
+class _MpSimpleQueue(_queue_mod.SimpleQueue):
+    def close(self):
+        pass
+
+    def join_thread(self):
+        pass
+
+    def cancel_join_thread(self):
+        pass
+
+    def qsize(self):
+        return self.empty() and 0 or 1
+
+
+_MP_LISTENERS = {}
+
+
+class _MpListener:
+    def __init__(self, address=None, family=None, backlog=1,
+                 authkey=None):
+        self.address = address
+        self._pending = _queue_mod.Queue()
+        _MP_LISTENERS[address] = self
+
+    def accept(self):
+        return self._pending.get()
+
+    def close(self):
+        _MP_LISTENERS.pop(self.address, None)
+
+
+def _mp_client(address, family=None, authkey=None):
+    listener = _MP_LISTENERS.get(address)
+    if listener is None:
+        raise ConnectionRefusedError(str(address))
+    mine, theirs = _mp_pipe()
+    listener._pending.put(theirs)
+    return mine
+
+
+_MP_PATCHING = [False]
+
+
 def _patch_multiprocessing(module):
-    if getattr(module, "_yupy_guarded", False):
+    # No early return: during multiprocessing/__init__ exec the
+    # context submodule hook patches the partial module, then
+    # __init__ globals().update(default_context) overwrites Pool/
+    # get_start_method with real bound methods. The post-import
+    # callback must re-apply everything after init completes.
+    if _MP_PATCHING[0]:
         return
+    _MP_PATCHING[0] = True
+    try:
+        _patch_multiprocessing_inner(module)
+        _refresh_mp_submodules()
+    finally:
+        _MP_PATCHING[0] = False
+
+
+def _refresh_mp_submodules():
+    # Submodules patched during partial init may hold stale
+    # bound-method attrs (pool.Pool was BaseContext.Pool, which
+    # then received context= and crashed). Refresh them now.
+    for _sub in ("multiprocessing.pool", "multiprocessing.synchronize",
+                 "multiprocessing.queues", "multiprocessing.managers",
+                 "multiprocessing.connection", "multiprocessing.process",
+                 "multiprocessing.sharedctypes"):
+        _m = sys.modules.get(_sub)
+        if _m is not None:
+            try:
+                _patch_mp_submodule(_m)
+            except Exception:
+                pass
+
+
+def _patch_multiprocessing_inner(module):
 
     def blocked(*a, **kw):
         raise RuntimeError(_MP_MESSAGE)
 
-    module.Pool = blocked
-    module.Process = blocked
-    module.set_start_method = blocked
-    # sem_open is missing on Android: these would otherwise die
-    # with a raw OSError instead of the Chinese alternative hint.
-    for _name in ("Queue", "SimpleQueue", "JoinableQueue", "Manager",
-                  "Value", "Array", "Lock", "RLock", "Semaphore",
-                  "BoundedSemaphore", "Event", "Condition", "Barrier",
-                  "Pipe", "shared_memory"):
+    # Thread-backed shims instead of hard blocks: fewer
+    # restrictions, same observable semantics for typical code.
+    module.Pool = _ThreadPool
+    module.Process = _ThreadProcess
+    module.set_start_method = lambda *a, **k: None
+    module.get_start_method = lambda *a, **k: "thread"
+    module.cpu_count = lambda: os.cpu_count() or 4
+    _main_proc = _ThreadProcess(name='MainProcess')
+    _main_proc.pid = os.getpid()
+    module.current_process = lambda: getattr(
+        _MP_LOCAL, 'process', _main_proc)
+    module.get_all_start_methods = lambda: ["thread"]
+    module.RawValue = lambda *a, **k: _MpValue(*a, **k)
+    module.RawArray = lambda *a, **k: _MpArray(*a, **k)
+    module.active_children = lambda: [
+        p for p in list(_ACTIVE_PROCESSES)
+        if p is not _main_proc and p.is_alive()]
+    # sem_open is missing on Android. Synchronization primitives
+    # fall back to threading equivalents (single process anyway):
+    # tqdm's default write lock calls multiprocessing.RLock() and
+    # only tolerates ImportError/OSError, so a blocked RuntimeError
+    # broke every tqdm bar (Yue, real device). True cross-process
+    # facilities stay blocked with the Chinese hint.
+    import threading as _threading
+    for _name, _impl in (("Lock", _threading.Lock),
+                         ("RLock", _threading.RLock),
+                         ("Event", _threading.Event),
+                         ("Condition", _threading.Condition),
+                         ("Semaphore", _threading.Semaphore),
+                         ("BoundedSemaphore",
+                          _threading.BoundedSemaphore),
+                         ("Barrier", _threading.Barrier)):
         if hasattr(module, _name):
-            setattr(module, _name, blocked)
+            setattr(module, _name, _impl)
+    import queue as _queue
+    for _name, _impl in (("Queue", _MpQueue),
+                         ("SimpleQueue", _MpSimpleQueue),
+                         ("JoinableQueue", _MpQueue),
+                         ("Manager", _MpManager),
+                         ("Value", _MpValue),
+                         ("Array", _MpArray),
+                         ("Pipe", _mp_pipe)):
+        if hasattr(module, _name):
+            setattr(module, _name, _impl)
+    # shared_memory: in-process registry shim, not a hard block.
+    module.shared_memory = _SharedMemoryModule()
+    try:
+        import multiprocessing.shared_memory as _shm_mod
+        _shm_mod.SharedMemory = _SharedMemory
+    except Exception:
+        pass
     try:
         import multiprocessing.context as context
         for name in ("BaseContext", "DefaultContext", "ForkContext",
                      "SpawnContext", "ForkServerContext"):
             cls = getattr(context, name, None)
             if cls is not None:
-                cls.Pool = blocked
-                cls.Process = blocked
+                cls.Pool = _ThreadPool
+                cls.Process = _ThreadProcess
+                cls.Queue = staticmethod(
+                    lambda maxsize=0: _MpQueue(maxsize))
+                cls.SimpleQueue = staticmethod(_MpSimpleQueue)
+                cls.JoinableQueue = staticmethod(
+                    lambda maxsize=0: _MpQueue(maxsize))
+                cls.RawValue = staticmethod(
+                    lambda *a, **k: _MpValue(*a, **k))
+                cls.RawArray = staticmethod(
+                    lambda *a, **k: _MpArray(*a, **k))
+                cls.cpu_count = staticmethod(
+                    lambda: os.cpu_count() or 4)
+                cls.get_start_method = staticmethod(
+                    lambda *a, **k: "thread")
+                cls.get_all_start_methods = staticmethod(
+                    lambda: ["thread"])
+                cls.set_start_method = staticmethod(
+                    lambda *a, **k: None)
+                cls.current_process = staticmethod(
+                    lambda: getattr(_MP_LOCAL, 'process', _main_proc))
+                cls.Value = staticmethod(
+                    lambda *a, **k: _MpValue(*a, **k))
+                cls.Array = staticmethod(
+                    lambda *a, **k: _MpArray(*a, **k))
+                cls.Pipe = staticmethod(_mp_pipe)
+                cls.Manager = staticmethod(_MpManager)
+                for _n, _impl in (("Lock", _threading.Lock),
+                                  ("RLock", _threading.RLock),
+                                  ("Event", _threading.Event),
+                                  ("Condition", _threading.Condition),
+                                  ("Semaphore", _threading.Semaphore),
+                                  ("BoundedSemaphore",
+                                   _threading.BoundedSemaphore),
+                                  ("Barrier", _threading.Barrier)):
+                    if hasattr(cls, _n):
+                        setattr(cls, _n, staticmethod(
+                            lambda *a, _impl=_impl, **k: _impl(*a, **k)))
     except Exception:
         pass
     module._yupy_guarded = True
@@ -494,23 +1123,114 @@ def _patch_matplotlib(module):
 
 
 def _patch_pyplot(module):
-    # pyplot may be the first matplotlib submodule user code
-    # imports; make sure the package-level CJK default is applied
-    # even if the plain `matplotlib` hook was somehow skipped.
     try:
         import matplotlib
         _patch_matplotlib(matplotlib)
     except Exception:
         pass
+    # Agg has no window: plt.show() (the ending of almost every
+    # copied matplotlib snippet) only warned and produced no
+    # file, so the console image preview never fired. Save the
+    # figure instead and print the path.
+    if getattr(module, "_yupy_show_patched", False):
+        return
+    module._yupy_show_patched = True
+    _orig_show = module.show
+    def _show(*args, **kwargs):
+        try:
+            if module.get_fignums():
+                import time as _time
+                name = "chart-%d.png" % int(_time.time() * 1000)
+                module.savefig(name, dpi=150, bbox_inches="tight")
+                print("[图形已保存为 %s]" % name)
+                module.close("all")
+                return
+        except Exception:
+            pass
+        return _orig_show(*args, **kwargs)
+    module.show = _show
 
 
 # Lazy post-import hooks: subprocess / multiprocessing / matplotlib are
 # only patched when user code (or a library) first imports them.
+def _patch_mp_submodule(module):
+    import multiprocessing as _mp
+    _patch_multiprocessing(_mp)
+    name = getattr(module, '__name__', '')
+    if name == 'multiprocessing.sharedctypes':
+        module.Value = lambda *a, **k: _MpValue(*a, **k)
+        module.Array = lambda *a, **k: _MpArray(*a, **k)
+        module.RawValue = module.Value
+        module.RawArray = module.Array
+        module.synchronized = lambda obj, *a, **k: obj
+    elif name == 'multiprocessing.process':
+        module.BaseProcess = _ThreadProcess
+        module.current_process = _mp.current_process
+        module.active_children = _mp.active_children
+    elif name == 'multiprocessing.managers':
+        module.SyncManager = _MpManager
+        module.BaseManager = _MpManager
+    elif name == 'multiprocessing.connection':
+        module.Listener = _MpListener
+        module.Client = _mp_client
+    for _n in ("Pool", "Process", "Queue", "SimpleQueue", "JoinableQueue",
+               "Manager", "Value", "Array", "Pipe", "Lock", "RLock",
+               "Event", "Condition", "Semaphore", "BoundedSemaphore", "Barrier"):
+        if hasattr(module, _n) and hasattr(_mp, _n):
+            setattr(module, _n, getattr(_mp, _n))
+
+
+def _patch_futures(module):
+    if getattr(module, "_yupy_guarded", False):
+        return
+    _orig = getattr(module, "ThreadPoolExecutor", None)
+    if _orig is None:
+        from concurrent.futures.thread import ThreadPoolExecutor as _orig
+    class _ProcessPoolExecutor(_orig):
+        def __init__(self, max_workers=None, mp_context=None,
+                     initializer=None, initargs=(), **kw):
+            super().__init__(max_workers=max_workers,
+                             initializer=initializer, initargs=initargs)
+    module.ProcessPoolExecutor = _ProcessPoolExecutor
+    module._yupy_guarded = True
+
+
+def _patch_tqdm(module):
+    # Phone console is ~30 columns: tqdm's default suffix
+    # [elapsed<remaining, rate] overflows and wraps even at
+    # ncols=28 (fixed parts exceed it), breaking the \r redraw.
+    # Default to a short format; explicit bar_format still wins.
+    cls = getattr(module, "tqdm", None)
+    if cls is None or getattr(cls, "_yupy_patched", False):
+        return
+    _orig_init = cls.__init__
+    def _init(self, *args, **kwargs):
+        kwargs.setdefault(
+            "bar_format",
+            "{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt}")
+        kwargs.setdefault("ncols", 28)
+        _orig_init(self, *args, **kwargs)
+    cls.__init__ = _init
+    cls._yupy_patched = True
+
+
 _LAZY_TARGETS = {
     "subprocess": _patch_subprocess,
     "multiprocessing": _patch_multiprocessing,
+    "multiprocessing.pool": _patch_mp_submodule,
+    "multiprocessing.synchronize": _patch_mp_submodule,
+    "multiprocessing.queues": _patch_mp_submodule,
+    "multiprocessing.managers": _patch_mp_submodule,
+    "multiprocessing.connection": _patch_mp_submodule,
+    "multiprocessing.context": _patch_mp_submodule,
+    "multiprocessing.sharedctypes": _patch_mp_submodule,
+    "multiprocessing.process": _patch_mp_submodule,
+    "concurrent.futures": _patch_futures,
+    "concurrent.futures.process": _patch_futures,
     "matplotlib": _patch_matplotlib,
     "matplotlib.pyplot": _patch_pyplot,
+    "tqdm": _patch_tqdm,
+    "tqdm.std": _patch_tqdm,
 }
 _lazy_installed = False
 
@@ -644,10 +1364,126 @@ def _parse_env(value):
     return {str(k): (None if v is None else str(v)) for k, v in items}
 
 
+def _install_compat_shims():
+    # signal.signal only works in the main thread; user code runs
+    # on a worker thread, so store handlers instead of crashing
+    # (Flask/asyncio/graceful-exit code registers them at import).
+    try:
+        import signal as _signal
+        if not getattr(_signal, '_yupy_shimmed', False):
+            _orig_signal = _signal.signal
+            _handlers = {}
+
+            def _signal_shim(sig, handler):
+                if threading.current_thread() is threading.main_thread():
+                    return _orig_signal(sig, handler)
+                old = _handlers.get(sig, _signal.SIG_DFL)
+                _handlers[sig] = handler
+                return old
+
+            def _getsignal_shim(sig):
+                if sig in _handlers:
+                    return _handlers[sig]
+                try:
+                    return _signal.getsignal(sig)
+                except Exception:
+                    return _signal.SIG_DFL
+
+            _signal.signal = _signal_shim
+            _signal.getsignal = _getsignal_shim
+            _signal._yupy_shimmed = True
+    except Exception:
+        pass
+    # pwd/grp/readline are absent from the Chaquopy stdlib; tiny
+    # shims unlock getpass/pathlib.owner/shutil/rlcompleter.
+    import types as _types
+    if 'pwd' not in sys.modules:
+        try:
+            import pwd  # noqa
+        except Exception:
+            m = _types.ModuleType('pwd')
+            from collections import namedtuple as _nt
+            _pw = _nt('struct_passwd', 'pw_name pw_passwd pw_uid '
+                      'pw_gid pw_gecos pw_dir pw_shell')
+            _entry = _pw('pynova', 'x', os.getuid(), os.getgid(),
+                         '', os.path.expanduser('~'), '/bin/sh')
+            m.struct_passwd = _pw
+            m.getpwuid = lambda uid: _entry
+            m.getpwnam = lambda name: _entry
+            m.getpwall = lambda: [_entry]
+            sys.modules['pwd'] = m
+    if 'grp' not in sys.modules:
+        try:
+            import grp  # noqa
+        except Exception:
+            m = _types.ModuleType('grp')
+            from collections import namedtuple as _nt
+            _gr = _nt('struct_group', 'gr_name gr_passwd gr_gid gr_mem')
+            _entry = _gr('pynova', 'x', os.getgid(), [])
+            m.struct_group = _gr
+            m.getgrgid = lambda gid: _entry
+            m.getgrnam = lambda name: _entry
+            m.getgrall = lambda: [_entry]
+            sys.modules['grp'] = m
+    if 'readline' not in sys.modules:
+        try:
+            import readline  # noqa
+        except Exception:
+            m = _types.ModuleType('readline')
+            for _n in ('parse_and_bind', 'read_init_file',
+                       'read_history_file', 'write_history_file',
+                       'clear_history', 'set_completer',
+                       'set_completer_delims', 'set_history_length',
+                       'add_history', 'remove_history_item',
+                       'replace_history_item', 'redisplay',
+                       'set_startup_hook', 'set_pre_input_hook',
+                       'set_completion_display_matches_hook'):
+                setattr(m, _n, lambda *a, **k: None)
+            m.get_history_length = lambda: 0
+            m.get_current_history_length = lambda: 0
+            m.get_history_item = lambda i: None
+            m.get_line_buffer = lambda: ''
+            m.get_begidx = lambda: 0
+            m.get_endidx = lambda: 0
+            m.get_completer = lambda: None
+            sys.modules['readline'] = m
+
+
+def _finish_run():
+    # Desktop interpreter shutdown: wait non-daemon threads, then
+    # run atexit handlers. Without this the 500ms process kill
+    # silently drops thread output and cleanup code.
+    # atexit first (desktop order): handlers often signal worker
+    # threads to stop; joining first deadlocked such programs.
+    try:
+        import atexit as _atexit
+        _atexit._run_exitfuncs()
+    except Exception:
+        pass
+    try:
+        import time as _time
+        deadline = _time.time() + 10
+        current = threading.current_thread()
+        for t in list(threading.enumerate()):
+            if t is current or t is threading.main_thread():
+                continue
+            if t.name.startswith('ThreadPoolExecutor'):
+                continue
+            if not t.daemon and t.is_alive():
+                t.join(max(0.1, deadline - _time.time()))
+    except Exception:
+        pass
+
+
 def _setup(bridge, work_dir, site_packages, omp_threads=0, env=None,
            cwd=None):
     global _bridge
     _bridge = bridge
+    try:
+        import pynova_gui
+        pynova_gui._set_bridge(bridge)
+    except Exception:
+        pass
     for key, val in _parse_env(env).items():
         if val is None:
             os.environ.pop(key, None)
@@ -656,7 +1492,13 @@ def _setup(bridge, work_dir, site_packages, omp_threads=0, env=None,
     if omp_threads:
         os.environ["OMP_NUM_THREADS"] = str(omp_threads)
     os.environ.setdefault("TERM", "xterm-256color")
+    os.environ.setdefault("TQDM_NCOLS", "28")
+    # Console renders ANSI and \r; tell libraries the real-ish
+    # width so rich/click tables do not overflow at 80 cols.
+    os.environ.setdefault("COLUMNS", "40")
+    os.environ.setdefault("LINES", "24")
     os.environ.setdefault("FORCE_COLOR", "1")
+    _install_compat_shims()
     # Bundled matplotlib/pyparsing deprecation noise is not a user
     # error; never flood the console with it.
     warnings.filterwarnings("ignore", message=".*[Pp]yparsing.*")
@@ -668,15 +1510,32 @@ def _setup(bridge, work_dir, site_packages, omp_threads=0, env=None,
     sys.stdout = _make_output(bridge, "<stdout>")
     sys.stderr = _make_output(bridge, "<stderr>")
     sys.stdin = _make_input(bridge)
+    # PYTHONPATH from the run config: the interpreter is already
+    # running, so os.environ alone never reaches sys.path. Split it
+    # and insert (script dir is first in the value Java builds), so
+    # sub/main.py can import sub/helper like desktop python, and a
+    # user-written PYTHONPATH actually works.
+    pythonpath = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
     # Script/project dir first (like CPython), then the run-config cwd,
     # then pip site-packages.
-    for entry in (site_packages, cwd, work_dir):
-        if entry and entry not in sys.path:
+    for entry in [site_packages, cwd, work_dir] + list(reversed(pythonpath)):
+        if entry:
+            # Move to front even if present: a reused process must
+            # not keep an old project's modules ahead of this one.
+            while entry in sys.path:
+                sys.path.remove(entry)
             sys.path.insert(0, entry)
     target_dir = cwd or work_dir
     if target_dir:
         try:
             os.chdir(target_dir)
+        except Exception as e:
+            print("无法切换到运行目录 %s：%s" % (target_dir, e),
+                  file=sys.stderr)
+    if site_packages:
+        try:
+            import site as _site
+            _site.addsitedir(site_packages)
         except Exception:
             pass
     builtins.input = _input
@@ -710,21 +1569,52 @@ def _apply_disabled_builtins(site_packages):
                         or os.path.isfile(os.path.join(
                             site_packages, mod + ".py"))):
                     blocked.add(mod)
-        if not blocked:
-            return
         for mod in list(sys.modules):
             if mod.split(".")[0] in blocked:
                 del sys.modules[mod]
+        # Singleton blocker whose blocked set is updated in place:
+        # stacking a new finder per run meant restoring a library
+        # in the same process stayed blocked. find_spec returns a
+        # spec whose loader raises on exec, so optional-dependency
+        # probes (find_spec) keep working.
+        existing = None
+        for finder in sys.meta_path:
+            if getattr(finder, "_yupy_blocker", False):
+                existing = finder
+                break
+        if existing is None:
+            class _Blocker(importlib.abc.MetaPathFinder):
+                _yupy_blocker = True
+                blocked = set()
 
-        class _Blocker(importlib.abc.MetaPathFinder):
-            def find_spec(self, fullname, path=None, target=None):
-                if fullname.split(".")[0] in blocked:
-                    raise ImportError(
-                        "内置库 %s 已被删除（Pip 页可恢复）"
-                        % fullname.split(".")[0])
-                return None
+                def find_spec(self, fullname, path=None, target=None):
+                    top = fullname.split(".")[0]
+                    if top not in self.blocked:
+                        return None
+                    # User-installed copy in site-packages wins.
+                    try:
+                        from importlib.machinery import PathFinder
+                        spec = PathFinder.find_spec(
+                            fullname, [site_packages])
+                        if spec is not None:
+                            return spec
+                    except Exception:
+                        pass
 
-        sys.meta_path.insert(0, _Blocker())
+                    class _Loader(importlib.abc.Loader):
+                        def create_module(self, spec):
+                            return None
+
+                        def exec_module(self, module):
+                            raise ImportError(
+                                "内置库 %s 已被删除（Pip 页可恢复）" % top)
+
+                    return importlib.util.spec_from_loader(
+                        fullname, _Loader())
+
+            existing = _Blocker()
+            sys.meta_path.insert(0, existing)
+        existing.blocked = blocked
     except Exception:
         pass
 
@@ -745,19 +1635,60 @@ def _to_str_list(value):
         return [str(value)]
 
 
+def _read_source(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    import tokenize as _tokenize
+    import io as _io
+    encoding, _ = _tokenize.detect_encoding(_io.BytesIO(raw).readline)
+    return raw.decode(encoding or "utf-8")
+
+
+def _package_context(path):
+    """(package, spec) for a script inside a package, so relative
+    imports and importlib.resources work like `python -m pkg.mod`."""
+    try:
+        directory = os.path.dirname(os.path.abspath(path))
+        parts = []
+        cur = directory
+        while os.path.isfile(os.path.join(cur, "__init__.py")):
+            parts.append(os.path.basename(cur))
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if not parts:
+            return "", None
+        parts.reverse()
+        package = ".".join(parts)
+        if cur not in sys.path:
+            sys.path.insert(0, cur)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        fullname = package if stem == "__init__" else package + "." + stem
+        import importlib.util as _ilu
+        spec = _ilu.spec_from_file_location(fullname, path)
+        return package, spec
+    except Exception:
+        return "", None
+
+
 def run_file(bridge, path, work_dir, site_packages, argv=None, omp_threads=0,
              env=None, cwd=None):
     _setup(bridge, work_dir, site_packages, omp_threads, env=env, cwd=cwd)
     code_value = 0
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            source = f.read()
+        source = _read_source(path)
         _prime_linecache(path, source)
         sys.argv = [path] + _to_str_list(argv)
+        _pkg, _spec = _package_context(path)
         globals_dict = {
             "__name__": "__main__",
             "__file__": path,
             "__builtins__": builtins,
+            "__package__": _pkg,
+            "__spec__": _spec,
+            "__loader__": getattr(_spec, "loader", None),
+            "__cached__": getattr(_spec, "cached", None),
         }
         exec(compile(source, path, "exec"), globals_dict)
     except SystemExit as e:
@@ -772,6 +1703,7 @@ def run_file(bridge, path, work_dir, site_packages, argv=None, omp_threads=0,
         _print_exception(*sys.exc_info())
         code_value = 1
     finally:
+        _finish_run()
         _flush_outputs()
     return code_value
 
@@ -1080,14 +2012,18 @@ def debug_run(bridge, path, work_dir, site_packages, breakpoints=None,
     code_value = 0
     debugger = _Debugger(bridge, path, work_dir, site_packages, breakpoints)
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            source = f.read()
+        source = _read_source(path)
         _prime_linecache(path, source)
         sys.argv = [path] + _to_str_list(argv)
+        _pkg, _spec = _package_context(path)
         globals_dict = {
             "__name__": "__main__",
             "__file__": path,
             "__builtins__": builtins,
+            "__package__": _pkg,
+            "__spec__": _spec,
+            "__loader__": getattr(_spec, "loader", None),
+            "__cached__": getattr(_spec, "cached", None),
         }
         debugger.install()
         try:
@@ -1110,6 +2046,7 @@ def debug_run(bridge, path, work_dir, site_packages, breakpoints=None,
         code_value = 1
     finally:
         debugger.uninstall()
+        _finish_run()
         _flush_outputs()
     return code_value
 
@@ -1163,8 +2100,7 @@ def lint_file(path):
     if items is None:
         items = []
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                source = f.read()
+            source = _read_source(path)
         except OSError as e:
             items.append({"file": path, "line": 0, "col": 0,
                           "message": "无法读取文件: %s" % e})
