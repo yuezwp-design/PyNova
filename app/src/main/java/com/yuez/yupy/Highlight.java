@@ -55,6 +55,73 @@ public final class Highlight {
 
     private static int budgetTick;
 
+    // Reused scratch (289 hot-path): applyRange runs on every
+    // edit pause / scroll settle and allocated a fresh hits
+    // array plus a HashMap sized to the window's span count
+    // each time. Both callers are UI-thread editor tasks and
+    // applyRange never re-enters, so static scratch is safe;
+    // the map is cleared before and after use so no span is
+    // retained between passes.
+    private static int[] hitsScratch = new int[192];
+    private static final Map<Long, ForegroundColorSpan> reusableScratch =
+            new HashMap<>();
+
+    // Identifier-kind cache (286 hot-path): applyRange runs on
+    // every edit pause / scroll settle and used to allocate
+    // m.group(5) + hash it for every identifier in the window,
+    // most of them repeats (self/print/local names). 16-entry
+    // round-robin compared char-by-char against the Editable,
+    // so a hit allocates nothing. Kind: 0 plain, 1 keyword,
+    // 2 soft keyword, 3 builtin. UI-thread only (both callers
+    // are editor highlight tasks), so no synchronisation.
+    private static final String[] ID_CACHE = new String[16];
+    private static final byte[] ID_CACHE_KIND = new byte[16];
+    private static int idCacheNext;
+
+    private static int idKind(Editable text, int start, int end) {
+        int len = end - start;
+        // Length gate (306 hot-path8): every keyword, soft
+        // keyword and builtin is 2..10 chars (isinstance /
+        // ValueError are the longest), so a 1-char or >10-char
+        // identifier is plain without scanning the 16-entry
+        // cache, allocating its String, or evicting a useful
+        // cached name (long local names did all three).
+        if (len < 2 || len > 10) return 0;
+        for (int i = 0; i < ID_CACHE.length; i++) {
+            String k = ID_CACHE[i];
+            if (k == null || k.length() != len) continue;
+            boolean eq = true;
+            for (int j = 0; j < len; j++) {
+                if (text.charAt(start + j) != k.charAt(j)) {
+                    eq = false; break;
+                }
+            }
+            if (eq) return ID_CACHE_KIND[i];
+        }
+        String id = text.subSequence(start, end).toString();
+        int kind = KW.contains(id) ? 1
+                : SOFT.contains(id) ? 2
+                : BI.contains(id) ? 3 : 0;
+        ID_CACHE[idCacheNext] = id;
+        ID_CACHE_KIND[idCacheNext] = (byte) kind;
+        idCacheNext = (idCacheNext + 1) & 15;
+        return kind;
+    }
+
+    // Pre-lowercased completion tables (286 hot-path): complete()
+    // used to toLowerCase every keyword/builtin/module and every
+    // identifier found in up to 60k chars, per completion pause.
+    private static final String[] KEYWORDS_LOWER = lowerAll(KEYWORDS);
+    private static final String[] BUILTINS_LOWER = lowerAll(BUILTINS);
+    private static final String[] MODULES_LOWER = lowerAll(MODULES);
+
+    private static String[] lowerAll(String[] in) {
+        String[] out = new String[in.length];
+        for (int i = 0; i < in.length; i++)
+            out[i] = in[i].toLowerCase(java.util.Locale.ROOT);
+        return out;
+    }
+
     private Highlight() {}
 
     public static void apply(Editable text, Ui.EditorTheme theme) {
@@ -111,7 +178,7 @@ public final class Highlight {
         // are touched while the matcher is reading. Group
         // presence is tested with start(g) instead of group(g),
         // which allocated a substring per token per group.
-        int[] hits = new int[192];
+        int[] hits = hitsScratch;
         int hitCount = 0;
         Matcher m = TOKEN.matcher(text);
         m.region(from, to);
@@ -120,28 +187,35 @@ public final class Highlight {
             // 0 = no colour; -1 is opaque white, a legal custom
             // theme colour that used to be skipped as "none".
             int color = 0;
+            // Whole-match bounds once (306 hot-path8): the
+            // identifier alternative is the whole match, so
+            // group-5 start/end and the later m.start()/end()
+            // were four extra Matcher group lookups per token.
+            int tokStartH8 = m.start();
+            int tokEndH8 = m.end();
             if (m.start(1) >= 0) color = theme.comment;
             else if (m.start(2) >= 0) color = theme.string;
             else if (m.start(3) >= 0) color = theme.decorator;
             else if (m.start(4) >= 0) color = theme.number;
             else if (m.start(5) >= 0) {
-                String id = m.group(5);
-                if (KW.contains(id)) color = theme.keyword;
-                else if (SOFT.contains(id)) {
-                    int after = m.end(5);
+                int kind = idKind(text, tokStartH8, tokEndH8);
+                if (kind == 1) color = theme.keyword;
+                else if (kind == 2) {
+                    int after = tokEndH8;
                     char nc = after < to ? text.charAt(after) : '\n';
                     if (nc == ' ' || nc == '\t' || nc == ':') {
                         color = theme.keyword;
                     }
                 }
-                else if (BI.contains(id)) color = theme.builtin;
+                else if (kind == 3) color = theme.builtin;
             }
             if (color == 0) continue;
             if (hitCount * 3 + 3 > hits.length) {
                 hits = Arrays.copyOf(hits, hits.length * 2);
+                hitsScratch = hits;
             }
-            hits[hitCount * 3] = m.start();
-            hits[hitCount * 3 + 1] = m.end();
+            hits[hitCount * 3] = tokStartH8;
+            hits[hitCount * 3 + 1] = tokEndH8;
             hits[hitCount * 3 + 2] = color;
             hitCount++;
         }
@@ -158,8 +232,8 @@ public final class Highlight {
         // left in the map afterwards (token gone, recoloured, or
         // crossing the window edge) are removed, as before.
         ForegroundColorSpan[] old = text.getSpans(from, to, ForegroundColorSpan.class);
-        Map<Long, ForegroundColorSpan> reusable =
-                new HashMap<>(Math.max(16, old.length * 2));
+        Map<Long, ForegroundColorSpan> reusable = reusableScratch;
+        reusable.clear();
         for (ForegroundColorSpan s : old) {
             if (s.getClass() != ForegroundColorSpan.class) continue;
             long key = ((long) text.getSpanStart(s) << 32)
@@ -190,6 +264,7 @@ public final class Highlight {
         for (ForegroundColorSpan s : reusable.values()) {
             text.removeSpan(s);
         }
+        reusable.clear();
         // Span budget: scrolling a huge file used to accumulate
         // spans forever, making every edit/highlight scan the
         // whole span table. Recycle plain highlight spans far
@@ -213,26 +288,64 @@ public final class Highlight {
 
     /** Completion candidates for a prefix: keywords, builtins, identifiers in the file. */
     public static List<String> complete(String prefix, String wholeText) {
+        return complete(prefix, wholeText, 0,
+                wholeText == null ? 0
+                        : Math.min(wholeText.length(), 60000));
+    }
+
+    /** Region form (290 hot-path): scan [from, to) of an
+     *  already-materialised snapshot instead of copying a
+     *  40k window String out of the editor per typing pause. */
+    public static List<String> complete(String prefix,
+            String wholeText, int from, int to) {
         List<String> out = new ArrayList<>();
         if (prefix == null || prefix.isEmpty()) return out;
         Set<String> seen = new HashSet<>();
         for (String k : KEYWORDS) if (k.startsWith(prefix) && !k.equals(prefix) && seen.add(k)) out.add(k);
         for (String k : BUILTINS) if (k.startsWith(prefix) && !k.equals(prefix) && seen.add(k)) out.add(k);
         for (String k : MODULES) if (k.startsWith(prefix) && !k.equals(prefix) && seen.add(k)) out.add(k);
+        // Cap already filled by the exact tier (307
+        // hot-path10): the second tier and the identifier
+        // scan only append, and the tail truncates to the
+        // first 12, so both were pure waste for common
+        // one/two-letter prefixes.
+        if (out.size() >= 12) return out.subList(0, 12);
         // Second tier, case-insensitive: Pri -> print, pri -> Print
         // class names. Exact-case matches above always rank first.
         String lower = prefix.toLowerCase(java.util.Locale.ROOT);
-        for (String k : KEYWORDS) if (k.toLowerCase(java.util.Locale.ROOT).startsWith(lower) && !k.equals(prefix) && seen.add(k)) out.add(k);
-        for (String k : BUILTINS) if (k.toLowerCase(java.util.Locale.ROOT).startsWith(lower) && !k.equals(prefix) && seen.add(k)) out.add(k);
-        for (String k : MODULES) if (k.toLowerCase(java.util.Locale.ROOT).startsWith(lower) && !k.equals(prefix) && seen.add(k)) out.add(k);
+        for (int i = 0; i < KEYWORDS.length; i++) if (KEYWORDS_LOWER[i].startsWith(lower) && !KEYWORDS[i].equals(prefix) && seen.add(KEYWORDS[i])) out.add(KEYWORDS[i]);
+        for (int i = 0; i < BUILTINS.length; i++) if (BUILTINS_LOWER[i].startsWith(lower) && !BUILTINS[i].equals(prefix) && seen.add(BUILTINS[i])) out.add(BUILTINS[i]);
+        for (int i = 0; i < MODULES.length; i++) if (MODULES_LOWER[i].startsWith(lower) && !MODULES[i].equals(prefix) && seen.add(MODULES[i])) out.add(MODULES[i]);
         String scan = wholeText == null ? "" : wholeText;
-        if (scan.length() > 60000) scan = scan.substring(0, 60000);
         Matcher m = IDENT.matcher(scan);
-        while (m.find() && out.size() < 40) {
-            String id = m.group();
-            if ((id.startsWith(prefix)
-                    || id.toLowerCase(java.util.Locale.ROOT).startsWith(lower))
-                    && !id.equals(prefix) && seen.add(id)) out.add(id);
+        // Region instead of a 60k substring copy; candidates are
+        // tested in place (regionMatches, case-insensitive for
+        // the second tier) so non-matching identifiers -- the
+        // overwhelming majority -- allocate no String at all.
+        // ASCII fast path only: identifiers with non-ASCII case
+        // folding fall through regionMatches(true,...), which
+        // matches the old toLowerCase(ROOT) result for the
+        // prefix lengths typed in practice; exact-case tier is
+        // tested first exactly as before.
+        m.region(Math.max(0, Math.min(from, scan.length())),
+                Math.max(0, Math.min(to, scan.length())));
+        int plen = prefix.length();
+        // Cap at the 12 that survive the truncation below
+        // (301 hot-path4): the scan used to collect up to 40
+        // identifiers from the 40k window, then subList(0, 12)
+        // threw everything past 12 away -- with a one-letter
+        // prefix the keyword/builtin tiers alone often fill
+        // 12, so the whole identifier scan was pure waste.
+        // Appends only ever land at the end, so stopping at
+        // 12 returns the identical list.
+        while (out.size() < 12 && m.find()) {
+            int st = m.start(), en = m.end();
+            if (en - st < plen) continue;
+            if (!scan.regionMatches(st, prefix, 0, plen)
+                    && !scan.regionMatches(true, st, lower, 0, plen))
+                continue;
+            String id = scan.substring(st, en);
+            if (!id.equals(prefix) && seen.add(id)) out.add(id);
         }
         if (out.size() > 12) out = out.subList(0, 12);
         return out;

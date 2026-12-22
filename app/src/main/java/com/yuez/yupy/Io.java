@@ -169,7 +169,15 @@ public final class Io {
     public static String humanSize(long bytes) {
         if (bytes < 0) return "—";
         if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0);
-        return String.format(java.util.Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0);
+        // Manual one-decimal (290 hot-path): called per file
+        // row; String.format parses the pattern and builds a
+        // Formatter every call. Math.round is half-up for
+        // these positive values, matching %.1f.
+        if (bytes < 1024 * 1024) {
+            long t = Math.round(bytes * 10.0 / 1024.0);
+            return (t / 10) + "." + (t % 10) + " KB";
+        }
+        long t = Math.round(bytes * 10.0 / (1024.0 * 1024.0));
+        return (t / 10) + "." + (t % 10) + " MB";
     }
 }

@@ -49,12 +49,31 @@ public class InlineConsoleView extends EditText {
     private boolean newlinePending;
     private boolean revertPending;
     private final StringBuilder pendingOutput = new StringBuilder();
+    // Consumed prefix of pendingOutput (289 hot-path): flush
+    // and flood-drop used delete(0, n), shifting up to 262k
+    // chars on every 64k flush / every append past the cap.
+    // A head offset makes both O(1); the buffer compacts
+    // only when the dead prefix dominates (amortized).
+    private int pendingHead;
     private boolean flushScheduled;
     private float lastTouchX;
     private float lastTouchY;
     private boolean selectMode;
     private int dragHandle; // 0 none, 1 start, 2 end
-    private static final int MAX_HISTORY_CHARS = 350000;
+    // Density-fixed touch/draw constants (287): Ui.dp walked
+    // Resources on every selection-handle draw and every
+    // handle-drag ACTION_MOVE. Density changes recreate the
+    // activity (and this view), so constructor values are exact.
+    private final int handleRadiusPx;
+    private final int handleOnePx;
+    private final int handleSixPx;
+    private final int handleTolPx;
+    private final int dragLiftPx;
+    private final int tapSlopPx;
+    // 200k (279, perf audit P2-12): near the old 350k cap
+    // every flush inserted into a 350k-char Editable with
+    // span maintenance on the UI thread during print floods.
+    private static final int MAX_HISTORY_CHARS = 200000;
     // ANSI / terminal state
     private int outputCursor = -1; // -1 means "at inputStart"
     private String ansiPending = "";
@@ -67,6 +86,12 @@ public class InlineConsoleView extends EditText {
 
     public InlineConsoleView(Context c) {
         super(c);
+        handleRadiusPx = Ui.dp(c, 9);
+        handleOnePx = Ui.dp(c, 1);
+        handleSixPx = Ui.dp(c, 6);
+        handleTolPx = Ui.dp(c, 40);
+        dragLiftPx = Ui.dp(c, 18);
+        tapSlopPx = Ui.dp(c, 12);
         setGravity(android.view.Gravity.TOP | android.view.Gravity.LEFT);
         setLayoutDirection(android.view.View.LAYOUT_DIRECTION_LTR);
         setTextDirection(android.view.View.TEXT_DIRECTION_LTR);
@@ -162,24 +187,42 @@ public class InlineConsoleView extends EditText {
      */
     private static final int MAX_PENDING_CHARS = 262144;
     private long droppedOutputChars;
+    private int pendingLength() {
+        return pendingOutput.length() - pendingHead;
+    }
+
+    private void compactPending() {
+        if (pendingHead == 0) return;
+        if (pendingHead >= pendingOutput.length()) {
+            pendingOutput.setLength(0);
+        } else {
+            pendingOutput.delete(0, pendingHead);
+        }
+        pendingHead = 0;
+    }
+
     public void appendOutput(String s) {
         if (s == null || s.isEmpty()) return;
         pendingOutput.append(s);
-        if (pendingOutput.length() > MAX_PENDING_CHARS) {
+        if (pendingLength() > MAX_PENDING_CHARS) {
             // Output flood: drop oldest whole lines from the pending
             // queue instead of letting it grow unbounded / flushing
             // megabytes synchronously on the UI thread. The marker
             // is emitted on next flush so loss is never silent.
-            int excess = pendingOutput.length() - MAX_PENDING_CHARS;
-            int cut = excess;
+            int excess = pendingLength() - MAX_PENDING_CHARS;
+            int cut = pendingHead + excess;
             while (cut < pendingOutput.length()
                     && pendingOutput.charAt(cut) != '\n') cut++;
             if (cut < pendingOutput.length()) cut++;
-            droppedOutputChars += cut;
-            pendingOutput.delete(0, cut);
+            droppedOutputChars += cut - pendingHead;
+            pendingHead = cut;
+            if (pendingHead > 131072
+                    && pendingHead > pendingLength()) {
+                compactPending();
+            }
         }
         // Never flush synchronously from the producer: schedule it.
-        if (pendingOutput.length() > 65536 && !flushScheduled) {
+        if (pendingLength() > 65536 && !flushScheduled) {
             flushScheduled = true;
             post(() -> { flushScheduled = false; flushOutput(); });
             return;
@@ -188,8 +231,8 @@ public class InlineConsoleView extends EditText {
             flushScheduled = true;
             // Flood throttle: bigger bursts flush less often so
             // print-heavy programs cannot starve the UI thread.
-            long delay = pendingOutput.length() > 16384 ? 80
-                    : pendingOutput.length() > 4096 ? 40 : 16;
+            long delay = pendingLength() > 16384 ? 80
+                    : pendingLength() > 4096 ? 40 : 16;
             postDelayed(() -> {
                 flushScheduled = false;
                 flushOutput();
@@ -202,18 +245,30 @@ public class InlineConsoleView extends EditText {
         // output, or the revert restores the old snapshot over
         // it (swallowed output + stale inputStart).
         if (revertPending) runRevert();
-        if (pendingOutput.length() == 0 && droppedOutputChars == 0) return;
+        if (pendingLength() == 0 && droppedOutputChars == 0) return;
         // Flush at most one chunk per frame; the rest stays queued
         // and reschedules, so a flood cannot monopolise the UI.
-        int take = Math.min(pendingOutput.length(), 65536);
-        String chunk = pendingOutput.substring(0, take);
-        pendingOutput.delete(0, take);
+        int take = Math.min(pendingLength(), 65536);
+        String chunk = pendingOutput.substring(
+                pendingHead, pendingHead + take);
+        pendingHead += take;
+        if (pendingHead >= pendingOutput.length()) {
+            pendingOutput.setLength(0);
+            pendingHead = 0;
+        } else if (pendingHead > 131072
+                && pendingHead > pendingLength()) {
+            compactPending();
+        }
         String marker = droppedOutputChars > 0
                 ? "\n[输出过多，已省略 " + droppedOutputChars + " 字符]\n" : "";
         droppedOutputChars = 0;
-        String s = marker + ansiPending + chunk;
+        // No marker/pending (the print-flood common case):
+        // hand the chunk over as-is instead of copying the
+        // whole 64k block into a concatenated string (288).
+        String s = marker.isEmpty() && ansiPending.isEmpty()
+                ? chunk : marker + ansiPending + chunk;
         ansiPending = "";
-        if (pendingOutput.length() > 0 && !flushScheduled) {
+        if (pendingLength() > 0 && !flushScheduled) {
             flushScheduled = true;
             postDelayed(() -> { flushScheduled = false; flushOutput(); }, 16);
         }
@@ -237,8 +292,23 @@ public class InlineConsoleView extends EditText {
      */
     private void applyTerminalStream(String s) {
         int i = 0;
+        int len = s.length();
         StringBuilder run = new StringBuilder();
-        while (i < s.length()) {
+        while (i < len) {
+            // Bulk-copy the plain stretch up to the next
+            // control char (288 hot-path): a 64k print-flood
+            // chunk used to append char-by-char. The scan
+            // itself is the same single pass; only the copy
+            // becomes one arraycopy per stretch.
+            int start = i;
+            while (i < len) {
+                char ch = s.charAt(i);
+                if (ch == 0x1B || ch == '\r' || ch == '\b'
+                        || ch == 0x07) break;
+                i++;
+            }
+            if (i > start) run.append(s, start, i);
+            if (i >= len) break;
             char c = s.charAt(i);
             if (c == 0x1B) {
                 flushRun(run);
@@ -248,7 +318,7 @@ public class InlineConsoleView extends EditText {
                     int j = i + 2;
                     while (j < s.length() && !(s.charAt(j) >= 0x40 && s.charAt(j) <= 0x7E)) j++;
                     if (j >= s.length()) { ansiPending = s.substring(i); return; }
-                    handleCsi(s.substring(i + 2, j), s.charAt(j));
+                    handleCsi(s, i + 2, j, s.charAt(j));
                     i = j + 1;
                     continue;
                 } else if (next == ']') {
@@ -302,12 +372,8 @@ public class InlineConsoleView extends EditText {
                     if (raw.length <= 100000) {
                         String text = new String(raw,
                                 java.nio.charset.StandardCharsets.UTF_8);
-                        android.content.ClipboardManager cm =
-                            (android.content.ClipboardManager) getContext()
-                            .getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-                        if (cm != null) {
-                            cm.setPrimaryClip(android.content.ClipData
-                                    .newPlainText("PyNova", text));
+                        if (Ui.copyToClipboard(getContext(),
+                                "PyNova", text)) {
                             Ui.notice(getContext(), "已复制到剪贴板");
                         }
                     }
@@ -321,6 +387,27 @@ public class InlineConsoleView extends EditText {
     }
     private void flushRun(StringBuilder run) {
         if (run.length() == 0) return;
+        // Append fast path without the toString() copy (293
+        // hot-path): a plain print flood is one run of up to
+        // 64k chars; copying it to a String and then again
+        // into the Editable doubled the memcpy per flush.
+        // Editable.insert takes the CharSequence directly.
+        // The tab scan replaces writeRun's indexOf check.
+        if (outputCursor < 0 && ansiFg == -1 && ansiBg == -1
+                && !ansiBold && !ansiUnderline
+                && osc8Url == null) {
+            boolean hasTab = false;
+            for (int i = 0; i < run.length(); i++) {
+                if (run.charAt(i) == '\t') { hasTab = true; break; }
+            }
+            if (!hasTab) {
+                Editable e = getText();
+                e.insert(inputStart, run);
+                inputStart += run.length();
+                run.setLength(0);
+                return;
+            }
+        }
         writeRun(run.toString());
         run.setLength(0);
     }
@@ -345,6 +432,23 @@ public class InlineConsoleView extends EditText {
     /** Write text at the output cursor, overwriting like a terminal. */
     private void writeRun(String s) {
         Editable e = getText();
+        // Append fast path (288 hot-path): cursor parked at
+        // inputStart (plain print flood), no tab expansion
+        // and no active ANSI/OSC8 spans -- the per-line loop
+        // below then inserts every line segment separately,
+        // and each Editable insert re-runs span maintenance
+        // + layout invalidation (thousands per 64k chunk).
+        // One insert of the whole run is byte-identical:
+        // traced through the loop, every segment and newline
+        // lands verbatim at the old inputStart in order.
+        if (outputCursor < 0 && s.indexOf('\t') < 0
+                && ansiFg == -1 && ansiBg == -1
+                && !ansiBold && !ansiUnderline
+                && osc8Url == null) {
+            e.insert(inputStart, s);
+            inputStart += s.length();
+            return;
+        }
         int at = cursor();
         int pos = 0;
         while (pos < s.length()) {
@@ -470,18 +574,81 @@ public class InlineConsoleView extends EditText {
         }
     }
 
-    private void handleCsi(String params, char cmd) {
-        String[] parts = params.isEmpty() ? new String[0] : params.split(";");
-        java.util.function.IntFunction<Integer> p = idx -> {
-            if (idx >= parts.length || parts[idx].isEmpty()) return 0;
-            try { return Integer.parseInt(parts[idx]); } catch (Exception e) { return 0; }
-        };
+    // Reused CSI param buffer (289 hot-path): progress bars
+    // emit a CSI per refresh and handleCsi split(";") +
+    // allocated a capturing lambda for every one. Params are
+    // parsed in place; empty token = 0, unparseable token =
+    // CSI_BAD (SGR skips it, other commands read it as 0,
+    // exactly the old split/parseInt behaviour, including
+    // split dropping trailing empty tokens).
+    private static final int CSI_BAD = Integer.MIN_VALUE;
+    private int[] csiParams = new int[8];
+
+    // Params parsed in place in the stream chunk (293
+    // hot-path): handleCsi used to substring the parameter
+    // bytes out first, one copy per CSI -- progress bars
+    // emit one per refresh.
+    private int parseCsiParams(String params, int from, int to) {
+        int count = 0;
+        int kept = 0;
+        int start = from;
+        int len = to;
+        if (len <= from) return 0;
+        while (true) {
+            int semi = params.indexOf(';', start);
+            if (semi >= len) semi = -1;
+            int end = semi < 0 ? len : semi;
+            if (count == csiParams.length) {
+                csiParams = java.util.Arrays.copyOf(
+                        csiParams, count * 2);
+            }
+            csiParams[count++] = parseCsiToken(params, start, end);
+            // String.split(";") drops trailing empty tokens
+            // (a literal "0" token is kept).
+            if (end > start) kept = count;
+            if (semi < 0) break;
+            start = semi + 1;
+        }
+        return kept;
+    }
+
+    private static int parseCsiToken(String s, int a, int b) {
+        if (a >= b) return 0;
+        int i = a;
+        boolean neg = false;
+        if (s.charAt(i) == '+' || s.charAt(i) == '-') {
+            neg = s.charAt(i) == '-';
+            i++;
+            if (i >= b) return CSI_BAD;
+        }
+        long v = 0;
+        for (; i < b; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return CSI_BAD;
+            v = v * 10 + (c - '0');
+            if (v > 2147483648L) return CSI_BAD;
+        }
+        long signed = neg ? -v : v;
+        if (signed > Integer.MAX_VALUE
+                || signed < Integer.MIN_VALUE) return CSI_BAD;
+        return (int) signed;
+    }
+
+    private int csiParam(int count, int idx) {
+        if (idx >= count) return 0;
+        int v = csiParams[idx];
+        return v == CSI_BAD ? 0 : v;
+    }
+
+    private void handleCsi(String params, int from, int to,
+            char cmd) {
+        int partCount = parseCsiParams(params, from, to);
         switch (cmd) {
             case 'm':
-                applySgr(parts);
+                applySgr(partCount);
                 break;
             case 'K': {
-                int mode = p.apply(0);
+                int mode = csiParam(partCount, 0);
                 Editable e = getText();
                 int at = cursor();
                 int lineStart = at;
@@ -503,7 +670,7 @@ public class InlineConsoleView extends EditText {
                 break;
             }
             case 'J': {
-                if (p.apply(0) >= 2) {
+                if (csiParam(partCount, 0) >= 2) {
                     Editable e = getText();
                     e.delete(0, inputStart);
                     inputStart = 0;
@@ -511,16 +678,16 @@ public class InlineConsoleView extends EditText {
                 }
                 break;
             }
-            case 'A': moveLines(-Math.max(1, p.apply(0))); break;
-            case 'B': moveLines(Math.max(1, p.apply(0))); break;
-            case 'C': outputCursor = Math.min(inputStart, cursor() + Math.max(1, p.apply(0))); break;
-            case 'D': outputCursor = Math.max(0, cursor() - Math.max(1, p.apply(0))); break;
+            case 'A': moveLines(-Math.max(1, csiParam(partCount, 0))); break;
+            case 'B': moveLines(Math.max(1, csiParam(partCount, 0))); break;
+            case 'C': outputCursor = Math.min(inputStart, cursor() + Math.max(1, csiParam(partCount, 0))); break;
+            case 'D': outputCursor = Math.max(0, cursor() - Math.max(1, csiParam(partCount, 0))); break;
             case 'G': {
                 Editable e = getText();
                 int at = cursor();
                 int lineStart = at;
                 while (lineStart > 0 && e.charAt(lineStart - 1) != '\n') lineStart--;
-                outputCursor = Math.min(inputStart, lineStart + Math.max(0, p.apply(0) - 1));
+                outputCursor = Math.min(inputStart, lineStart + Math.max(0, csiParam(partCount, 0) - 1));
                 break;
             }
             case 'H':
@@ -555,15 +722,14 @@ public class InlineConsoleView extends EditText {
         outputCursor = Math.min(target + col, lineEnd);
     }
 
-    private void applySgr(String[] parts) {
-        if (parts.length == 0) {
+    private void applySgr(int partCount) {
+        if (partCount == 0) {
             resetAnsi();
             return;
         }
-        for (int i = 0; i < parts.length; i++) {
-            int code;
-            try { code = parts[i].isEmpty() ? 0 : Integer.parseInt(parts[i]); }
-            catch (Exception e) { continue; }
+        for (int i = 0; i < partCount; i++) {
+            int code = csiParams[i];
+            if (code == CSI_BAD) continue;
             if (code == 0) resetAnsi();
             else if (code == 1) ansiBold = true;
             else if (code == 2) ansiDim = true;
@@ -576,16 +742,16 @@ public class InlineConsoleView extends EditText {
             else if (code == 49) ansiBg = -1;
             else if (code >= 90 && code <= 97) ansiFg = PALETTE[code - 90 + 8];
             else if (code >= 100 && code <= 107) ansiBg = PALETTE[code - 100 + 8];
-            else if ((code == 38 || code == 48) && i + 1 < parts.length) {
-                int mode = parseIntSafe(parts[i + 1]);
-                if (mode == 5 && i + 2 < parts.length) {
-                    int color = color256(parseIntSafe(parts[i + 2]));
+            else if ((code == 38 || code == 48) && i + 1 < partCount) {
+                int mode = csiParam(partCount, i + 1);
+                if (mode == 5 && i + 2 < partCount) {
+                    int color = color256(csiParam(partCount, i + 2));
                     if (code == 38) ansiFg = color; else ansiBg = color;
                     i += 2;
-                } else if (mode == 2 && i + 4 < parts.length) {
-                    int color = 0xFF000000 | (clamp255(parseIntSafe(parts[i + 2])) << 16)
-                            | (clamp255(parseIntSafe(parts[i + 3])) << 8)
-                            | clamp255(parseIntSafe(parts[i + 4]));
+                } else if (mode == 2 && i + 4 < partCount) {
+                    int color = 0xFF000000 | (clamp255(csiParam(partCount, i + 2)) << 16)
+                            | (clamp255(csiParam(partCount, i + 3)) << 8)
+                            | clamp255(csiParam(partCount, i + 4));
                     if (code == 38) ansiFg = color; else ansiBg = color;
                     i += 4;
                 }
@@ -599,10 +765,6 @@ public class InlineConsoleView extends EditText {
         ansiBold = false;
         ansiDim = false;
         ansiUnderline = false;
-    }
-
-    private static int parseIntSafe(String s) {
-        try { return Integer.parseInt(s); } catch (Exception e) { return 0; }
     }
 
     private static int clamp255(int v) { return Math.max(0, Math.min(255, v)); }
@@ -623,9 +785,11 @@ public class InlineConsoleView extends EditText {
         }
         int c = n - 16;
         int r = c / 36, g = (c % 36) / 6, b = c % 6;
-        java.util.function.IntFunction<Integer> f = v -> v == 0 ? 0 : 55 + v * 40;
-        return 0xFF000000 | (f.apply(r) << 16) | (f.apply(g) << 8) | f.apply(b);
+        // No capturing lambda per 256-colour SGR (289).
+        return 0xFF000000 | (cube(r) << 16) | (cube(g) << 8) | cube(b);
     }
+
+    private static int cube(int v) { return v == 0 ? 0 : 55 + v * 40; }
 
     private static double luminance(int color) {
         double r = ((color >> 16) & 0xFF) / 255.0;
@@ -653,7 +817,7 @@ public class InlineConsoleView extends EditText {
     private void trimHistory() {
         Editable e = getText();
         if (e.length() <= MAX_HISTORY_CHARS) return;
-        int cut = e.length() - 262144; // hysteresis: trim to low water
+        int cut = e.length() - 131072; // hysteresis: trim to low water
         while (cut < e.length() && e.charAt(cut) != '\n') cut++;
         if (cut >= inputStart) return;
         e.delete(0, cut + 1);
@@ -662,13 +826,13 @@ public class InlineConsoleView extends EditText {
     }
 
     public String getAllText() {
-        while (pendingOutput.length() > 0 || droppedOutputChars > 0) {
+        while (pendingLength() > 0 || droppedOutputChars > 0) {
             flushOutput();
         }
         return getText().toString();
     }
     public void flushAllOutput() {
-        while (pendingOutput.length() > 0 || droppedOutputChars > 0) {
+        while (pendingLength() > 0 || droppedOutputChars > 0) {
             flushOutput();
         }
     }
@@ -729,20 +893,13 @@ public class InlineConsoleView extends EditText {
         int a = Math.max(0, getSelectionStart());
         int b = Math.max(a, Math.min(getSelectionEnd(), getText().length()));
         if (b <= a) return;
-        android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) {
-            try {
-                String text = getText().subSequence(a, b).toString();
-                if (text.length() > 100000) {
-                    text = text.substring(text.length() - 100000);
-                }
-                cm.setPrimaryClip(android.content.ClipData
-                        .newPlainText("PyNova 输出", text));
-            } catch (Exception e) {
-                Ui.toast(getContext(), "复制失败，内容过长");
-                return;
-            }
+        String text = getText().subSequence(a, b).toString();
+        if (text.length() > 100000) {
+            text = text.substring(text.length() - 100000);
+        }
+        if (!Ui.copyToClipboard(getContext(), "PyNova 输出", text)) {
+            Ui.toast(getContext(), "复制失败，内容过长");
+            return;
         }
         // 复制后自动取消选中：退出选择模式、手柄消失，不弹键盘。
         selectMode = false;
@@ -753,25 +910,20 @@ public class InlineConsoleView extends EditText {
     }
 
     public void copyAll() {
-        android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) {
-            try {
-                String text = getAllText();
-                boolean cut = text.length() > 100000;
-                if (cut) text = text.substring(text.length() - 100000);
-                cm.setPrimaryClip(android.content.ClipData
-                        .newPlainText("PyNova 输出", text));
-                Ui.toast(getContext(),
-                        cut ? "内容过长，已复制最后 10 万字" : "已全部复制");
-            } catch (Exception e) {
-                Ui.toast(getContext(), "复制失败，内容过长");
-            }
+        String text = getAllText();
+        boolean cut = text.length() > 100000;
+        if (cut) text = text.substring(text.length() - 100000);
+        if (Ui.copyToClipboard(getContext(), "PyNova 输出", text)) {
+            Ui.toast(getContext(),
+                    cut ? "内容过长，已复制最后 10 万字" : "已全部复制");
+        } else {
+            Ui.toast(getContext(), "复制失败，内容过长");
         }
     }
 
     public void clearOutput() {
         pendingOutput.setLength(0);
+        pendingHead = 0;
         String cur = getCurrentInput();
         internal = true;
         setText("");
@@ -882,9 +1034,9 @@ public class InlineConsoleView extends EditText {
         int b = getSelectionEnd();
         if (a < 0 || b <= a) return;
         handlePaint.setColor(0xFFA18B4E);
-        float r = Ui.dp(getContext(), 9);
-        float one = Ui.dp(getContext(), 1);
-        float six = Ui.dp(getContext(), 6);
+        float r = handleRadiusPx;
+        float one = handleOnePx;
+        float six = handleSixPx;
         float[] pos = handlePos(a, handleA);
         if (pos != null) {
             canvas.drawCircle(pos[0], pos[1] + r * 0.6f, r, handlePaint);
@@ -914,8 +1066,8 @@ public class InlineConsoleView extends EditText {
                 // handles sit inside one 36dp tolerance box, and
                 // checking start first made the right handle grab the
                 // start handle every time (right handle "stuck").
-                float tol = Ui.dp(getContext(), 40);
-                float r = Ui.dp(getContext(), 9);
+                float tol = handleTolPx;
+                float r = handleRadiusPx;
                 float[] ps = handlePos(getSelectionStart(), handleA);
                 float[] pe = handlePos(getSelectionEnd(), handleB);
                 double ds = Double.MAX_VALUE;
@@ -942,7 +1094,7 @@ public class InlineConsoleView extends EditText {
         } else if (action == android.view.MotionEvent.ACTION_MOVE
                 && dragHandle != 0) {
             int offset = getOffsetForPosition(ev.getX(),
-                    ev.getY() - Ui.dp(getContext(), 18));
+                    ev.getY() - dragLiftPx);
             offset = Math.max(0, Math.min(offset, getText().length()));
             int a = getSelectionStart();
             int b = getSelectionEnd();
@@ -961,7 +1113,7 @@ public class InlineConsoleView extends EditText {
                 return true;
             }
             if (!selectMode && action == android.view.MotionEvent.ACTION_UP) {
-                float slop = Ui.dp(getContext(), 12);
+                float slop = tapSlopPx;
                 if (Math.abs(ev.getX() - downX) < slop
                         && Math.abs(ev.getY() - downY) < slop) {
                     int offset = getOffsetForPosition(ev.getX(), ev.getY());
@@ -985,7 +1137,7 @@ public class InlineConsoleView extends EditText {
                 }
             }
             if (selectMode) {
-                float slop = Ui.dp(getContext(), 12);
+                float slop = tapSlopPx;
                 boolean tap = Math.abs(ev.getX() - downX) < slop
                         && Math.abs(ev.getY() - downY) < slop;
                 if (tap) {
@@ -1006,6 +1158,7 @@ public class InlineConsoleView extends EditText {
 
     public void clearAll() {
         pendingOutput.setLength(0);
+        pendingHead = 0;
         ansiPending = "";
         outputCursor = -1;
         resetAnsi();
@@ -1071,25 +1224,58 @@ public class InlineConsoleView extends EditText {
         if (imm != null) imm.hideSoftInputFromWindow(getWindowToken(), 0);
     }
 
+    private boolean scrollBottomQueued;
+    private final Runnable scrollBottomTask = () -> {
+        scrollBottomQueued = false;
+        if (selectMode) return;
+        if (getLayout() != null) {
+            int max = getLayout().getHeight() - (getHeight() - getPaddingTop() - getPaddingBottom());
+            scrollTo(0, Math.max(0, max));
+        }
+        bringPointIntoView(getText().length());
+    };
+
     public void scrollToBottom() {
         if (selectMode) return;
-        post(() -> {
-            if (selectMode) return;
-            if (getLayout() != null) {
-                int max = getLayout().getHeight() - (getHeight() - getPaddingTop() - getPaddingBottom());
-                scrollTo(0, Math.max(0, max));
-            }
-            bringPointIntoView(getText().length());
-        });
+        // Coalesce (290 hot-path): flushOutput calls this every
+        // 16-80ms during output floods and each call queued a
+        // runnable whose bringPointIntoView forces a layout
+        // pass; one queued scroll to the then-current bottom
+        // covers every flush that lands before it runs.
+        if (scrollBottomQueued) return;
+        scrollBottomQueued = true;
+        post(scrollBottomTask);
     }
+
+    private int curColorValue;
+    private boolean curColorValid;
 
     private void colorizeCurrent() {
         Editable e = getText();
+        int start = Math.min(inputStart, e.length());
+        // Exact-span fast path (292 hot-path): this runs per
+        // keystroke and per output flush, and removeSpan +
+        // new span + setSpan churned the span table (and
+        // invalidated the layout) even when the current-line
+        // span already covered exactly [start, length) in
+        // the current colour. A style span still forces the
+        // full path, as before.
+        if (curStyleSpan == null && curColorValid
+                && curColorValue == inputColor
+                && ((curColorSpan == null && e.length() <= start)
+                        || (curColorSpan != null
+                                && e.getSpanStart(curColorSpan)
+                                        == start
+                                && e.getSpanEnd(curColorSpan)
+                                        == e.length()))) {
+            return;
+        }
         if (curColorSpan != null) e.removeSpan(curColorSpan);
         if (curStyleSpan != null) e.removeSpan(curStyleSpan);
         curColorSpan = null;
         curStyleSpan = null;
-        int start = Math.min(inputStart, e.length());
+        curColorValue = inputColor;
+        curColorValid = true;
         if (e.length() > start) {
             curColorSpan = new ForegroundColorSpan(inputColor);
             e.setSpan(curColorSpan, start, e.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);

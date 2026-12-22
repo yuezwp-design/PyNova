@@ -26,7 +26,8 @@ import java.util.Map;
  * restores Chinese without losing user data. */
 public final class I18n {
     public static final String[][] LANGUAGES = {
-            {"system", "跟随系统 · System"}, {"zh", "中文"}, {"en", "English"},
+            {"system", "跟随系统 · System"}, {"zh", "简体中文"},
+            {"zh-TW", "繁體中文"}, {"en", "English"},
             {"ja", "日本語"}, {"ko", "한국어"}, {"es", "Español"},
             {"fr", "Français"}, {"de", "Deutsch"}, {"ru", "Русский"},
             {"ar", "العربية"}, {"pt", "Português"}, {"hi", "हिन्दी"},
@@ -39,6 +40,8 @@ public final class I18n {
     private static final int TAG_ORIG_HINT = 0x7f0a7002;
     private static final int TAG_ORIG_DESC = 0x7f0a7003;
     private static final int TAG_I18N_STATE = 0x7f0a7005;
+    // Language last applied to an Activity's decor view.
+    private static final int TAG_APPLIED_LANG = 0x7f0a7006;
     private static Map<String, String> en;
     // Only the active language's core map is kept (keys-once asset,
     // core.en dropped as an exact subset of the en dictionary).
@@ -51,30 +54,77 @@ public final class I18n {
     private I18n() {}
 
     private static volatile String resolvedCache;
-    private static volatile String resolvedCacheKey;
+    private static volatile String resolvedForValue;
+    private static volatile String resolvedForLang;
+    private static volatile String resolvedForCountry;
+    private static volatile String resolvedForScript;
 
     public static String resolved(Context c) {
-        String v = new Prefs(c).language();
-        String key = v + "|" + Locale.getDefault().getLanguage();
-        if (key.equals(resolvedCacheKey) && resolvedCache != null) {
+        // Hot path (288): resolved() runs per Ui.text(); the
+        // old body built a Prefs, a toLanguageTag() and a
+        // concatenated key string on every call. Compare the
+        // cached inputs field-wise instead -- Locale getters
+        // return the stored strings, nothing allocates on a
+        // hit, and a language/system-locale change misses.
+        String v = Prefs.languageOf(c);
+        Locale dl = Locale.getDefault();
+        if (resolvedCache != null
+                && v.equals(resolvedForValue)
+                && dl.getLanguage().equals(resolvedForLang)
+                && dl.getCountry().equals(resolvedForCountry)
+                && dl.getScript().equals(resolvedForScript)) {
             return resolvedCache;
         }
         String out;
         if (!"system".equals(v)) {
             out = v;
         } else {
-            String sys = Locale.getDefault().getLanguage();
+            String sys = dl.getLanguage();
             out = "en";
             for (String[] l : LANGUAGES) if (l[0].equals(sys)) out = sys;
+            if ("zh".equals(sys) && ("Hant".equals(dl.getScript())
+                    || "TW".equals(dl.getCountry())
+                    || "HK".equals(dl.getCountry())
+                    || "MO".equals(dl.getCountry()))) {
+                out = "zh-TW";
+            }
         }
-        resolvedCacheKey = key;
+        resolvedForValue = v;
+        resolvedForLang = dl.getLanguage();
+        resolvedForCountry = dl.getCountry();
+        resolvedForScript = dl.getScript();
         resolvedCache = out;
         return out;
     }
 
+    /** Warm the active language's dictionary off the UI thread
+     *  (perf audit P2-11): the first Ui.text() in a non-Chinese
+     *  UI used to read + parse the assets JSON synchronously on
+     *  the first frame. Loaders are synchronized, so a first
+     *  frame that beats the warm-up still loads correctly. */
+    public static void preload(Context c) {
+        if (c == null) return;
+        final Context app = c.getApplicationContext();
+        final String lang = resolved(app);
+        if ("zh".equals(lang)) return;
+        new Thread(() -> {
+            try {
+                if ("zh-TW".equals(lang)) {
+                    zhTw(app);
+                } else {
+                    core(app, lang);
+                    en(app);
+                }
+            } catch (Exception ignored) {
+            }
+        }, "yupy-i18n-preload").start();
+    }
+
     public static Locale locale(Context c) {
         String r = resolved(c);
-        return "zh".equals(r) ? Locale.SIMPLIFIED_CHINESE : Locale.forLanguageTag(r);
+        if ("zh".equals(r)) return Locale.SIMPLIFIED_CHINESE;
+        if ("zh-TW".equals(r)) return Locale.TRADITIONAL_CHINESE;
+        return Locale.forLanguageTag(r);
     }
 
     public static boolean rtl(Context c) {
@@ -83,7 +133,7 @@ public final class I18n {
     }
 
     public static String languageName(Context c) {
-        String v = new Prefs(c).language();
+        String v = Prefs.languageOf(c);
         for (String[] l : LANGUAGES) if (l[0].equals(v)) return l[1];
         return v;
     }
@@ -107,8 +157,29 @@ public final class I18n {
         return en;
     }
 
+    private static Map<String, String> zhTw;
+
+    private static synchronized Map<String, String> zhTw(Context c) {
+        if (zhTw != null) return zhTw;
+        zhTw = new HashMap<>();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                c.getAssets().open("i18n_zh_tw.json"), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            JSONObject o = new JSONObject(sb.toString());
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                zhTw.put(k, o.optString(k, k));
+            }
+        } catch (Exception ignored) {
+        }
+        return zhTw;
+    }
+
     private static synchronized Map<String, String> core(Context c, String lang) {
-        if ("en".equals(lang)) return null;
+        if ("en".equals(lang) || "zh-TW".equals(lang)) return null;
         if (lang.equals(coreLang) && coreMap != null) return coreMap;
         Map<String, String> map = new HashMap<>();
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -145,9 +216,10 @@ public final class I18n {
         String lang = resolved(c);
         if ("zh".equals(lang)) return s;
         String ck=lang+"\0"+s; String hit=cache.get(ck); if(hit!=null)return hit;
-        Map<String, String> cm = core(c, lang);
+        boolean tw = "zh-TW".equals(lang);
+        Map<String, String> cm = tw ? zhTw(c) : core(c, lang);
         if (cm != null && cm.containsKey(s)) {cache.put(ck,cm.get(s));return cm.get(s);}
-        String v = en(c).get(s);
+        String v = tw ? null : en(c).get(s);
         // Exact-hit English fallback for every locale: short core
         // misses （主题/未启用） used to stay Chinese because the
         // substring scan below only takes keys of 4+ chars.
@@ -186,7 +258,7 @@ public final class I18n {
         for (int i = 0; i < out.length(); i++) present.add(out.charAt(i));
         java.util.List<Map<String, String>> dicts = new java.util.ArrayList<>();
         if (cm != null) dicts.add(cm);
-        dicts.add(en(c));
+        if (!tw) dicts.add(en(c));
         for (Map<String, String> dict : dicts) {
             java.util.List<Map.Entry<String, String>> entries =
                     sortedEntries(dict);
@@ -207,7 +279,36 @@ public final class I18n {
                 }
             }
         }
+        if (tw) out = zhTwChars(out);
         if (cache.size() > 6000) cache.clear(); cache.put(ck,out); return out;
+    }
+
+    // Residual simplified -> traditional characters (310):
+    // the zh-TW dictionary is exact/substring based, so a
+    // newer UI string with no dictionary entry (打开文件,
+    // IDE 工具（项目）, 预设主题) stayed simplified on a
+    // 繁體 page. After the dictionary pass, convert the
+    // unambiguous simplified characters that remain.
+    // Ambiguous ones （复/制/干/系/面） are deliberately
+    // absent: their traditional form depends on the word.
+    private static final String ZH_TW_CHARS = "开開关關这這个個为為点點时時页頁项項题題预預设設风風颜顏长長与與话話语語试試请請调調运運过過还還进進远遠发發现現间間问問书書读讀写寫听聽说說课課验驗证證认認识識让讓经經结結红紅绿綠蓝藍门門阅閱谁誰谢謝谈談论論访訪评評诉訴词詞译譯诗詩诚誠诞誕询詢该該详詳误誤顺順须須领領频頻飞飛饭飯饮飲馆館马馬骑騎鱼魚鸟鳥鸡雞鸭鴨鹅鵝黄黃齐齊齿齒龙龍龟龜暂暫览覽录錄删刪规規则則选選择擇换換键鍵启啟闭閉显顯隐隱载載输輸补補检檢测測错錯细細历歷记記备備动動继繼续續断斷栈棧变變数數类類对對属屬参參异異抛拋获獲终終导導块塊库庫装裝筛篩组組标標签籤创創编編辑輯销銷径徑称稱扩擴阶階层層级級别別状狀态態栏欄边邊圆圓阴陰阳陽饱飽宽寬横橫竖豎锁鎖权權绝絕许許义義员員职職业業专專兴興爱愛欢歡乐樂忧憂伤傷难難简簡单單杂雜乱亂汇匯币幣账帳户戶银銀贷貸储儲财財务務税稅费費价價优優满滿减減赠贈购購车車订訂货貨质質范範号號码碼维維护護险險胁脅击擊御禦墙牆诈詐骗騙钓釣广廣荐薦热熱闻聞讯訊趋趨势勢报報计計图圖线線饼餅达達卫衛纬緯离離温溫湿濕气氣压壓云雲雾霧帧幀声聲滤濾镜鏡转轉场場叠疊缩縮并並采採样樣响響迟遲强強锐銳贴貼统統总總么麼吗嗎顾顧愿願临臨随隨归歸纳納据據档檔溃潰闪閃顿頓败敗执執册冊头頭学學丝絲邮郵视視绑綁宝寶联聯电電体體软軟网網画畫买買卖賣";
+
+    private static String zhTwChars(String s) {
+        StringBuilder out = null;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            int at = ZH_TW_CHARS.indexOf(ch);
+            if (at >= 0 && at % 2 == 0) {
+                if (out == null) {
+                    out = new StringBuilder(s.length());
+                    out.append(s, 0, i);
+                }
+                out.append(ZH_TW_CHARS.charAt(at + 1));
+            } else if (out != null) {
+                out.append(ch);
+            }
+        }
+        return out == null ? s : out.toString();
     }
 
     public static String formatDate(Context c, long time) {
@@ -225,17 +326,41 @@ public final class I18n {
         View decor = a.getWindow().getDecorView();
         decor.setLayoutDirection(rtl(a)
                 ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
-        if ("zh".equals(resolved(a))) {
+        // Resume fast path (266, perf audit P1-7): apply() runs
+        // on every onActivityResumed, and a non-Chinese UI used
+        // to pay three full-tree scans (now + 120ms + 600ms)
+        // per resume even when the language never changed --
+        // thousands of views on a long AI history. The decor
+        // tag remembers which language this exact tree was
+        // last scanned for; same language = already translated,
+        // skip. A fresh Activity (new decor, no tag) or a real
+        // language change still scans. New rows built while
+        // away go through Ui.text(), which translates at
+        // creation, so they do not need the resume scan.
+        String lang = resolved(a);
+        Object applied = decor.getTag(TAG_APPLIED_LANG);
+        if (lang.equals(applied)) return;
+        decor.setTag(TAG_APPLIED_LANG, lang);
+        if ("zh".equals(lang)) {
             // Switching back to Chinese must restore tagged
-            // originals, not leave the previous language on screen
-            // until the page happens to recreate.
-            restoreView(decor);
+            // originals, but only on a tree that was actually
+            // translated before (tag was a non-zh language).
+            // Per-decor instead of the old process-global flag:
+            // restoring one page must not mark every other
+            // stacked page as already restored.
+            if (applied instanceof String) restoreView(decor);
             return;
         }
         applyView(a, decor);
-        // Dynamic rows/dialogs often land a frame later.
-        decor.postDelayed(() -> applyView(a, decor), 120);
-        decor.postDelayed(() -> applyView(a, decor), 600);
+        // Dynamic rows/dialogs often land a frame later. Guard
+        // each delayed pass: if the language changed again in
+        // between, the next resume rescans for the new one.
+        decor.postDelayed(() -> {
+            if (lang.equals(resolved(a))) applyView(a, decor);
+        }, 120);
+        decor.postDelayed(() -> {
+            if (lang.equals(resolved(a))) applyView(a, decor);
+        }, 600);
     }
 
     private static void restoreView(View v) {

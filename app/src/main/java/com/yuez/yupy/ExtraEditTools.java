@@ -1800,16 +1800,48 @@ public final class ExtraEditTools {
                 || name.equals("node_modules") || name.equals(".idea");
     }
 
+    /** Entry kind from one lstat (307 hot-path10): the
+     *  collectors below ran isDirectory() + isSymlink()
+     *  (lstat) + isFile() -- three stat syscalls per entry
+     *  over up to 5000 searched / zipped files. 1 = real
+     *  directory (recurse), 2 = file (collect, including a
+     *  symlink to a file, exactly as isFile() decided),
+     *  0 = anything else (symlink to a directory, broken
+     *  link, fifo/socket, vanished entry). Only a symlink
+     *  still pays the follow-up isFile() stat. */
+    private static int entryKindH10(File kid) {
+        try {
+            int modeH10 = android.system.Os
+                    .lstat(kid.getAbsolutePath()).st_mode;
+            if (android.system.OsConstants.S_ISDIR(modeH10)) {
+                return 1;
+            }
+            if (android.system.OsConstants.S_ISREG(modeH10)) {
+                return 2;
+            }
+            if (android.system.OsConstants.S_ISLNK(modeH10)) {
+                return kid.isFile() ? 2 : 0;
+            }
+            return 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     private static void collectFiles(File dir, List<File> out, File exclude)
             throws Fail {
         File[] kids = dir.listFiles();
         if (kids == null) return;
+        // Exclude path once per directory, not per file.
+        String excludePathH10 = exclude == null ? null
+                : exclude.getAbsolutePath();
         for (File kid : kids) {
-            if (kid.isDirectory() && !Io.isSymlink(kid)) {
+            int kindH10 = entryKindH10(kid);
+            if (kindH10 == 1) {
                 if (!skipDirName(kid.getName())) collectFiles(kid, out, exclude);
-            } else if (kid.isFile()) {
-                if (exclude != null
-                        && kid.getAbsolutePath().equals(exclude.getAbsolutePath())) {
+            } else if (kindH10 == 2) {
+                if (excludePathH10 != null
+                        && kid.getAbsolutePath().equals(excludePathH10)) {
                     continue;
                 }
                 out.add(kid);
@@ -2063,9 +2095,10 @@ public final class ExtraEditTools {
         if (kids == null) return;
         for (File kid : kids) {
             if (out.size() >= cap) return;
-            if (kid.isDirectory() && !Io.isSymlink(kid)) {
+            int kindH10 = entryKindH10(kid);
+            if (kindH10 == 1) {
                 if (!skipDirName(kid.getName())) collectForSearch(kid, out, cap);
-            } else if (kid.isFile()) {
+            } else if (kindH10 == 2) {
                 out.add(kid);
             }
         }
@@ -2113,6 +2146,32 @@ public final class ExtraEditTools {
         return java.util.regex.Pattern.compile(sb.toString());
     }
 
+    private static boolean isAsciiH8(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 127) return false;
+        }
+        return true;
+    }
+
+    /** ASCII-only case-insensitive contains; a non-ASCII
+     *  char in the line simply never matches an ASCII
+     *  needle char at that position. */
+    private static boolean containsIgnoreCaseAsciiH8(
+            String line, String needle) {
+        int max = line.length() - needle.length();
+        for (int i = 0; i <= max; i++) {
+            boolean eq = true;
+            for (int j = 0; j < needle.length(); j++) {
+                char c = line.charAt(i + j);
+                if (c > 127) { eq = false; break; }
+                if (c >= 'A' && c <= 'Z') c += 32;
+                if (c != needle.charAt(j)) { eq = false; break; }
+            }
+            if (eq) return true;
+        }
+        return false;
+    }
+
     private static String searchProject(Context ctx, JSONObject args)
             throws Exception {
         File project = requireProject(ctx);
@@ -2137,6 +2196,28 @@ public final class ExtraEditTools {
         java.util.regex.Pattern globCompiled = glob.isEmpty()
                 ? null : globPattern(glob.replace('\\', '/'));
         String needle = ignoreCase ? pattern.toLowerCase(Locale.US) : pattern;
+        // Matcher reuse + ASCII ignore-case (306 hot-path8):
+        // a fresh Matcher was allocated for the glob test
+        // (twice) and for every scanned line, and ignore-case
+        // search lowercased every line of every file. The
+        // needle is already lowercased; an ASCII hit found
+        // by containsIgnoreCaseAsciiH8 is exactly a hit of
+        // toLowerCase(US).contains(needle), with no copy,
+        // and an all-ASCII line with no such hit is settled.
+        // A non-ASCII line or needle keeps the old lowercase
+        // path (Unicode folding can create ASCII hits an
+        // ASCII scan would miss, and vice versa).
+        java.util.regex.Matcher regexMatcherH8 = compiled == null
+                ? null : compiled.matcher("");
+        java.util.regex.Matcher globMatcherH8 = globCompiled == null
+                ? null : globCompiled.matcher("");
+        boolean needleAsciiH8 = true;
+        for (int i = 0; i < needle.length(); i++) {
+            if (needle.charAt(i) > 127) {
+                needleAsciiH8 = false;
+                break;
+            }
+        }
         List<File> files = new ArrayList<>();
         collectForSearch(project, files, 5000);
         String rootPath = project.getAbsolutePath();
@@ -2148,14 +2229,25 @@ public final class ExtraEditTools {
                 truncated = true;
                 break;
             }
-            String rel = file.getAbsolutePath().substring(rootPath.length() + 1)
+            // Name once, binary-extension test before the
+            // rel-path substring/replace (307 hot-path10):
+            // getName() rescanned the path three times per
+            // file and binary files paid for a rel string
+            // that was then thrown away. The length stat
+            // stays after the glob test, as before, so
+            // glob-excluded files still avoid it; the skip
+            // set is unchanged.
+            String nameH10 = file.getName();
+            if (isBinaryExt(nameH10)) continue;
+            String absPathH10 = file.getAbsolutePath();
+            String rel = absPathH10.substring(rootPath.length() + 1)
                     .replace(File.separatorChar, '/');
-            if (globCompiled != null
-                    && !globCompiled.matcher(rel).matches()
-                    && !globCompiled.matcher(file.getName()).matches()) {
+            if (globMatcherH8 != null
+                    && !globMatcherH8.reset(rel).matches()
+                    && !globMatcherH8.reset(nameH10).matches()) {
                 continue;
             }
-            if (isBinaryExt(file.getName()) || file.length() > 1024 * 1024) {
+            if (file.length() > 1024 * 1024) {
                 continue;
             }
             if (looksBinary(file)) continue;
@@ -2166,15 +2258,27 @@ public final class ExtraEditTools {
                 int lineNo = 0;
                 while ((line = reader.readLine()) != null) {
                     lineNo++;
-                    boolean hit = regex
-                            ? compiled.matcher(line).find()
-                            : (ignoreCase
-                                    ? line.toLowerCase(Locale.US).contains(needle)
-                                    : line.contains(needle));
+                    boolean hit;
+                    if (regex) {
+                        hit = regexMatcherH8.reset(line).find();
+                    } else if (!ignoreCase) {
+                        hit = line.contains(needle);
+                    } else if (needleAsciiH8
+                            && containsIgnoreCaseAsciiH8(line, needle)) {
+                        hit = true;
+                    } else {
+                        // No ASCII hit: a non-ASCII line can
+                        // still fold into the needle, so only
+                        // an all-ASCII line is settled here.
+                        hit = needleAsciiH8 && isAsciiH8(line)
+                                ? false
+                                : line.toLowerCase(Locale.US)
+                                        .contains(needle);
+                    }
                     if (!hit) continue;
                     JSONObject m = new JSONObject();
                     m.put("file", rel);
-                    m.put("path", file.getAbsolutePath());
+                    m.put("path", absPathH10);
                     m.put("line", lineNo);
                     String text = line.trim();
                     m.put("text", text.length() > 300
@@ -2201,6 +2305,14 @@ public final class ExtraEditTools {
         return o.toString();
     }
 
+    /** line.trim().isEmpty() without the copy. */
+    private static boolean isBlankLineH8(String line) {
+        for (int i = 0; i < line.length(); i++) {
+            if (line.charAt(i) > ' ') return false;
+        }
+        return true;
+    }
+
     private static int indentOf(String line) {
         int indent = 0;
         for (int i = 0; i < line.length(); i++) {
@@ -2213,7 +2325,7 @@ public final class ExtraEditTools {
     }
 
     /** Index of the header ':' at bracket depth 0, or -1. */
-    private static int headerColon(String sig) {
+    private static int headerColon(CharSequence sig) {
         int depth = 0;
         for (int k = 0; k < sig.length(); k++) {
             char c = sig.charAt(k);
@@ -2224,49 +2336,83 @@ public final class ExtraEditTools {
         return -1;
     }
 
+    // Outline patterns compiled once (303 hot-path6):
+    // parseOutline recompiled four regexes per file, and
+    // the whitespace collapses recompiled per symbol.
+    private static final java.util.regex.Pattern OUTLINE_DEF =
+            java.util.regex.Pattern.compile(
+                    "^(\\s*)(async\\s+def|def|class)\\s+"
+                            + "([\\p{L}_][\\p{L}\\p{Nd}_]*)\\s*(\\(|:)");
+    private static final java.util.regex.Pattern OUTLINE_IMPORT =
+            java.util.regex.Pattern.compile(
+                    "^\\s*(from\\s+\\S+\\s+import\\s+.+"
+                            + "|import\\s+.+)$");
+    private static final java.util.regex.Pattern OUTLINE_ASSIGN =
+            java.util.regex.Pattern.compile(
+                    "^([\\p{L}_][\\p{L}\\p{Nd}_]*"
+                            + "(?:\\s*,\\s*[\\p{L}_]"
+                            + "[\\p{L}\\p{Nd}_]*)*)"
+                            + "\\s*(?::[^=]+)?=(?!=)");
+    private static final java.util.regex.Pattern OUTLINE_TODO =
+            java.util.regex.Pattern.compile(
+                    "(TODO|FIXME|XXX|HACK)\\b[:：]?\\s*(.*)");
+    private static final java.util.regex.Pattern WS_RUN_H6 =
+            java.util.regex.Pattern.compile("\\s+");
+
     /** Parses one Python file into {totalLines, imports, symbols}. */
     private static JSONObject parseOutline(File file) throws Exception {
         String content = readText(file);
         Lines parsed = splitLines(content);
         List<String> lines = parsed.lines;
-        java.util.regex.Pattern defPattern = java.util.regex.Pattern.compile(
-                "^(\\s*)(async\\s+def|def|class)\\s+"
-                        + "([\\p{L}_][\\p{L}\\p{Nd}_]*)\\s*(\\(|:)");
-        java.util.regex.Pattern importPattern = java.util.regex.Pattern.compile(
-                "^\\s*(from\\s+\\S+\\s+import\\s+.+|import\\s+.+)$");
+        java.util.regex.Pattern defPattern = OUTLINE_DEF;
+        java.util.regex.Pattern importPattern = OUTLINE_IMPORT;
         JSONArray imports = new JSONArray();
         JSONArray symbols = new JSONArray();
         List<JSONObject> stack = new ArrayList<>();
         List<Integer> stackIndents = new ArrayList<>();
+        // Matcher reuse + deferred trim (306 hot-path8):
+        // every line allocated two Matchers and a trim()
+        // copy, although most lines are neither import nor
+        // def/class and never read the trimmed form. Trim
+        // bounds (chars <= ' ') answer blank/comment in
+        // place; the copy is made only on a match.
+        java.util.regex.Matcher im = importPattern.matcher("");
+        java.util.regex.Matcher m = defPattern.matcher("");
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i);
-            String stripped = line.trim();
-            if (stripped.isEmpty() || stripped.startsWith("#")) continue;
-            java.util.regex.Matcher im = importPattern.matcher(line);
-            if (im.matches()) {
+            int taH8 = 0, tbH8 = line.length();
+            while (taH8 < tbH8 && line.charAt(taH8) <= ' ') taH8++;
+            while (tbH8 > taH8 && line.charAt(tbH8 - 1) <= ' ') {
+                tbH8--;
+            }
+            if (taH8 >= tbH8 || line.charAt(taH8) == '#') continue;
+            if (im.reset(line).matches()) {
                 JSONObject imp = new JSONObject();
                 imp.put("line", i + 1);
-                imp.put("text", stripped);
+                imp.put("text", line.substring(taH8, tbH8));
                 imp.put("indent", indentOf(line));
                 imports.put(imp);
                 continue;
             }
-            java.util.regex.Matcher m = defPattern.matcher(line);
-            if (!m.find()) continue;
+            if (!m.reset(line).find()) continue;
+            String stripped = line.substring(taH8, tbH8);
             int indent = indentOf(line);
-            String keyword = m.group(2).replaceAll("\\s+", " ");
+            String keyword = WS_RUN_H6.matcher(m.group(2))
+                    .replaceAll(" ");
             String name = m.group(3);
             // Signature may span lines until parens balance and the
             // header colon (a ':' at depth 0) is reached, cap 6 lines.
             // A one-line body (def f(): return 1) ends at that colon.
             StringBuilder sig = new StringBuilder(stripped);
             int j = i;
-            while (headerColon(sig.toString()) < 0
+            while (headerColon(sig) < 0
                     && j + 1 < lines.size() && j - i < 6) {
                 j++;
                 sig.append(' ').append(lines.get(j).trim());
             }
-            String signature = sig.toString().replaceAll("\\s+", " ").trim();
+            String signature = WS_RUN_H6
+                    .matcher(sig.toString())
+                    .replaceAll(" ").trim();
             int colon = headerColon(signature);
             if (colon >= 0) signature = signature.substring(0, colon).trim();
             // Decorators: contiguous @ lines right above, same indent.
@@ -2318,43 +2464,75 @@ public final class ExtraEditTools {
         }
         // endLine: line before the next symbol at same/shallower
         // indent (minus its decorators), else end of file.
-        for (int i = 0; i < symbols.length(); i++) {
+        // Linear next-shallower scan (306 hot-path8): the
+        // nested loop was O(symbols^2) with a JSONObject
+        // lookup per pair -- a file with thousands of defs
+        // (projectOutline runs this per file) paid millions
+        // of optInt calls. One reverse pass with a monotonic
+        // stack finds the same next index: pop deeper
+        // symbols, the remaining top is the first symbol to
+        // the right at same/shallower indent.
+        int symCountH8 = symbols.length();
+        int[] symIndentH8 = new int[symCountH8];
+        int[] symLineH8 = new int[symCountH8];
+        int[] symNextLineH8 = new int[symCountH8];
+        int[] symDecoH8 = new int[symCountH8];
+        for (int i = 0; i < symCountH8; i++) {
             JSONObject symbol = symbols.optJSONObject(i);
-            int indent = symbol.optInt("indent", 0);
-            int end = lines.size();
-            for (int j = i + 1; j < symbols.length(); j++) {
-                JSONObject next = symbols.optJSONObject(j);
-                if (next.optInt("indent", 0) <= indent) {
-                    JSONArray decos = next.optJSONArray("decorators");
-                    end = next.optInt("line", lines.size() + 1) - 1
-                            - (decos == null ? 0 : decos.length());
-                    break;
-                }
+            symIndentH8[i] = symbol.optInt("indent", 0);
+            symLineH8[i] = symbol.optInt("line", 1);
+            // The old nested loop read the NEXT symbol's
+            // line with a lines.size()+1 default; keep it.
+            symNextLineH8[i] = symbol.optInt("line",
+                    lines.size() + 1);
+            JSONArray decos = symbol.optJSONArray("decorators");
+            symDecoH8[i] = decos == null ? 0 : decos.length();
+        }
+        int[] nextSymH8 = new int[symCountH8];
+        int[] stackH8 = new int[symCountH8];
+        int stackTopH8 = 0;
+        for (int i = symCountH8 - 1; i >= 0; i--) {
+            while (stackTopH8 > 0
+                    && symIndentH8[stackH8[stackTopH8 - 1]]
+                            > symIndentH8[i]) {
+                stackTopH8--;
             }
-            while (end > symbol.optInt("line", 1)
-                    && lines.get(end - 1).trim().isEmpty()) {
+            nextSymH8[i] = stackTopH8 > 0
+                    ? stackH8[stackTopH8 - 1] : -1;
+            stackH8[stackTopH8++] = i;
+        }
+        for (int i = 0; i < symCountH8; i++) {
+            JSONObject symbol = symbols.optJSONObject(i);
+            int next = nextSymH8[i];
+            int end = next < 0 ? lines.size()
+                    : symNextLineH8[next] - 1 - symDecoH8[next];
+            // Blank-line walk in place (306 hot-path8):
+            // trim().isEmpty() copied every trailing line.
+            while (end > symLineH8[i]
+                    && isBlankLineH8(lines.get(end - 1))) {
                 end--;
             }
-            symbol.put("endLine", Math.max(end, symbol.optInt("line", 1)));
+            symbol.put("endLine", Math.max(end, symLineH8[i]));
         }
         // Globals, entry points and TODOs: same coverage as the
         // in-app mind-map outline, so AI and UI agree.
         JSONArray globals = new JSONArray();
         JSONArray entryPoints = new JSONArray();
         JSONArray todos = new JSONArray();
-        java.util.regex.Pattern assignPattern = java.util.regex.Pattern.compile(
-                "^([\\p{L}_][\\p{L}\\p{Nd}_]*(?:\\s*,\\s*[\\p{L}_][\\p{L}\\p{Nd}_]*)*)"
-                        + "\\s*(?::[^=]+)?=(?!=)");
-        java.util.regex.Pattern todoPattern = java.util.regex.Pattern.compile(
-                "(TODO|FIXME|XXX|HACK)\\b[:：]?\\s*(.*)");
+        java.util.regex.Pattern assignPattern = OUTLINE_ASSIGN;
+        java.util.regex.Pattern todoPattern = OUTLINE_TODO;
+        // Matcher reuse + deferred trim (306 hot-path8),
+        // same as the symbol loop above: indented lines
+        // (the majority) never read the trimmed form, and
+        // the TODO scan only needs its substring on a '#'.
+        java.util.regex.Matcher tm = todoPattern.matcher("");
+        java.util.regex.Matcher am = assignPattern.matcher("");
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i);
-            String stripped = line.trim();
             int hash = line.indexOf('#');
             if (hash >= 0) {
-                java.util.regex.Matcher tm = todoPattern.matcher(
-                        line.substring(hash + 1).trim());
-                if (tm.find()) {
+                if (tm.reset(line.substring(hash + 1).trim())
+                        .find()) {
                     JSONObject t = new JSONObject();
                     t.put("line", i + 1);
                     t.put("kind", tm.group(1));
@@ -2362,8 +2540,14 @@ public final class ExtraEditTools {
                     todos.put(t);
                 }
             }
-            if (indentOf(line) != 0 || stripped.isEmpty()
-                    || stripped.startsWith("#")) continue;
+            if (indentOf(line) != 0) continue;
+            int taH8 = 0, tbH8 = line.length();
+            while (taH8 < tbH8 && line.charAt(taH8) <= ' ') taH8++;
+            while (tbH8 > taH8 && line.charAt(tbH8 - 1) <= ' ') {
+                tbH8--;
+            }
+            if (taH8 >= tbH8 || line.charAt(taH8) == '#') continue;
+            String stripped = line.substring(taH8, tbH8);
             if (stripped.startsWith("if __name__")) {
                 JSONObject e = new JSONObject();
                 e.put("line", i + 1);
@@ -2371,11 +2555,12 @@ public final class ExtraEditTools {
                 entryPoints.put(e);
                 continue;
             }
-            java.util.regex.Matcher am = assignPattern.matcher(stripped);
-            if (am.find()) {
+            if (am.reset(stripped).find()) {
                 JSONObject g = new JSONObject();
                 g.put("line", i + 1);
-                g.put("name", am.group(1).replaceAll("\\s+", ""));
+                g.put("name", WS_RUN_H6
+                        .matcher(am.group(1))
+                        .replaceAll(""));
                 globals.put(g);
             }
         }

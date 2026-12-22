@@ -368,7 +368,9 @@ public final class IdeTools {
                     String name = row[0];
                     String version = row.length > 1 ? row[1] : "";
                     if (version == null || version.isEmpty()
-                            || "内置".equals(version)) {
+                            || "内置".equals(version)
+                            || "已禁用".equals(version)
+                            || "库包".equals(version)) {
                         builtin.add(name);
                     } else {
                         sb.append(name).append("==").append(version)
@@ -731,147 +733,6 @@ public final class IdeTools {
                         }));
     }
 
-    private static String editorCode(File currentFile, Host h) {
-        String code = null;
-        try {
-            code = h.currentCode();
-        } catch (Exception ignored) {
-        }
-        if (code == null && currentFile != null && currentFile.isFile()) {
-            try {
-                code = Io.read(currentFile);
-            } catch (Exception ignored) {
-            }
-        }
-        return code;
-    }
-
-    private static void doFormat(Activity a, File currentFile, Host h) {
-        String code = editorCode(currentFile, h);
-        if (code == null) {
-            Ui.toast(a, "没有可格式化的代码");
-            return;
-        }
-        Ui.toast(a, "正在格式化…");
-        formatCode(a, code, json -> {
-            JSONObject o = parse(json);
-            if (!o.optBoolean("ok")) {
-                int line = o.optInt("line", 0);
-                int col = o.optInt("col", 0);
-                Ui.showInfoDialog(a, "格式化失败",
-                        o.optString("message", "未知错误")
-                                + (line > 0 ? "\n位置：第 " + line
-                                        + " 行第 " + col + " 列" : ""));
-                return;
-            }
-            if (!o.optBoolean("changed")) {
-                Ui.toast(a, "已经是 black 格式了");
-                return;
-            }
-            h.onFormatted(o.optString("code", code));
-            h.onMessage("已格式化");
-            Ui.toast(a, "已格式化");
-        });
-    }
-
-    private static void doCompletions(Activity a, File currentFile, Host h) {
-        String code = editorCode(currentFile, h);
-        if (code == null) {
-            Ui.toast(a, "没有可补全的代码");
-            return;
-        }
-        completions(a, code, h.cursorLine(), h.cursorCol(),
-                currentFile == null ? "" : currentFile.getAbsolutePath(),
-                json -> {
-                    if (a.isFinishing() || a.isDestroyed()) return;
-                    JSONObject o = parse(json);
-                    if (!o.optBoolean("ok")) {
-                        // A newer completion superseded this one:
-                        // not a failure, stay silent.
-                        if ("stale".equals(o.optString("error"))) return;
-                        showError(a, "补全失败", o);
-                        return;
-                    }
-                    JSONArray arr = o.optJSONArray("completions");
-                    if (arr == null || arr.length() == 0) {
-                        Ui.toast(a, "光标处没有补全建议");
-                        return;
-                    }
-                    List<String[]> rows = new ArrayList<>();
-                    for (int i = 0; i < Math.min(arr.length(), 30); i++) {
-                        JSONObject c = arr.optJSONObject(i);
-                        if (c == null) continue;
-                        rows.add(new String[]{
-                                c.optString("name"),
-                                c.optString("type") + "  "
-                                        + c.optString("description"),
-                                c.optString("complete")});
-                    }
-                    showPickList(a, "代码补全", rows, index -> {
-                        String[] row = rows.get(index);
-                        h.onInsertCompletion(row[0], row[2]);
-                    });
-                });
-    }
-
-    private static void doGoto(Activity a, File currentFile, Host h) {
-        String code = editorCode(currentFile, h);
-        if (code == null) {
-            Ui.toast(a, "没有可跳转的代码");
-            return;
-        }
-        gotoDefinition(a, code, h.cursorLine(), h.cursorCol(),
-                currentFile == null ? "" : currentFile.getAbsolutePath(),
-                json -> {
-                    if (a.isFinishing() || a.isDestroyed()) return;
-                    JSONObject o = parse(json);
-                    if (!o.optBoolean("ok")) {
-                        showError(a, "跳转失败", o);
-                        return;
-                    }
-                    JSONArray arr = o.optJSONArray("definitions");
-                    if (arr == null || arr.length() == 0) {
-                        Ui.toast(a, "找不到定义");
-                        return;
-                    }
-                    if (arr.length() == 1) {
-                        JSONObject d = arr.optJSONObject(0);
-                        openDefinition(a, currentFile, h, d);
-                        return;
-                    }
-                    List<String[]> rows = new ArrayList<>();
-                    List<JSONObject> defs = new ArrayList<>();
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject d = arr.optJSONObject(i);
-                        if (d == null) continue;
-                        defs.add(d);
-                        rows.add(new String[]{
-                                d.optString("name") + "  "
-                                        + d.optString("type"),
-                                shortPath(d.optString("path")) + ":"
-                                        + d.optInt("line")});
-                    }
-                    showPickList(a, "跳转到定义", rows,
-                            index -> openDefinition(a, currentFile, h,
-                                    defs.get(index)));
-                });
-    }
-
-    private static void openDefinition(Activity a, File currentFile, Host h,
-                                       JSONObject d) {
-        if (d == null) return;
-        String path = d.optString("path");
-        if (path.isEmpty() && currentFile != null) {
-            path = currentFile.getAbsolutePath();
-        }
-        if (path.isEmpty()) {
-            Ui.toast(a, "定义在内置模块里，无法打开文件");
-            return;
-        }
-        h.onOpenFile(path, Math.max(1, d.optInt("line", 1)),
-                Math.max(0, d.optInt("col", 0)),
-                d.optString("name", ""));
-    }
 
     private static void doRunTests(Activity a, File project) {
         if (project == null) {
@@ -951,7 +812,9 @@ public final class IdeTools {
             return;
         }
         Ui.showInputDialog(a, "提交全部改动", "提交信息，如：完成第一版",
-                "", "提交", message -> {
+                "", "提交",
+                message -> message == null || message.trim().isEmpty()
+                        ? "提交信息不能为空" : null, message -> {
                     if (message == null || message.trim().isEmpty()) {
                         Ui.toast(a, "提交信息不能为空");
                         return;
@@ -1095,12 +958,60 @@ public final class IdeTools {
         regexRow.addView(regexLabel, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         regexRow.addView(regexSwitch);
-        col.addView(pattern);
+        // Tablet/landscape (296b landscape audit): the
+        // custom dialog widens to 720/880dp, but pattern and
+        // replacement stayed stacked, so phone landscape +
+        // IME scrolled the form while the right half sat
+        // empty. Side by side when the body is wide enough;
+        // re-evaluated on layout so rotating with the dialog
+        // open flips instead of squeezing (SymbolBar 292
+        // pattern).
+        LinearLayout fieldRow296b = Ui.row(a);
+        fieldRow296b.setOrientation(LinearLayout.VERTICAL);
+        fieldRow296b.setGravity(Gravity.TOP);
+        fieldRow296b.addView(pattern, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams rp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         rp.topMargin = Ui.dp(a, 12);
-        col.addView(replacement, rp);
+        fieldRow296b.addView(replacement, rp);
+        fieldRow296b.addOnLayoutChangeListener(
+                (fldV296b, fldL296b, fldT296b, fldR296b,
+                        fldB296b, fldOl296b, fldOt296b,
+                        fldOr296b, fldOb296b) -> {
+                    boolean fldWide296b = fldR296b - fldL296b
+                            >= Ui.dp(a, 560);
+                    int fldOrient296b = fldWide296b
+                            ? LinearLayout.HORIZONTAL
+                            : LinearLayout.VERTICAL;
+                    if (fieldRow296b.getOrientation()
+                            == fldOrient296b) {
+                        return;
+                    }
+                    fieldRow296b.setOrientation(fldOrient296b);
+                    LinearLayout.LayoutParams patLp296b = Ui.lp(
+                            fldWide296b ? 0
+                                    : ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            fldWide296b ? 1 : 0);
+                    LinearLayout.LayoutParams repLp296b = Ui.lp(
+                            fldWide296b ? 0
+                                    : ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            fldWide296b ? 1 : 0);
+                    if (fldWide296b) {
+                        repLp296b.setMarginStart(Ui.dp(a, 16));
+                    } else {
+                        repLp296b.topMargin = Ui.dp(a, 12);
+                    }
+                    pattern.setLayoutParams(patLp296b);
+                    replacement.setLayoutParams(repLp296b);
+                });
+        col.addView(fieldRow296b);
         LinearLayout.LayoutParams sp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1135,7 +1046,15 @@ public final class IdeTools {
                                 .append(" 个文件：\n");
                         JSONArray files = o.optJSONArray("files");
                         if (files != null) {
-                            for (int i = 0; i < files.length(); i++) {
+                            // Cap the build at the truncate()
+                            // limit below (302 hot-path batch
+                            // 5): the whole preview was joined
+                            // on the UI thread, then cut to
+                            // 8000 chars. Stopping once past
+                            // 8000 keeps the first 8000 chars
+                            // and the truncated suffix identical.
+                            for (int i = 0; i < files.length()
+                                    && sb.length() <= 8000; i++) {
                                 JSONObject f = files.optJSONObject(i);
                                 if (f == null) continue;
                                 sb.append("\n").append(f.optString("path"))
@@ -1146,7 +1065,9 @@ public final class IdeTools {
                                         f.optJSONArray("preview");
                                 if (preview != null) {
                                     for (int j = 0;
-                                         j < preview.length(); j++) {
+                                         j < preview.length()
+                                                 && sb.length() <= 8000;
+                                         j++) {
                                         JSONObject pv =
                                                 preview.optJSONObject(j);
                                         if (pv == null) continue;
@@ -1258,6 +1179,8 @@ public final class IdeTools {
                                      PickCallback callback) {
         LinearLayout col = Ui.col(a);
         Dialog[] holder = new Dialog[1];
+        java.util.List<View> pickRows297 =
+                new java.util.ArrayList<>();
         for (int i = 0; i < rows.size(); i++) {
             final int index = i;
             LinearLayout rowCol = Ui.col(a);
@@ -1284,9 +1207,13 @@ public final class IdeTools {
                 if (holder[0] != null) holder[0].dismiss();
                 callback.onPick(index);
             });
-            col.addView(rowCol);
-            if (i < rows.size() - 1) col.addView(Ui.divider(a));
+            pickRows297.add(rowCol);
         }
+        // Commit history in a 720/880dp dialog was one
+        // stretched column scrolling in landscape (297);
+        // pair/triple like the other pickers, re-paired
+        // on rotation instead of baked at open.
+        Ui.addRowsResponsive(col, pickRows297, 4, true);
         holder[0] = Ui.showDialog(a, title, null, col,
                 new String[]{"取消"}, null, new Ui.DialogButton[]{null});
     }
@@ -1332,9 +1259,4 @@ public final class IdeTools {
         return s.length() > cap ? s.substring(0, cap) + "\n…（已截断）" : s;
     }
 
-    private static String shortPath(String path) {
-        if (path == null || path.isEmpty()) return "当前文件";
-        int slash = path.lastIndexOf('/');
-        return slash >= 0 ? path.substring(slash + 1) : path;
-    }
 }

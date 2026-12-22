@@ -1998,8 +1998,8 @@ public final class ExtraRunTools {
              "线程垫片：Pool/Process/Queue/Value/Manager 可用，非真多进程",
              "直接用 multiprocessing 垫片或 threading"},
             {"GUI", "tkinter/PySide 可用",
-             "无 tkinter，pynova_gui 原生画布 + matplotlib 存图",
-             "pynova_gui 窗口或 savefig + show_image 回传"},
+             "tkinter 为兼容层（常用控件子集，非桌面 Tk），另有 pynova_gui 原生画布 + matplotlib 存图；无 PySide",
+             "tkinter 兼容层/pynova_gui 窗口或 savefig + show_image 回传"},
             {"原生扩展包", "pip 装 pandas 等 wheel",
              "只能装纯 Python wheel，原生包需预置",
              "numpy+csv/openpyxl 等替代，pip_probe 先查"},
@@ -2085,8 +2085,13 @@ public final class ExtraRunTools {
                             + "repl_send 不再逐次确认，直到 repl_close。", true);
             if (denied != null) return denied;
 
+            // Static session must not hold an Activity:
+            // bind/unbind through the application context
+            // (lint StaticFieldLeak; rotation would leak
+            // the destroyed activity for the REPL's life).
+            final Context appCtx = ctx.getApplicationContext();
             final ReplSession session = new ReplSession(
-                    "repl-" + REPL_SEQ.incrementAndGet(), ctx,
+                    "repl-" + REPL_SEQ.incrementAndGet(), appCtx,
                     work.getAbsolutePath());
             Handler handler = new Handler(Looper.getMainLooper()) {
                 @Override
@@ -2147,7 +2152,8 @@ public final class ExtraRunTools {
                     }
                 }
             };
-            boolean bound = ctx.bindService(new Intent(ctx, RunnerService.class),
+            boolean bound = appCtx.bindService(
+                    new Intent(appCtx, RunnerService.class),
                     session.connection, Context.BIND_AUTO_CREATE);
             if (!bound) {
                 return errorJson("runner_unavailable", "无法启动 Python 运行进程");
@@ -2764,7 +2770,9 @@ public final class ExtraRunTools {
         if (PipCore.BUILTIN.contains(PipCore.normalize(pkg))) {
             o.put("builtin", true);
             o.put("installable", true);
-            o.put("verdict", pkg + " 已随 App 预置，可直接 import，不用安装");
+            o.put("installedVersion", PipCore.builtinVersion(pkg));
+            o.put("verdict", pkg + " " + PipCore.builtinVersion(pkg)
+                    + " 已随 App 预置，可直接 import，不用安装");
             o.put("blockers", new JSONArray());
             return o.toString();
         }
@@ -2875,6 +2883,8 @@ public final class ExtraRunTools {
                 if (PipCore.BUILTIN.contains(PipCore.normalize(depName))) {
                     dep.put("status", "builtin");
                     dep.put("pureWheel", true);
+                    dep.put("installedVersion",
+                            PipCore.builtinVersion(depName));
                     dep.put("note", "已预置");
                 } else {
                     String depInstalled = installedVersion(pip, depName);
@@ -3487,11 +3497,14 @@ public final class ExtraRunTools {
                 "工具：write_clipboard\n内容（" + value.length() + " 字符）：\n"
                         + preview, true);
         if (denied != null) return denied;
+        if (value.length() > 400_000) {
+            return errorJson("too_large",
+                    "内容超过剪贴板上限（40 万字），未写入");
+        }
         runOnMain(() -> {
-            ClipboardManager cm = (ClipboardManager)
-                    ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null) throw new IllegalStateException("剪贴板服务不可用");
-            cm.setPrimaryClip(ClipData.newPlainText("PyNova", value));
+            if (!Ui.copyToClipboard(ctx, "PyNova", value)) {
+                throw new IllegalStateException("剪贴板写入失败");
+            }
         });
         JSONObject o = okJson();
         o.put("written", true);

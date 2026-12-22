@@ -1,8 +1,6 @@
 package com.yuez.yupy;
 
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -211,6 +209,42 @@ public class ImportAnalysisActivity extends Activity {
 
     private static final String IDENT = "[\\p{L}_][\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}\\p{Pc}_]*";
     private static final Pattern IDENT_P = Pattern.compile(IDENT);
+    // Precompiled once (300 hot-path batch 3): analyze() runs
+    // over the whole file (up to 4MB) plus sibling modules;
+    // name.matches(IDENT) recompiled the unicode regex
+    // per candidate name, parseImport compiled two patterns
+    // per import statement, and collectBindings seven more
+    // per analyze. Same regexes, compiled once.
+    private static final Pattern IDENT_FULL_P = Pattern.compile(IDENT);
+    private static final Pattern FROM_IMPORT_P = Pattern.compile(
+            "^from\\s+(\\.+[\\w.]*|[\\w.]+)\\s+import\\s+(.+)$");
+    private static final Pattern IMPORT_HEAD_P = Pattern.compile(
+            "^import\\s+(.+)$");
+    private static final Pattern DYN_IMPORT_P = Pattern.compile(
+            "(?:__import__|import_module)\\s*\\(\\s*['\"]([\\w.]+)['\"]");
+    private static final Pattern DEF_SCOPE_P = Pattern.compile(
+            "^(\\s*)(?:async\\s+)?(def|class)\\s+(" + IDENT + ")\\s*(\\(|:)");
+    private static final Pattern ASSIGN_P = Pattern.compile(
+            "^\\s*(" + IDENT + "(?:\\s*,\\s*" + IDENT + ")*)\\s*"
+                    + "(?::[^=]+)?=(?!=)");
+    private static final Pattern AUG_P = Pattern.compile(
+            "^\\s*(" + IDENT + ")\\s*[+\\-*/%@&|^]=(?!=)");
+    private static final Pattern FOR_P = Pattern.compile(
+            "\\bfor\\s+(" + IDENT + "(?:\\s*,\\s*" + IDENT + ")*)\\s+in\\b");
+    private static final Pattern WITH_P = Pattern.compile(
+            "\\bas\\s+(" + IDENT + ")");
+    private static final Pattern WALRUS_P = Pattern.compile(
+            "\\(\\s*(" + IDENT + ")\\s*:=");
+    private static final Pattern LAMBDA_P = Pattern.compile(
+            "\\blambda\\s+([^:]*):");
+    private static final Pattern GLOBAL_P = Pattern.compile(
+            "^\\s*(?:global|nonlocal)\\s+(.+)$");
+    private static final Pattern NESTED_DEF_P = Pattern.compile(
+            "^\\s*(?:async\\s+)?(?:def|class)\\s+");
+    private static final Pattern TOP_SYMBOL_P = Pattern.compile(
+            "^(?:async\\s+)?(?:def|class)\\s+(" + IDENT + ")"
+                    + "|^(" + IDENT + ")\\s*(?::[^=]+)?=(?!=)");
+    private static final Pattern AS_SPLIT_P = Pattern.compile("\\s+as\\s+");
 
     private static final class Item {
         String statement;
@@ -232,17 +266,50 @@ public class ImportAnalysisActivity extends Activity {
     }
 
     private LinearLayout list;
+    private ScrollView analysisScroll;
+    private boolean lastTwoColumn;
+    private int lastImportColumns294;
     private final List<Item> items = new ArrayList<>();
     private final List<TextView> boxes = new ArrayList<>();
     private TextView summary;
+    private TextView invertBtnL20;
+    private TextView copyBtnL20;
     private String code = "";
     private String projectDir = "";
+    // analyze() caches (300 batch 3), set at its start and
+    // only read during that run: masked lines for
+    // insideNestedDef (was re-masking + re-splitting the whole
+    // file per call), per-line indent, and bracket depth at
+    // each line start for isKwarg (was rescanning every
+    // preceding line per identifier: O(lines^2) chars).
+    private String[] maskedLines300;
+    private int[] lineIndent300;
+    private int[] lineDepth300;
     private boolean syntaxBroken;
 
     @Override
     protected void onResume() {
         super.onResume();
         Ui.recreateIfThemeStale(this);
+    }
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean two = Ui.twoColumn(this);
+        int colsImport294 = Ui.columnCount(this);
+        if (colsImport294 == lastImportColumns294) return;
+        lastTwoColumn = two;
+        lastImportColumns294 = colsImport294;
+        if (list != null && !items.isEmpty()) {
+            int y = analysisScroll == null ? 0
+                    : analysisScroll.getScrollY();
+            render();
+            if (analysisScroll != null) {
+                analysisScroll.post(() -> analysisScroll.scrollTo(0, y));
+            }
+        }
     }
 
     @Override
@@ -257,6 +324,13 @@ public class ImportAnalysisActivity extends Activity {
 
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
+        // Tablet/landscape: the two action buttons each grew
+        // to half a tablet and checkboxes sat far from text.
+        // Wide cap 880->1040dp (vc294) so the three-column
+        // tier below keeps ~310dp cells; at 880dp a monospace
+        // import statement wrapped in a 269dp cell.
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 760, 1040));
         root.addView(Ui.topBar(this, "导入分析", fileName, true),
                 Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -266,32 +340,93 @@ public class ImportAnalysisActivity extends Activity {
         actions.setPadding(Ui.dp(this, 20), Ui.dp(this, 12),
                 Ui.dp(this, 20), Ui.dp(this, 4));
         TextView invert = Ui.button(this, "反选", false);
+        invertBtnL20 = invert;
         invert.setOnClickListener(v -> {
             for (Item it : items) it.checked = !it.checked;
             refreshBoxes();
             refreshSummary();
         });
         TextView copy = Ui.button(this, "复制", false);
+        copyBtnL20 = copy;
+        // Landscape20: both actions were live while the
+        // analysis was still running / found nothing --
+        // 反选 silently did nothing. Disabled until
+        // render() has rows (see there).
+        invert.setEnabled(false);
+        invert.setAlpha(0.35f);
+        copy.setEnabled(false);
+        copy.setAlpha(0.35f);
         copy.setOnClickListener(v -> copySelected());
         LinearLayout.LayoutParams half = Ui.lp(0, Ui.dp(this, 48), 1);
         actions.addView(invert, half);
         LinearLayout.LayoutParams half2 = Ui.lp(0, Ui.dp(this, 48), 1);
         half2.setMarginStart(Ui.dp(this, 12));
         actions.addView(copy, half2);
-        root.addView(actions);
+        // Tablet: 反选/复制 each stretched to ~430dp inside
+        // the 880dp cap; centre the pair at 560dp like the
+        // Pip tab bar (vc293). Phones are below the cap.
+        root.addView(Ui.capped(this, actions, 560));
 
         summary = Ui.text(this, "", 12, Ui.MUTED, false);
         summary.setPadding(Ui.dp(this, 20), Ui.dp(this, 8),
                 Ui.dp(this, 20), Ui.dp(this, 4));
-        root.addView(summary);
+        // Align with the centred 560dp action pair above
+        // (296): on tablet the summary hugged the left edge
+        // of the 1040dp cap while the buttons sat centred.
+        root.addView(Ui.capped(this, summary, 560));
         root.addView(Ui.divider(this));
 
         ScrollView scroll = new ScrollView(this);
+        analysisScroll = scroll;
+        lastTwoColumn = Ui.twoColumn(this);
+        lastImportColumns294 = Ui.columnCount(this);
         list = Ui.col(this);
         list.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), Ui.dp(this, 24));
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        // Compact-height trim re-derived on layout
+        // (landscape14): top bar + 48dp actions + summary
+        // ate ~160dp of a 360dp phone-landscape window
+        // before the first library row.
+        root.addOnLayoutChangeListener(
+                (impV14, impL14, impT14, impR14, impB14,
+                        impOl14, impOt14, impOr14, impOb14) -> {
+                    boolean impCompact14 =
+                            Ui.isCompactHeight(this);
+                    int impActTop14 = Ui.dp(this,
+                            impCompact14 ? 6 : 12);
+                    if (actions.getPaddingTop()
+                            != impActTop14) {
+                        actions.setPadding(Ui.dp(this, 20),
+                                impActTop14, Ui.dp(this, 20),
+                                Ui.dp(this, 4));
+                    }
+                    int impBtnH14 = Ui.dp(this,
+                            impCompact14 ? 44 : 48);
+                    for (TextView impBtn14
+                            : new TextView[]{invert, copy}) {
+                        ViewGroup.LayoutParams impLp14 =
+                                impBtn14.getLayoutParams();
+                        if (impLp14 != null
+                                && impLp14.height != impBtnH14) {
+                            impLp14.height = impBtnH14;
+                            impBtn14.setLayoutParams(impLp14);
+                        }
+                    }
+                    int impSumTop14 = Ui.dp(this,
+                            impCompact14 ? 4 : 8);
+                    if (summary.getPaddingTop()
+                            != impSumTop14) {
+                        summary.setPadding(Ui.dp(this, 20),
+                                impSumTop14, Ui.dp(this, 20),
+                                Ui.dp(this, impCompact14
+                                        ? 2 : 4));
+                    }
+                });
         setContentView(root);
+        // Only page without the nav-bar inset: last rows sat
+        // under the system bar in landscape (286 audit).
+        Ui.safeBottom(root);
         summary.setText("正在分析…");
         // File read + full analysis + sibling scan off the UI
         // thread: a large file/project froze the page on open.
@@ -322,14 +457,34 @@ public class ImportAnalysisActivity extends Activity {
     private void render() {
         list.removeAllViews();
         boxes.clear();
+        boolean hasItemsL20 = !items.isEmpty();
+        if (invertBtnL20 != null) {
+            invertBtnL20.setEnabled(hasItemsL20);
+            invertBtnL20.setAlpha(hasItemsL20 ? 1f : 0.35f);
+        }
+        if (copyBtnL20 != null) {
+            copyBtnL20.setEnabled(hasItemsL20);
+            copyBtnL20.setAlpha(hasItemsL20 ? 1f : 0.35f);
+        }
         if (items.isEmpty()) {
             TextView empty = Ui.text(this,
                     "没有检测到需要的库\n代码没有引用外部库，也没有导入。",
                     14, Ui.MUTED, false);
             empty.setPadding(0, Ui.dp(this, 24), 0, 0);
-            list.addView(empty);
+            // Centre in the wide cap (landscape14): the
+            // empty note hugged the left edge of a 1040dp
+            // tablet column.
+            empty.setGravity(Gravity.CENTER);
+            list.addView(empty, Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        for (Item it : items) list.addView(itemRow(it));
+        // Tablet/landscape: checkbox columns instead of one
+        // stretched row per library; three at >=1080dp
+        // inside the widened 1040dp cap (vc294).
+        List<View> rows = new ArrayList<>();
+        for (Item it : items) rows.add(itemRow(it));
+        Ui.addRows(list, rows, Ui.columnCount(this));
         refreshSummary();
     }
 
@@ -367,9 +522,20 @@ public class ImportAnalysisActivity extends Activity {
 
         row.setClickable(true);
         Ui.addRipple(row, 0);
+        // Landscape22: the 28dp checkbox was visual only
+        // and the row carried no description, so the
+        // checked state was unreadable without sight;
+        // the row description carries it and updates on
+        // toggle (and on 反选 via refreshBoxes below).
+        row.setContentDescription(it.statement + "，" + sub
+                + (it.checked ? "，已选" : "，未选"));
+        box.setTag(new String[]{it.statement, sub});
         row.setOnClickListener(v -> {
             it.checked = !it.checked;
             styleBox(box, it.checked);
+            v.setContentDescription(it.statement + "，"
+                    + sub
+                    + (it.checked ? "，已选" : "，未选"));
             refreshSummary();
         });
         LinearLayout wrap = Ui.col(this);
@@ -388,6 +554,18 @@ public class ImportAnalysisActivity extends Activity {
     private void refreshBoxes() {
         for (int i = 0; i < items.size() && i < boxes.size(); i++) {
             styleBox(boxes.get(i), items.get(i).checked);
+            // Landscape22: keep the row description's
+            // 已选/未选 in sync after 反选.
+            Object tagL22 = boxes.get(i).getTag();
+            View parentL22 = (View) boxes.get(i).getParent();
+            if (tagL22 instanceof String[]
+                    && parentL22 != null) {
+                String[] partsL22 = (String[]) tagL22;
+                parentL22.setContentDescription(partsL22[0]
+                        + "，" + partsL22[1]
+                        + (items.get(i).checked
+                                ? "，已选" : "，未选"));
+            }
         }
     }
 
@@ -420,12 +598,10 @@ public class ImportAnalysisActivity extends Activity {
             if (sb.length() > 0) sb.append('\n');
             sb.append(l);
         }
-        ClipboardManager cm = (ClipboardManager)
-                getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("import", sb.toString()));
-        }
-        Ui.notice(this, "已复制 " + lines.size() + " 条导入");
+        Ui.notice(this, Ui.copyToClipboard(
+                this, "import", sb.toString())
+                ? "已复制 " + lines.size() + " 条导入"
+                : "复制失败，剪贴板不可用");
     }
 
     // ---------------- analysis ----------------
@@ -435,6 +611,19 @@ public class ImportAnalysisActivity extends Activity {
         String[] lines = masked.split("\n", -1);
         int[] indent = new int[lines.length];
         for (int i = 0; i < lines.length; i++) indent[i] = indentOf(lines[i]);
+        maskedLines300 = lines;
+        lineIndent300 = indent;
+        lineDepth300 = new int[lines.length];
+        int depth300 = 0;
+        for (int i = 0; i < lines.length; i++) {
+            lineDepth300[i] = depth300;
+            String l300 = lines[i];
+            for (int j = 0; j < l300.length(); j++) {
+                char c300 = l300.charAt(j);
+                if (c300 == '(' || c300 == '[' || c300 == '{') depth300++;
+                else if (c300 == ')' || c300 == ']' || c300 == '}') depth300--;
+            }
+        }
 
         // Logical statements (join bracket/backslash continuations).
         List<int[]> stmts = logicalStatements(lines);
@@ -470,17 +659,24 @@ public class ImportAnalysisActivity extends Activity {
         }
 
         // Dynamic imports with a literal module name.
-        Matcher dyn = Pattern.compile(
-                "(?:__import__|import_module)\\s*\\(\\s*['\"]([\\w.]+)['\"]")
-                .matcher(code);
+        Matcher dyn = DYN_IMPORT_P.matcher(code);
+        // Matcher offsets only move forward: count newlines
+        // incrementally instead of lineOf() rescanning from
+        // offset 0 per dynamic import (300 batch 3).
+        int dynScanFrom300 = 0;
+        int dynLine300 = 1;
         while (dyn.find()) {
             String mod = dyn.group(1);
             String stmt = "import " + mod;
             if (!byStatement.containsKey(stmt)) {
                 Item it = new Item();
                 it.statement = stmt;
-                it.bound = mod.split("\\.")[0];
-                it.line = lineOf(code, dyn.start());
+                it.bound = firstSegment304(mod);
+                while (dynScanFrom300 < dyn.start()) {
+                    if (code.charAt(dynScanFrom300) == '\n') dynLine300++;
+                    dynScanFrom300++;
+                }
+                it.line = dynLine300;
                 it.imported = true;
                 it.referenced = true;
                 it.note = "动态导入";
@@ -518,10 +714,11 @@ public class ImportAnalysisActivity extends Activity {
 
         // Referenced names, first occurrence line each.
         Map<String, Integer> firstRef = new LinkedHashMap<>();
+        Matcher identScan306 = IDENT_P.matcher("");
         for (int i = 0; i < lines.length; i++) {
             if (importLines.contains(i)) continue;
             String line = lines[i];
-            Matcher m = IDENT_P.matcher(line);
+            Matcher m = identScan306.reset(line);
             while (m.find()) {
                 String name = m.group();
                 if (KEYWORDS.contains(name) || BUILTINS.contains(name)) continue;
@@ -530,13 +727,29 @@ public class ImportAnalysisActivity extends Activity {
                 }
                 if (precededByDot(line, m.start())) continue;
                 if (isKwarg(line, m.end(), lines, i)) continue;
-                String before = line.substring(0, m.start()).trim();
-                if (before.endsWith("def") || before.endsWith("class")
-                        || before.endsWith("async def")) continue;
+                // Same test without substring+trim alloc per
+                // identifier (300 batch 3): "async def" is
+                // already covered by the "def" suffix.
+                if (endsWithTrimmed300(line, m.start(), "def")
+                        || endsWithTrimmed300(line, m.start(), "class")) {
+                    continue;
+                }
                 if (!firstRef.containsKey(name)) firstRef.put(name, i + 1);
             }
         }
 
+        // Bindings indexed by name once (300 batch 3):
+        // isBound linearly scanned every binding for every
+        // unbound-looking referenced name.
+        Map<String, List<Binding>> bindingsByName300 = new HashMap<>();
+        for (Binding b300 : bindings) {
+            List<Binding> same300 = bindingsByName300.get(b300.name);
+            if (same300 == null) {
+                same300 = new ArrayList<>();
+                bindingsByName300.put(b300.name, same300);
+            }
+            same300.add(b300);
+        }
         List<Item> out = new ArrayList<>(byStatement.values());
         for (Map.Entry<String, Integer> e : firstRef.entrySet()) {
             String name = e.getKey();
@@ -546,7 +759,7 @@ public class ImportAnalysisActivity extends Activity {
                 imp.referenced = true;
                 continue;
             }
-            if (isBound(bindings, name, line - 1, indent)) continue;
+            if (isBound(bindingsByName300, name, line - 1, indent)) continue;
             // Not bound anywhere visible: it needs an import (or is a
             // plain typo, which we only list when we know its library
             // or a sibling module defines it).
@@ -617,8 +830,7 @@ public class ImportAnalysisActivity extends Activity {
     /** Parse one import statement into one Item per bound name. */
     private List<Item> parseImport(String s, int line) {
         List<Item> out = new ArrayList<>();
-        Matcher from = Pattern.compile(
-                "^from\\s+(\\.+[\\w.]*|[\\w.]+)\\s+import\\s+(.+)$").matcher(s);
+        Matcher from = FROM_IMPORT_P.matcher(s);
         if (from.matches()) {
             String mod = from.group(1);
             String names = from.group(2).trim();
@@ -628,7 +840,7 @@ public class ImportAnalysisActivity extends Activity {
             for (String part : names.split(",")) {
                 String p = part.trim();
                 if (p.isEmpty()) continue;
-                String[] seg = p.split("\\s+as\\s+");
+                String[] seg = AS_SPLIT_P.split(p);
                 String name = seg[0].trim();
                 String bound = seg.length > 1 ? seg[1].trim() : name;
                 Item it = new Item();
@@ -641,15 +853,15 @@ public class ImportAnalysisActivity extends Activity {
             }
             return out;
         }
-        Matcher imp = Pattern.compile("^import\\s+(.+)$").matcher(s);
+        Matcher imp = IMPORT_HEAD_P.matcher(s);
         if (imp.matches()) {
             for (String part : imp.group(1).split(",")) {
                 String p = part.trim();
                 if (p.isEmpty()) continue;
-                String[] seg = p.split("\\s+as\\s+");
+                String[] seg = AS_SPLIT_P.split(p);
                 String mod = seg[0].trim();
                 String bound = seg.length > 1 ? seg[1].trim()
-                        : mod.split("\\.")[0];
+                        : firstSegment304(mod);
                 Item it = new Item();
                 it.statement = "import " + mod
                         + (seg.length > 1 ? " as " + bound : "");
@@ -662,6 +874,103 @@ public class ImportAnalysisActivity extends Activity {
         return out;
     }
 
+    /** s.trim().isEmpty() without the copy (302 hot-path
+     *  batch 5): collectBindings/insideNestedDef tested
+     *  every line this way, and trim copies any indented
+     *  line. Trim strips chars <= ' '. */
+    private static boolean isBlank302(String s) {
+        for (int i302 = 0; i302 < s.length(); i302++) {
+            if (s.charAt(i302) > ' ') return false;
+        }
+        return true;
+    }
+
+    /** p.trim().split("[:=]")[0].trim().replace("*", "")
+     *  without the regex/array (304 hot-path batch 7):
+     *  collectBindings ran it per parameter of every def
+     *  and lambda in the file. The first ':'/'=' ends the
+     *  name either way; trim strips chars <= ' '. */
+    private static String paramName304(String p) {
+        int cut304 = p.length();
+        for (int i304 = 0; i304 < p.length(); i304++) {
+            char c304 = p.charAt(i304);
+            if (c304 == ':' || c304 == '=') { cut304 = i304; break; }
+        }
+        return p.substring(0, cut304).trim().replace("*", "");
+    }
+
+    /** mod.split("\\.")[0] without the regex/array (304):
+     *  per import statement / dynamic import. (A mod of
+     *  exactly "." used to throw on the empty split array;
+     *  it now binds "" instead of crashing analyze.) */
+    private static String firstSegment304(String mod) {
+        int dot304 = mod.indexOf('.');
+        return dot304 < 0 ? mod : mod.substring(0, dot304);
+    }
+
+    /** s.trim().startsWith(prefix) without the copy (302). */
+    private static boolean trimmedStartsWith302(String s,
+                                                String prefix) {
+        int lead302 = 0;
+        while (lead302 < s.length() && s.charAt(lead302) <= ' ') {
+            lead302++;
+        }
+        return s.startsWith(prefix, lead302);
+    }
+
+    /** Line head (after chars <= ' ') is kw + regex
+     *  whitespace (306 hot-path batch 9): collectBindings
+     *  ran seven anchored/scanning regexes with fresh
+     *  Matchers on every line of the file. DEF_SCOPE_P /
+     *  GLOBAL_P / NESTED_DEF_P all require their keyword
+     *  plus \\s+ at the head, ASSIGN_P/AUG_P require '=',
+     *  FOR_P requires "for", WALRUS_P ":=", LAMBDA_P
+     *  "lambda" -- a line failing a gate cannot match
+     *  that pattern, so skipping it is outcome-identical.
+     *  Skipping chars <= ' ' (a superset of regex \\s)
+     *  only ever lets the regex run in extra cases. */
+    private static boolean kwHead306(String line, String kw) {
+        int lead306 = 0;
+        while (lead306 < line.length()
+                && line.charAt(lead306) <= ' ') {
+            lead306++;
+        }
+        int after306 = lead306 + kw.length();
+        if (after306 >= line.length()
+                || !line.startsWith(kw, lead306)) {
+            return false;
+        }
+        char c306 = line.charAt(after306);
+        return c306 == ' ' || c306 == '\t' || c306 == '\n'
+                || c306 == '\u000B' || c306 == '\f'
+                || c306 == '\r';
+    }
+
+    /** IDENT_FULL_P.matcher(name).matches() with an ASCII
+     *  fast path (306): collectBindings tested every
+     *  parameter / assignment target / lambda parameter
+     *  this way. Within ASCII, \\p{L} is [A-Za-z], \\p{Nd}
+     *  is [0-9] and \\p{Mn}/\\p{Mc}/\\p{Pc} contribute
+     *  only '_' (already listed), so the manual scan is
+     *  exact for ASCII names; any non-ASCII char falls
+     *  back to the regex. */
+    private static boolean identFull306(String name) {
+        int n306 = name.length();
+        if (n306 == 0) return false;
+        for (int i306 = 0; i306 < n306; i306++) {
+            char c306 = name.charAt(i306);
+            if (c306 > 127) {
+                return IDENT_FULL_P.matcher(name).matches();
+            }
+            boolean ok306 = c306 == '_'
+                    || (c306 >= 'A' && c306 <= 'Z')
+                    || (c306 >= 'a' && c306 <= 'z')
+                    || (i306 > 0 && c306 >= '0' && c306 <= '9');
+            if (!ok306) return false;
+        }
+        return true;
+    }
+
     /**
      * Bindings with visibility ranges. Module-level bindings are
      * visible everywhere; def/class bodies get a range by indentation;
@@ -672,15 +981,20 @@ public class ImportAnalysisActivity extends Activity {
         List<Binding> out = new ArrayList<>();
         // Scope ranges: [startLine, endLine, indent, isClass]
         List<int[]> scopes = new ArrayList<>();
-        Pattern defP = Pattern.compile(
-                "^(\\s*)(?:async\\s+)?(def|class)\\s+(" + IDENT + ")\\s*(\\(|:)");
+        Pattern defP = DEF_SCOPE_P;
+        Matcher defM306 = defP.matcher("");
         for (int i = 0; i < lines.length; i++) {
-            Matcher m = defP.matcher(lines[i]);
+            if (!kwHead306(lines[i], "def")
+                    && !kwHead306(lines[i], "class")
+                    && !kwHead306(lines[i], "async")) {
+                continue;
+            }
+            Matcher m = defM306.reset(lines[i]);
             if (!m.find()) continue;
             int ind = indent[i];
             int end = lines.length - 1;
             for (int j = i + 1; j < lines.length; j++) {
-                if (lines[j].trim().isEmpty()) continue;
+                if (isBlank302(lines[j])) continue;
                 if (indent[j] <= ind) { end = j - 1; break; }
             }
             boolean isClass = "class".equals(m.group(2));
@@ -698,9 +1012,8 @@ public class ImportAnalysisActivity extends Activity {
             if (!isClass) {
                 String params = paramList(lines, i);
                 for (String p : params.split(",")) {
-                    String name = p.trim().split("[:=]")[0].trim()
-                            .replace("*", "");
-                    if (name.matches(IDENT)) {
+                    String name = paramName304(p);
+                    if (identFull306(name)) {
                         Binding pb = new Binding();
                         pb.name = name;
                         pb.fromLine = i;
@@ -711,16 +1024,22 @@ public class ImportAnalysisActivity extends Activity {
             }
         }
 
-        Pattern assignP = Pattern.compile(
-                "^\\s*(" + IDENT + "(?:\\s*,\\s*" + IDENT + ")*)\\s*"
-                        + "(?::[^=]+)?=(?!=)");
-        Pattern augP = Pattern.compile("^\\s*(" + IDENT + ")\\s*[+\\-*/%@&|^]=(?!=)");
-        Pattern forP = Pattern.compile(
-                "\\bfor\\s+(" + IDENT + "(?:\\s*,\\s*" + IDENT + ")*)\\s+in\\b");
-        Pattern withP = Pattern.compile("\\bas\\s+(" + IDENT + ")");
-        Pattern walrusP = Pattern.compile("\\(\\s*(" + IDENT + ")\\s*:=");
-        Pattern lambdaP = Pattern.compile("\\blambda\\s+([^:]*):");
-        Pattern globalP = Pattern.compile("^\\s*(?:global|nonlocal)\\s+(.+)$");
+        Pattern assignP = ASSIGN_P;
+        Pattern augP = AUG_P;
+        Pattern forP = FOR_P;
+        Pattern withP = WITH_P;
+        Pattern walrusP = WALRUS_P;
+        Pattern lambdaP = LAMBDA_P;
+        Pattern globalP = GLOBAL_P;
+        // Matchers reused via reset() (306), groups read
+        // before the next reset of the same matcher.
+        Matcher globalM306 = globalP.matcher("");
+        Matcher assignM306 = assignP.matcher("");
+        Matcher augM306 = augP.matcher("");
+        Matcher forM306 = forP.matcher("");
+        Matcher withM306 = withP.matcher("");
+        Matcher walrusM306 = walrusP.matcher("");
+        Matcher lambdaM306 = lambdaP.matcher("");
 
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
@@ -731,11 +1050,14 @@ public class ImportAnalysisActivity extends Activity {
             boolean classScope = !moduleLevel && scope[3] == 1;
             int ownerIndent = moduleLevel ? -1 : scope[2];
 
-            Matcher g = globalP.matcher(line);
-            if (g.find() && !moduleLevel) {
+            Matcher g = globalM306.reset(line);
+            if (!moduleLevel
+                    && (kwHead306(line, "global")
+                            || kwHead306(line, "nonlocal"))
+                    && g.find()) {
                 for (String n : g.group(1).split(",")) {
                     String name = n.trim();
-                    if (name.matches(IDENT)) {
+                    if (identFull306(name)) {
                         Binding b = new Binding();
                         b.name = name;
                         b.fromLine = from;
@@ -746,25 +1068,31 @@ public class ImportAnalysisActivity extends Activity {
                 continue;
             }
             List<String> names = new ArrayList<>();
-            Matcher m = assignP.matcher(line);
-            if (m.find()) {
+            boolean hasEq306 = line.indexOf('=') >= 0;
+            Matcher m = assignM306.reset(line);
+            if (hasEq306 && m.find()) {
                 for (String n : m.group(1).split(",")) names.add(n.trim());
             }
-            m = augP.matcher(line);
-            if (m.find()) names.add(m.group(1));
-            m = forP.matcher(line);
-            while (m.find()) {
-                for (String n : m.group(1).split(",")) names.add(n.trim());
+            m = augM306.reset(line);
+            if (hasEq306 && m.find()) names.add(m.group(1));
+            m = forM306.reset(line);
+            if (line.contains("for")) {
+                while (m.find()) {
+                    for (String n : m.group(1).split(",")) names.add(n.trim());
+                }
             }
-            if (line.trim().startsWith("with ") || line.contains(" with ")
-                    || line.trim().startsWith("except")) {
-                m = withP.matcher(line);
+            if (trimmedStartsWith302(line, "with ")
+                    || line.contains(" with ")
+                    || trimmedStartsWith302(line, "except")) {
+                m = withM306.reset(line);
                 while (m.find()) names.add(m.group(1));
             }
-            m = walrusP.matcher(line);
-            while (m.find()) names.add(m.group(1));
+            m = walrusM306.reset(line);
+            if (line.contains(":=")) {
+                while (m.find()) names.add(m.group(1));
+            }
             for (String name : names) {
-                if (!name.matches(IDENT) || KEYWORDS.contains(name)) continue;
+                if (!identFull306(name) || KEYWORDS.contains(name)) continue;
                 Binding b = new Binding();
                 b.name = name;
                 b.fromLine = from;
@@ -775,12 +1103,12 @@ public class ImportAnalysisActivity extends Activity {
             }
             // Lambda params bind on that line only (approximation:
             // the lambda body cannot span a dedent).
-            m = lambdaP.matcher(line);
-            while (m.find()) {
+            m = lambdaM306.reset(line);
+            boolean hasLambda306 = line.contains("lambda");
+            while (hasLambda306 && m.find()) {
                 for (String p : m.group(1).split(",")) {
-                    String name = p.trim().split("[:=]")[0].trim()
-                            .replace("*", "");
-                    if (name.matches(IDENT)) {
+                    String name = paramName304(p);
+                    if (identFull306(name)) {
                         Binding b = new Binding();
                         b.name = name;
                         b.fromLine = i;
@@ -793,10 +1121,11 @@ public class ImportAnalysisActivity extends Activity {
         return out;
     }
 
-    private boolean isBound(List<Binding> bindings, String name, int lineIdx,
-                            int[] indent) {
+    private boolean isBound(Map<String, List<Binding>> bindingsByName,
+                            String name, int lineIdx, int[] indent) {
+        List<Binding> bindings = bindingsByName.get(name);
+        if (bindings == null) return false;
         for (Binding b : bindings) {
-            if (!b.name.equals(name)) continue;
             if (lineIdx < b.fromLine || lineIdx > b.toLine) continue;
             if (b.classScope && indent[lineIdx] > b.ownerIndent) {
                 // Inside a nested def/class of that class body: class
@@ -814,20 +1143,45 @@ public class ImportAnalysisActivity extends Activity {
     }
 
     private boolean insideNestedDef(int lineIdx, Binding b) {
-        String[] lines = mask(code).split("\n", -1);
-        Pattern defP = Pattern.compile("^\\s*(?:async\\s+)?(?:def|class)\\s+");
+        // Cached masked lines/indent from analyze() (300
+        // batch 3): this used to re-mask and re-split the
+        // whole file, and recompile its pattern, on every
+        // call -- once per class-scope binding candidate.
+        String[] lines = maskedLines300;
+        if (lines == null) lines = mask(code).split("\n", -1);
+        Matcher nestedM306 = NESTED_DEF_P.matcher("");
         for (int i = b.fromLine + 1; i < lineIdx && i < lines.length; i++) {
-            if (!defP.matcher(lines[i]).find()) continue;
-            int ind = indentOf(lines[i]);
+            if (!kwHead306(lines[i], "def")
+                    && !kwHead306(lines[i], "class")
+                    && !kwHead306(lines[i], "async")) {
+                continue;
+            }
+            if (!nestedM306.reset(lines[i]).find()) continue;
+            int ind = lineIndent300 != null && i < lineIndent300.length
+                    ? lineIndent300[i] : indentOf(lines[i]);
             if (ind <= b.ownerIndent) continue;
             int end = lines.length - 1;
             for (int j = i + 1; j < lines.length; j++) {
-                if (lines[j].trim().isEmpty()) continue;
-                if (indentOf(lines[j]) <= ind) { end = j - 1; break; }
+                if (isBlank302(lines[j])) continue;
+                int indJ = lineIndent300 != null
+                        && j < lineIndent300.length
+                        ? lineIndent300[j] : indentOf(lines[j]);
+                if (indJ <= ind) { end = j - 1; break; }
             }
             if (lineIdx <= end) return true;
         }
         return false;
+    }
+
+    /** line.substring(0, end).trim().endsWith(suffix) without
+     *  the allocation (trim strips chars <= ' '). */
+    private static boolean endsWithTrimmed300(String line, int end,
+                                              String suffix) {
+        int e = end;
+        while (e > 0 && line.charAt(e - 1) <= ' ') e--;
+        return e >= suffix.length()
+                && line.regionMatches(e - suffix.length(),
+                        suffix, 0, suffix.length());
     }
 
     private int[] innermostScope(List<int[]> scopes, int lineIdx) {
@@ -874,21 +1228,35 @@ public class ImportAnalysisActivity extends Activity {
         File dir = new File(projectDir);
         File[] files = dir.listFiles();
         if (files == null) return out;
-        Pattern top = Pattern.compile(
-                "^(?:async\\s+)?(?:def|class)\\s+(" + IDENT + ")"
-                        + "|^(" + IDENT + ")\\s*(?::[^=]+)?=(?!=)");
+        Pattern top = TOP_SYMBOL_P;
+        Matcher topM306 = top.matcher("");
         int scanned = 0;
         for (File f : files) {
             if (!f.isFile() || !f.getName().endsWith(".py")) continue;
             if (f.length() > 2L * 1024 * 1024) continue;
             if (++scanned > 200) break;
             String mod = f.getName().substring(0, f.getName().length() - 3);
-            if (!mod.matches(IDENT)) continue;
+            if (!identFull306(mod)) continue;
             try {
                 String text = Io.read(f);
                 if (text == null) continue;
                 for (String line : mask(text).split("\n", -1)) {
-                    Matcher m = top.matcher(line);
+                    // First-char gate (306): TOP_SYMBOL_P is
+                    // anchored at column 0 on an identifier
+                    // (def/class/async/assignment target), so
+                    // indented lines -- most of a sibling
+                    // module, up to 200 files -- cannot match
+                    // and skip the regex entirely. A high
+                    // surrogate passes through to the regex
+                    // (supplementary-plane letter start).
+                    if (line.isEmpty()) continue;
+                    char head306 = line.charAt(0);
+                    if (head306 != '_'
+                            && !Character.isLetter(head306)
+                            && !Character.isHighSurrogate(head306)) {
+                        continue;
+                    }
+                    Matcher m = topM306.reset(line);
                     if (m.find()) {
                         String name = m.group(1) != null ? m.group(1) : m.group(2);
                         List<String> mods = out.get(name);
@@ -913,10 +1281,10 @@ public class ImportAnalysisActivity extends Activity {
         for (File f : files) {
             if (f.isFile() && f.getName().endsWith(".py")) {
                 String mod = f.getName().substring(0, f.getName().length() - 3);
-                if (mod.matches(IDENT)) out.add(mod);
+                if (identFull306(mod)) out.add(mod);
             } else if (f.isDirectory()
                     && new File(f, "__init__.py").isFile()
-                    && f.getName().matches(IDENT)) {
+                    && identFull306(f.getName())) {
                 out.add(f.getName());
             }
         }
@@ -1032,7 +1400,16 @@ public class ImportAnalysisActivity extends Activity {
                 if (c == '(' || c == '[' || c == '{') depth++;
                 else if (c == ')' || c == ']' || c == '}') depth--;
             }
-            boolean cont = depth > 0 || line.trim().endsWith("\\");
+            // trim().endsWith("\\") by backward scan (302):
+            // logicalStatements copied every line for this.
+            boolean cont = depth > 0;
+            if (!cont) {
+                int e302 = line.length();
+                while (e302 > 0 && line.charAt(e302 - 1) <= ' ') {
+                    e302--;
+                }
+                cont = e302 > 0 && line.charAt(e302 - 1) == '\\';
+            }
             if (!cont) {
                 out.add(new int[]{start, i});
                 start = i + 1;
@@ -1044,10 +1421,21 @@ public class ImportAnalysisActivity extends Activity {
     }
 
     private String joinLines(String[] lines, int from, int to) {
+        // Manual trailing-backslash strip (300 batch 3):
+        // replaceAll recompiled its regex for every line of
+        // every statement. The regex removed exactly one
+        // trailing backslash; so does this. Single-line
+        // statements (the common case) skip the builder.
+        if (from == to && from < lines.length) {
+            String t = lines[from].trim();
+            return t.endsWith("\\") ? t.substring(0, t.length() - 1) : t;
+        }
         StringBuilder sb = new StringBuilder();
         for (int i = from; i <= to && i < lines.length; i++) {
             if (sb.length() > 0) sb.append(' ');
-            sb.append(lines[i].trim().replaceAll("\\\\$", ""));
+            String t = lines[i].trim();
+            sb.append(t.endsWith("\\")
+                    ? t.substring(0, t.length() - 1) : t);
         }
         return sb.toString();
     }
@@ -1093,15 +1481,26 @@ public class ImportAnalysisActivity extends Activity {
         if (k + 1 < line.length() && line.charAt(k + 1) == '=') return false;
         // name= at bracket depth > 0 is a keyword argument; at depth 0
         // it is an assignment target (a binding, not a reference).
-        int depth = 0;
-        for (int i = 0; i <= idx; i++) {
-            String l = lines[i];
-            int limit = i == idx ? end : l.length();
-            for (int j = 0; j < limit; j++) {
-                char c = l.charAt(j);
-                if (c == '(' || c == '[' || c == '{') depth++;
-                else if (c == ')' || c == ']' || c == '}') depth--;
+        // Depth before this line is precomputed in analyze()
+        // (300 batch 3); only this line up to the identifier
+        // end is scanned here. Same total as the old rescan
+        // of every preceding line per identifier.
+        int depth = lineDepth300 != null && idx < lineDepth300.length
+                ? lineDepth300[idx] : 0;
+        if (lineDepth300 == null || idx >= lineDepth300.length) {
+            for (int i = 0; i < idx; i++) {
+                String l = lines[i];
+                for (int j = 0; j < l.length(); j++) {
+                    char c = l.charAt(j);
+                    if (c == '(' || c == '[' || c == '{') depth++;
+                    else if (c == ')' || c == ']' || c == '}') depth--;
+                }
             }
+        }
+        for (int j = 0; j < end; j++) {
+            char c = line.charAt(j);
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') depth--;
         }
         return depth > 0;
     }

@@ -183,9 +183,7 @@ public class DirectoryActivity extends Activity {
                 if (!perm.isReadPermission()) continue;
                 if (perm.getUri().equals(uri)) return true;
                 // A tree grant also covers documents inside that tree.
-                String granted = perm.getUri().toString();
-                String target = uri.toString();
-                if (target.startsWith(granted)) return true;
+                if (treeCoversFile(perm.getUri(), uri)) return true;
             }
         } catch (Exception ignored) {}
         return false;
@@ -327,8 +325,19 @@ public class DirectoryActivity extends Activity {
                                     String highlight, String trailIds,
                                     String trailNames, String scrollKey,
                                     int scrollY) {
-        fmPrefs(c).edit()
-                .putString("fm_state_mode", external ? "external" : "internal")
+        SharedPreferences.Editor e = fmPrefs(c).edit();
+        putFmState(e, external, path, tree, doc, project,
+                highlight, trailIds, trailNames, scrollKey, scrollY);
+        e.apply();
+    }
+
+    private static void putFmState(SharedPreferences.Editor e,
+                                   boolean external, String path,
+                                   String tree, String doc,
+                                   String project, String highlight,
+                                   String trailIds, String trailNames,
+                                   String scrollKey, int scrollY) {
+        e.putString("fm_state_mode", external ? "external" : "internal")
                 .putString("fm_state_path", path != null ? path : "")
                 .putString("fm_state_tree", tree != null ? tree : "")
                 .putString("fm_state_doc", doc != null ? doc : "")
@@ -342,8 +351,24 @@ public class DirectoryActivity extends Activity {
                 .putString("fm_state_scroll_key",
                         scrollKey != null ? scrollKey : "")
                 .putInt("fm_state_scroll_y", Math.max(0, scrollY))
-                .putString("fm_last_path", path != null ? path : "")
-                .apply();
+                .putString("fm_last_path", path != null ? path : "");
+    }
+
+    /** State + selection in ONE edit (299 hot-path): syncState
+     *  runs on every navigation / selection tap / onPause and
+     *  the old pair of apply() calls each scheduled a
+     *  whole-file SharedPreferences write. Same keys/values. */
+    public static void writeFmStateAndSelection(
+            Context c, boolean external, String path, String tree,
+            String doc, String project, String highlight,
+            String trailIds, String trailNames, String scrollKey,
+            int scrollY, boolean selectMode,
+            java.util.Collection<String> selectedKeys) {
+        SharedPreferences.Editor e = fmPrefs(c).edit();
+        putFmState(e, external, path, tree, doc, project,
+                highlight, trailIds, trailNames, scrollKey, scrollY);
+        putFmSelection(e, selectMode, selectedKeys);
+        e.apply();
     }
 
     /** Multi-select state shared drawer <-> full-screen: mode +
@@ -352,6 +377,14 @@ public class DirectoryActivity extends Activity {
      *  expanding or shrinking never drops the selection. */
     public static void writeFmSelection(Context c, boolean mode,
                                         java.util.Collection<String> keys) {
+        SharedPreferences.Editor e = fmPrefs(c).edit();
+        putFmSelection(e, mode, keys);
+        e.apply();
+    }
+
+    private static void putFmSelection(SharedPreferences.Editor e,
+                                       boolean mode,
+                                       java.util.Collection<String> keys) {
         StringBuilder sb = new StringBuilder();
         if (mode && keys != null) {
             for (String k : keys) {
@@ -360,10 +393,8 @@ public class DirectoryActivity extends Activity {
                 sb.append(k.replace("\n", " "));
             }
         }
-        fmPrefs(c).edit()
-                .putBoolean("fm_state_select_mode", mode && sb.length() > 0)
-                .putString("fm_state_selected", sb.toString())
-                .apply();
+        e.putBoolean("fm_state_select_mode", mode && sb.length() > 0)
+                .putString("fm_state_selected", sb.toString());
     }
 
     public static String joinTrail(List<String> parts) {
@@ -492,18 +523,50 @@ public class DirectoryActivity extends Activity {
 
     // ---------- Zip / unzip (real files, shared by both managers) ----------
 
+    // Suffix test without lowercasing the whole name (306
+    // hot-path8): fmRow/loadThumb run per directory row and
+    // each used to copy the full filename to test a 3-5 char
+    // extension. When the trailing suffix-length chars are
+    // ASCII, regionMatches(ignoreCase) against the lowercase
+    // ASCII suffix is exactly toLowerCase(ROOT).endsWith --
+    // ASCII lowercases 1:1 and nothing before the suffix can
+    // change those final chars. Any non-ASCII in the tail
+    // (or a name shorter than the suffix, where a lowercase
+    // expansion could theoretically lengthen it) keeps the
+    // old whole-string path.
+    private static boolean endsWithLowerH8(String name,
+            String suffix) {
+        int n = name.length(), m = suffix.length();
+        if (n >= m) {
+            boolean asciiTail = true;
+            for (int i = n - m; i < n; i++) {
+                if (name.charAt(i) > 127) {
+                    asciiTail = false;
+                    break;
+                }
+            }
+            if (asciiTail) {
+                return name.regionMatches(true, n - m,
+                        suffix, 0, m);
+            }
+        }
+        return name.toLowerCase(Locale.ROOT).endsWith(suffix);
+    }
+
     public static boolean isArchiveName(String name) {
         if (name == null) return false;
-        String n = name.toLowerCase(Locale.ROOT);
-        return n.endsWith(".zip") || n.endsWith(".rar")
-                || n.endsWith(".7z") || n.endsWith(".tar")
-                || n.endsWith(".gz") || n.endsWith(".tgz")
-                || n.endsWith(".bz2") || n.endsWith(".xz");
+        return endsWithLowerH8(name, ".zip")
+                || endsWithLowerH8(name, ".rar")
+                || endsWithLowerH8(name, ".7z")
+                || endsWithLowerH8(name, ".tar")
+                || endsWithLowerH8(name, ".gz")
+                || endsWithLowerH8(name, ".tgz")
+                || endsWithLowerH8(name, ".bz2")
+                || endsWithLowerH8(name, ".xz");
     }
 
     public static boolean isZipName(String name) {
-        return name != null
-                && name.toLowerCase(Locale.ROOT).endsWith(".zip");
+        return name != null && endsWithLowerH8(name, ".zip");
     }
 
     public static String zipBaseName(String name) {
@@ -657,18 +720,32 @@ public class DirectoryActivity extends Activity {
     }
 
     public static String mimeForName(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        if (n.endsWith(".py") || n.endsWith(".pyw")) return "text/x-python";
-        if (n.endsWith(".zip")) return "application/zip";
-        if (n.endsWith(".json")) return "application/json";
-        if (n.endsWith(".md") || n.endsWith(".txt") || n.endsWith(".toml")
-                || n.endsWith(".cfg") || n.endsWith(".ini")
-                || n.endsWith(".csv") || n.endsWith(".html")
-                || n.endsWith(".css") || n.endsWith(".js")) {
+        if (endsWithLowerH8(name, ".py")
+                || endsWithLowerH8(name, ".pyw")) {
+            return "text/x-python";
+        }
+        if (endsWithLowerH8(name, ".zip")) {
+            return "application/zip";
+        }
+        if (endsWithLowerH8(name, ".json")) {
+            return "application/json";
+        }
+        if (endsWithLowerH8(name, ".md")
+                || endsWithLowerH8(name, ".txt")
+                || endsWithLowerH8(name, ".toml")
+                || endsWithLowerH8(name, ".cfg")
+                || endsWithLowerH8(name, ".ini")
+                || endsWithLowerH8(name, ".csv")
+                || endsWithLowerH8(name, ".html")
+                || endsWithLowerH8(name, ".css")
+                || endsWithLowerH8(name, ".js")) {
             return "text/plain";
         }
-        if (n.endsWith(".png")) return "image/png";
-        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (endsWithLowerH8(name, ".png")) return "image/png";
+        if (endsWithLowerH8(name, ".jpg")
+                || endsWithLowerH8(name, ".jpeg")) {
+            return "image/jpeg";
+        }
         return "application/octet-stream";
     }
 
@@ -890,6 +967,26 @@ public class DirectoryActivity extends Activity {
                 onClick, onLongClick, null);
     }
 
+    /** Long-click variant that hands the row itself to the
+     *  handler, so bookmark menus anchor to the long-pressed
+     *  row instead of opening as a bottom sheet (landscape19:
+     *  every bookmark row passed a null anchor). */
+    public static View fmRowAnchored(Context c, String name,
+                             String sub, boolean dir,
+                             boolean highlighted, Boolean selected,
+                             Runnable onClick,
+                             java.util.function.Consumer<View>
+                                     onLongClickView) {
+        View[] selfL19 = new View[1];
+        View rowL19 = fmRow(c, name, sub, dir, highlighted,
+                selected, onClick,
+                onLongClickView == null ? null
+                        : () -> onLongClickView.accept(selfL19[0]),
+                null);
+        selfL19[0] = rowL19;
+        return rowL19;
+    }
+
     public static View fmRow(Context c, String name, String sub, boolean dir,
                              boolean highlighted, Boolean selected,
                              Runnable onClick, Runnable onLongClick,
@@ -915,30 +1012,51 @@ public class DirectoryActivity extends Activity {
             row.addView(box, Ui.lp(Ui.dp(c, 32), Ui.dp(c, 32)));
         }
         ImageView icon = new ImageView(c);
-        String lower = name.toLowerCase(Locale.ROOT);
-        icon.setImageResource(dir ? R.drawable.ic_folder
-                : lower.endsWith(".py") || lower.endsWith(".pyw")
-                        || lower.endsWith(".java") || lower.endsWith(".js")
-                        || lower.endsWith(".json") || lower.endsWith(".html")
-                        || lower.endsWith(".css") || lower.endsWith(".xml")
-                        || lower.endsWith(".sh")
-                ? R.drawable.ic_code
-                : lower.endsWith(".png") || lower.endsWith(".jpg")
-                        || lower.endsWith(".jpeg") || lower.endsWith(".gif")
-                        || lower.endsWith(".webp") || lower.endsWith(".bmp")
-                        || lower.endsWith(".svg")
-                ? R.drawable.ic_image
-                : lower.endsWith(".md") || lower.endsWith(".txt")
-                        || lower.endsWith(".log")
-                ? R.drawable.ic_text
-                : lower.endsWith(".pdf") || lower.endsWith(".epub")
-                ? R.drawable.ic_book
-                : lower.endsWith(".mp4") || lower.endsWith(".mkv")
-                        || lower.endsWith(".mov") || lower.endsWith(".webm")
-                        || lower.endsWith(".avi") || lower.endsWith(".3gp")
-                ? R.drawable.ic_image
-                : isArchiveName(name) ? R.drawable.ic_archive
-                : R.drawable.ic_file);
+        // Extension once (298 hot-path): every row build
+        // lowercased the whole name and ran ~25 endsWith
+        // scans (isArchiveName lowercased it again). The
+        // suffix after the last dot decides the same icon:
+        // endsWith(".py") is exactly ext == "py", and the
+        // archive set folds into the same switch.
+        // Directories never read the extension (306
+        // hot-path8): substring+lowercase ran for folder
+        // rows too, the majority in many listings.
+        int dot298 = dir ? -1 : name.lastIndexOf('.');
+        String ext298 = dot298 >= 0
+                ? name.substring(dot298 + 1)
+                        .toLowerCase(Locale.ROOT) : "";
+        int iconRes298;
+        if (dir) {
+            iconRes298 = R.drawable.ic_folder;
+        } else {
+            switch (ext298) {
+                case "py": case "pyw": case "java": case "js":
+                case "json": case "html": case "css": case "xml":
+                case "sh":
+                    iconRes298 = R.drawable.ic_code;
+                    break;
+                case "png": case "jpg": case "jpeg": case "gif":
+                case "webp": case "bmp": case "svg":
+                case "mp4": case "mkv": case "mov": case "webm":
+                case "avi": case "3gp":
+                    iconRes298 = R.drawable.ic_image;
+                    break;
+                case "md": case "txt": case "log":
+                    iconRes298 = R.drawable.ic_text;
+                    break;
+                case "pdf": case "epub":
+                    iconRes298 = R.drawable.ic_book;
+                    break;
+                case "zip": case "rar": case "7z": case "tar":
+                case "gz": case "tgz": case "bz2": case "xz":
+                    iconRes298 = R.drawable.ic_archive;
+                    break;
+                default:
+                    iconRes298 = R.drawable.ic_file;
+                    break;
+            }
+        }
+        icon.setImageResource(iconRes298);
         icon.setColorFilter(dir || highlighted ? Ui.BLUE_DARK : Ui.MUTED);
         int pad = Ui.dp(c, 6);
         icon.setPadding(pad, pad, pad, pad);
@@ -952,10 +1070,15 @@ public class DirectoryActivity extends Activity {
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setContentDescription(name);
         texts.addView(label);
+        final TextView[] metaL21 = new TextView[1];
         if (sub != null && !sub.isEmpty()) {
             TextView meta = Ui.text(c, sub, 11, Ui.MUTED, false);
+            metaL21[0] = meta;
             meta.setSingleLine(true);
             meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            // Landscape19: the path/size meta ellipsized in
+            // narrow panes with the full text nowhere.
+            meta.setContentDescription(sub);
             texts.addView(meta);
         }
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -967,6 +1090,8 @@ public class DirectoryActivity extends Activity {
             chev.setPadding(cp, cp, cp, cp);
             row.addView(chev, Ui.lp(Ui.dp(c, 24), Ui.dp(c, 24)));
         }
+        row.setContentDescription(sub == null || sub.isEmpty()
+                ? name : name + "，" + sub);
         Ui.pressable(row);
         if (onClick != null) row.setOnClickListener(v -> onClick.run());
         if (onLongClick != null) {
@@ -974,6 +1099,22 @@ public class DirectoryActivity extends Activity {
                 v.performHapticFeedback(
                         android.view.HapticFeedbackConstants.LONG_PRESS);
                 onLongClick.run();
+                return true;
+            });
+        } else {
+            // Landscape21: rows without a long-press action
+            // (授权 / ..) ellipsized name/meta with the full
+            // text nowhere; long-press reads it when cut.
+            row.setOnLongClickListener(v -> {
+                boolean cutL21 = Ui.isTruncated(label)
+                        || (metaL21[0] != null
+                                && Ui.isTruncated(metaL21[0]));
+                if (!cutL21) return false;
+                Activity actL21 = Ui.activityOf(c);
+                if (actL21 == null || actL21.isFinishing()
+                        || actL21.isDestroyed()) return false;
+                Ui.showInfoDialog(actL21, name,
+                        sub == null ? "" : sub);
                 return true;
             });
         }
@@ -992,24 +1133,55 @@ public class DirectoryActivity extends Activity {
                     new java.util.HashSet<>());
     private static final java.util.concurrent.ExecutorService THUMB_POOL =
             java.util.concurrent.Executors.newFixedThreadPool(2);
+    // In-flight decodes by cache key (294 hot-path): a list
+    // rebuild (search keystroke, rotation, multi-select
+    // toggle) before the first decode landed queued a
+    // duplicate decode+scale of the same image/video for
+    // every rebuild, all competing for the 2 pool threads
+    // while the visible rows waited. Later rows for the
+    // same key now just register as waiters and share the
+    // one decode; weak refs so dead rows don't leak.
+    private static final java.util.Map<String,
+            java.util.List<java.lang.ref.WeakReference<ImageView>>>
+            THUMB_WAITING = new java.util.HashMap<>();
 
     private static boolean isThumbName(String n) {
-        return n.endsWith(".png") || n.endsWith(".jpg")
-                || n.endsWith(".jpeg") || n.endsWith(".gif")
-                || n.endsWith(".webp") || n.endsWith(".bmp")
-                || n.endsWith(".mp4") || n.endsWith(".mkv")
-                || n.endsWith(".mov") || n.endsWith(".webm")
-                || n.endsWith(".avi") || n.endsWith(".3gp");
+        return endsWithLowerH8(n, ".png")
+                || endsWithLowerH8(n, ".jpg")
+                || endsWithLowerH8(n, ".jpeg")
+                || endsWithLowerH8(n, ".gif")
+                || endsWithLowerH8(n, ".webp")
+                || endsWithLowerH8(n, ".bmp")
+                || endsWithLowerH8(n, ".mp4")
+                || endsWithLowerH8(n, ".mkv")
+                || endsWithLowerH8(n, ".mov")
+                || endsWithLowerH8(n, ".webm")
+                || endsWithLowerH8(n, ".avi")
+                || endsWithLowerH8(n, ".3gp");
     }
 
     private static void loadThumb(ImageView icon, File f) {
+        // Every internal row passes its File here (306
+        // hot-path8); only image/video names may pay for
+        // the lowercase copy the decode branch reads.
+        if (!isThumbName(f.getName())) return;
         String lower = f.getName().toLowerCase(Locale.ROOT);
-        if (!isThumbName(lower)) return;
         String key = f.getAbsolutePath() + "@" + f.lastModified();
         icon.setTag(R.id.fm_highlighted, key);
         android.graphics.Bitmap hit = THUMB_CACHE.get(key);
         if (hit != null) { applyThumb(icon, hit); return; }
         if (THUMB_BAD.contains(key)) return;
+        synchronized (THUMB_WAITING) {
+            java.util.List<java.lang.ref.WeakReference<ImageView>>
+                    waiters = THUMB_WAITING.get(key);
+            if (waiters != null) {
+                waiters.add(new java.lang.ref.WeakReference<>(icon));
+                return;
+            }
+            waiters = new java.util.ArrayList<>();
+            waiters.add(new java.lang.ref.WeakReference<>(icon));
+            THUMB_WAITING.put(key, waiters);
+        }
         THUMB_POOL.execute(() -> {
             android.graphics.Bitmap bmp = null;
             try {
@@ -1022,9 +1194,41 @@ public class DirectoryActivity extends Activity {
                             new android.media.MediaMetadataRetriever();
                     try {
                         mmr.setDataSource(f.getAbsolutePath());
-                        bmp = mmr.getFrameAtTime(0,
-                                android.media.MediaMetadataRetriever
-                                        .OPTION_CLOSEST_SYNC);
+                        // Scaled frame (294 hot-path): a 4K
+                        // video's full-size first frame is a
+                        // ~33MB allocation plus a full-size
+                        // scale, for a 34dp row icon. Ask the
+                        // retriever for ~160px directly,
+                        // aspect preserved from the metadata
+                        // (exact-size scaling would squeeze
+                        // the frame before CENTER_CROP).
+                        if (android.os.Build.VERSION.SDK_INT >= 27) {
+                            int vw = 0, vh = 0;
+                            try {
+                                vw = Integer.parseInt(mmr
+                                        .extractMetadata(android.media
+                                                .MediaMetadataRetriever
+                                                .METADATA_KEY_VIDEO_WIDTH));
+                                vh = Integer.parseInt(mmr
+                                        .extractMetadata(android.media
+                                                .MediaMetadataRetriever
+                                                .METADATA_KEY_VIDEO_HEIGHT));
+                            } catch (Exception ignored2) { }
+                            int tw = 160, th = 160;
+                            if (vw > 0 && vh > 0) {
+                                float sc = 160f / Math.max(vw, vh);
+                                tw = Math.max(1, (int) (vw * sc));
+                                th = Math.max(1, (int) (vh * sc));
+                            }
+                            bmp = mmr.getScaledFrameAtTime(0,
+                                    android.media.MediaMetadataRetriever
+                                            .OPTION_CLOSEST_SYNC,
+                                    tw, th);
+                        } else {
+                            bmp = mmr.getFrameAtTime(0,
+                                    android.media.MediaMetadataRetriever
+                                            .OPTION_CLOSEST_SYNC);
+                        }
                     } finally { mmr.release(); }
                 } else {
                     android.graphics.BitmapFactory.Options o =
@@ -1053,13 +1257,33 @@ public class DirectoryActivity extends Activity {
                             true);
                 }
             } catch (Throwable ignored) { bmp = null; }
-            if (bmp == null) { THUMB_BAD.add(key); return; }
+            java.util.List<java.lang.ref.WeakReference<ImageView>>
+                    waiters;
+            synchronized (THUMB_WAITING) {
+                waiters = THUMB_WAITING.remove(key);
+            }
+            if (bmp == null) {
+                // Cap the bad set: one entry per corrupted
+                // file version, forever, was unbounded growth
+                // in a long-lived process. Clearing only
+                // costs one re-decode attempt per bad file.
+                if (THUMB_BAD.size() >= 512) THUMB_BAD.clear();
+                THUMB_BAD.add(key);
+                return;
+            }
             THUMB_CACHE.put(key, bmp);
             final android.graphics.Bitmap done = bmp;
-            icon.post(() -> {
-                if (key.equals(icon.getTag(R.id.fm_highlighted)))
-                    applyThumb(icon, done);
-            });
+            if (waiters == null) return;
+            for (java.lang.ref.WeakReference<ImageView> ref
+                    : waiters) {
+                ImageView waiter = ref.get();
+                if (waiter == null) continue;
+                waiter.post(() -> {
+                    if (key.equals(waiter.getTag(
+                            R.id.fm_highlighted)))
+                        applyThumb(waiter, done);
+                });
+            }
         });
     }
 
@@ -1114,11 +1338,40 @@ public class DirectoryActivity extends Activity {
                 }
             };
 
+    // Last formatted minute per thread (295 hot-path):
+    // fmMeta runs per row in a directory scan and
+    // SimpleDateFormat.format(new Date(...)) allocates a
+    // Date plus calendar field computation per row. Rows
+    // from one project/install burst share a minute, so a
+    // one-entry cache hits the common run; a miss costs
+    // one long compare and formats exactly as before.
+    private static final ThreadLocal<long[]> FM_META_MINUTE =
+            new ThreadLocal<>();
+    private static final ThreadLocal<String> FM_META_TEXT =
+            new ThreadLocal<>();
+
+    private static String fmMetaDate(long modified) {
+        long minute = modified / 60000L;
+        long[] cached = FM_META_MINUTE.get();
+        if (cached != null && cached[0] == minute) {
+            return FM_META_TEXT.get();
+        }
+        String text = FM_META_FORMAT.get()
+                .format(new Date(modified));
+        if (cached == null) {
+            cached = new long[1];
+            FM_META_MINUTE.set(cached);
+        }
+        cached[0] = minute;
+        FM_META_TEXT.set(text);
+        return text;
+    }
+
     public static String fmMeta(long modified, boolean dir, long size,
                                 int childCount) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(32);
         if (modified > 0) {
-            sb.append(FM_META_FORMAT.get().format(new Date(modified)));
+            sb.append(fmMetaDate(modified));
         }
         if (sb.length() > 0) sb.append(" · ");
         if (dir) {
@@ -1148,7 +1401,13 @@ public class DirectoryActivity extends Activity {
     private final List<String> trailIds = new ArrayList<>();
     private final List<String> trailNames = new ArrayList<>();
     private String query = "";
-    private Runnable searchTask;
+    private String pendingSearchQuery = "";
+    private final Runnable searchTask = () -> {
+        if (!pendingSearchQuery.equals(query)) {
+            query = pendingSearchQuery;
+            renderList();
+        }
+    };
     private final android.os.Handler searchHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean showBookmarks;
@@ -1176,6 +1435,15 @@ public class DirectoryActivity extends Activity {
     private List<Doc> clipDocs;
     private boolean clipDocsCut;
     private String clipDocsTree;
+
+    @Override
+    protected void onDestroy() {
+        // Cancel the pending search debounce: backing out
+        // within 150ms used to rebuild the list on a
+        // destroyed activity.
+        searchHandler.removeCallbacks(searchTask);
+        super.onDestroy();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -1313,36 +1581,53 @@ public class DirectoryActivity extends Activity {
     private void syncState() {
         // Callers saveScroll() before navigating; saving here would
         // stamp the old folder's scroll onto the new folder's key.
-        int y = scrollByDir.containsKey(dirKey())
-                ? scrollByDir.get(dirKey()) : 0;
-        writeFmSelection(this, selectMode, selected);
-        writeFmState(this, external,
-                external ? "" : dir.getAbsolutePath(),
-                external ? treeUriStr : "",
-                external ? currentDocId() : "",
+        // Key / trails / doc computed once (299 hot-path):
+        // dirKey() concatenated + currentDocId() ran ~6x and
+        // both trails were re-joined for the extras, on every
+        // navigation and every selection tap.
+        String key299 = dirKey();
+        Integer savedY299 = scrollByDir.get(key299);
+        int y = savedY299 != null ? savedY299 : 0;
+        String path299 = external ? "" : dir.getAbsolutePath();
+        String doc299 = external ? currentDocId() : "";
+        String ids299 = external ? joinTrail(trailIds) : "";
+        String names299 = external ? joinTrail(trailNames) : "";
+        writeFmStateAndSelection(this, external, path299,
+                external ? treeUriStr : "", doc299,
                 external ? projectName : "", highlight,
-                external ? joinTrail(trailIds) : "",
-                external ? joinTrail(trailNames) : "", dirKey(), y);
+                ids299, names299, key299, y,
+                selectMode, selected);
         if (!resultLocked) {
             Intent out = new Intent();
-            putStateExtras(out);
+            putStateExtras(out, key299, y, path299, doc299,
+                    ids299, names299);
             setResult(RESULT_OK, out);
         }
     }
 
     private void putStateExtras(Intent out) {
-        int y = scrollByDir.containsKey(dirKey())
-                ? scrollByDir.get(dirKey()) : 0;
+        String key299 = dirKey();
+        Integer savedY299 = scrollByDir.get(key299);
+        putStateExtras(out, key299,
+                savedY299 != null ? savedY299 : 0,
+                external ? "" : dir.getAbsolutePath(),
+                external ? currentDocId() : "",
+                external ? joinTrail(trailIds) : "",
+                external ? joinTrail(trailNames) : "");
+    }
+
+    private void putStateExtras(Intent out, String key299, int y,
+                                String path299, String doc299,
+                                String ids299, String names299) {
         out.putExtra("fm_mode", external ? "external" : "internal");
-        out.putExtra("fm_path", external ? "" : dir.getAbsolutePath());
+        out.putExtra("fm_path", path299);
         out.putExtra("fm_tree", external ? treeUriStr : "");
-        out.putExtra("fm_doc", external ? currentDocId() : "");
+        out.putExtra("fm_doc", doc299);
         out.putExtra("fm_project", external ? projectName : "");
         out.putExtra("fm_highlight", highlight);
-        out.putExtra("fm_trail_ids", external ? joinTrail(trailIds) : "");
-        out.putExtra("fm_trail_names",
-                external ? joinTrail(trailNames) : "");
-        out.putExtra("fm_scroll_key", dirKey());
+        out.putExtra("fm_trail_ids", ids299);
+        out.putExtra("fm_trail_names", names299);
+        out.putExtra("fm_scroll_key", key299);
         out.putExtra("fm_scroll_y", y);
         out.putExtra("fm_select_mode", selectMode && !selected.isEmpty());
         out.putStringArrayListExtra("fm_selected",
@@ -1353,6 +1638,10 @@ public class DirectoryActivity extends Activity {
     private void buildUi() {
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG); // same as status bar
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 840, 1040));
+        lastTwoColumn = Ui.twoColumn(this);
+        lastDirColumns294 = Ui.columnCount(this);
         LinearLayout bar = Ui.row(this);
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 8), Ui.dp(this, 2));
@@ -1362,6 +1651,10 @@ public class DirectoryActivity extends Activity {
         bar.addView(upBtn);
         titleView = Ui.text(this, "文件管理", 16, Ui.TEXT, true);
         titleView.setSingleLine(true);
+        // Landscape19: hard-clipped mid-glyph in a narrow
+        // pane beside the merged path row.
+        titleView.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
         bar.addView(titleView, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         ImageView menuBtn = Ui.iconBtn(this, R.drawable.ic_dots, "菜单");
@@ -1385,11 +1678,9 @@ public class DirectoryActivity extends Activity {
         pathView.setContentDescription("当前路径，点击输入路径跳转");
         pathView.setOnClickListener(v -> promptPathJump());
         pathView.setOnLongClickListener(v -> {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                    getSystemService(CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(
-                    android.content.ClipData.newPlainText("path", displayPath()));
-            Ui.notice(this, "已复制路径");
+            Ui.notice(this, Ui.copyToClipboard(
+                    this, "path", displayPath())
+                    ? "已复制路径" : "复制失败，剪贴板不可用");
             return true;
         });
         LinearLayout.LayoutParams pp = Ui.lp(
@@ -1399,6 +1690,61 @@ public class DirectoryActivity extends Activity {
         pp.setMarginEnd(Ui.dp(this, 12));
         pp.bottomMargin = Ui.dp(this, 8);
         root.addView(pathView, pp);
+        // Wide / phone-landscape (vc290 landscape audit): title
+        // bar + separate path row stacked ~104dp of chrome on a
+        // ~360dp-tall screen. At >=600dp the path rides in the
+        // title bar (still tap-to-jump / long-press copy) and
+        // the list gains a full row; narrow portrait keeps the
+        // stacked path. Re-evaluated on layout for in-place
+        // rotation / split-screen, like Outline's chrome.
+        final boolean[] pathMerged = {false};
+        root.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, orr, ob) -> {
+                    int wDp = (int) ((r - l) / getResources()
+                            .getDisplayMetrics().density);
+                    boolean want = wDp >= 600;
+                    int barPadV = Ui.dp(this,
+                            Ui.isCompactHeight(this) ? 0 : 4);
+                    if (bar.getPaddingTop() != barPadV) {
+                        bar.setPadding(Ui.dp(this, 4), barPadV,
+                                Ui.dp(this, 8),
+                                Ui.dp(this, Ui.isCompactHeight(this)
+                                        ? 0 : 2));
+                    }
+                    if (want == pathMerged[0]) return;
+                    // Reparent after this layout pass, not inside
+                    // it (remove/add mid-layout can drop the
+                    // in-flight measure of the list below).
+                    root.post(() -> {
+                        int wNow = (int) (root.getWidth() / getResources()
+                                .getDisplayMetrics().density);
+                        boolean wantNow = wNow >= 600;
+                        if (wantNow == pathMerged[0]) return;
+                        pathMerged[0] = wantNow;
+                        if (wantNow) {
+                            root.removeView(pathView);
+                            titleView.setLayoutParams(Ui.lp(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                            LinearLayout.LayoutParams mp = Ui.lp(0,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+                            mp.setMarginStart(Ui.dp(this, 12));
+                            mp.setMarginEnd(Ui.dp(this, 8));
+                            bar.addView(pathView, 2, mp);
+                        } else {
+                            bar.removeView(pathView);
+                            titleView.setLayoutParams(Ui.lp(0,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                            LinearLayout.LayoutParams sp = Ui.lp(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT);
+                            sp.setMarginStart(Ui.dp(this, 12));
+                            sp.setMarginEnd(Ui.dp(this, 12));
+                            sp.bottomMargin = Ui.dp(this, 8);
+                            root.addView(pathView, 1, sp);
+                        }
+                    });
+                });
         root.addView(Ui.divider(this));
         scrollView = new ScrollView(this);
         scrollView.setOnScrollChangeListener(
@@ -1421,31 +1767,58 @@ public class DirectoryActivity extends Activity {
     private void refresh() {
         titleView.setText(selectMode ? "已选 " + selected.size()
                 : showBookmarks ? "书签" : "文件管理");
+        // displayPath() built twice per refresh (299).
+        String shownPath299 = displayPath();
         pathView.setText(showBookmarks ? "书签 · 点按打开，长按菜单"
-                : displayPath());
-        pathView.setContentDescription("当前路径 " + displayPath()
+                : shownPath299);
+        pathView.setContentDescription("当前路径 " + shownPath299
                 + "，点击输入路径跳转");
         upBtn.setColorFilter(Ui.TEXT);
         // First entry always starts at the top; a scroll position
         // saved by an earlier session must not reopen the list
         // parked at the bottom. Within the session, returning to
         // a directory still restores its position.
-        desiredScroll = firstRefresh && !scrollToHighlight ? 0
-                : scrollByDir.containsKey(dirKey())
-                        ? scrollByDir.get(dirKey()) : 0;
+        if (firstRefresh && !scrollToHighlight) {
+            desiredScroll = 0;
+        } else {
+            Integer savedY299 = scrollByDir.get(dirKey());
+            desiredScroll = savedY299 != null ? savedY299 : 0;
+        }
         firstRefresh = false;
         renderList();
         rebuildFooter();
         syncState();
     }
 
-    private boolean matchesQuery(String name) {
-        return matchesQuery(name, query.toLowerCase(Locale.ROOT));
+    // Query-ASCII flag hoisted by callers (307 hot-path10):
+    // it is invariant across a whole scan/render, yet was
+    // re-scanned for every directory entry / bookmark row,
+    // and renderBookmarks also re-lowercased the query per
+    // row through the old single-arg form.
+    private static boolean matchesQuery(String name, String lowerQuery,
+                                        boolean queryAsciiH10) {
+        if (lowerQuery.isEmpty()) return true;
+        // ASCII fast path (289 hot-path): name.toLowerCase()
+        // allocated a copy of every directory entry on every
+        // search scan. regionMatches(ignoreCase) is exact for
+        // ASCII; non-ASCII names/queries keep the old
+        // Locale.ROOT lowercasing semantics.
+        if (queryAsciiH10 && isAscii(name)) {
+            int max = name.length() - lowerQuery.length();
+            for (int i = 0; i <= max; i++) {
+                if (name.regionMatches(true, i, lowerQuery, 0,
+                        lowerQuery.length())) return true;
+            }
+            return false;
+        }
+        return name.toLowerCase(Locale.ROOT).contains(lowerQuery);
     }
 
-    private static boolean matchesQuery(String name, String lowerQuery) {
-        return lowerQuery.isEmpty() || name.toLowerCase(Locale.ROOT)
-                .contains(lowerQuery);
+    private static boolean isAscii(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 127) return false;
+        }
+        return true;
     }
 
     /** One scanned row: every stat/meta string is resolved during
@@ -1492,6 +1865,8 @@ public class DirectoryActivity extends Activity {
         desiredScroll = -1;
         if (showBookmarks) {
             highlightRow = null;
+            pendingPair = null;
+            pendingFilled294 = 0;
             listBox.removeAllViews();
             renderBookmarks();
             postScrollRestore(gen, keepY);
@@ -1541,8 +1916,13 @@ public class DirectoryActivity extends Activity {
             if (gen != renderGen) return;
             if (scrollToHighlight && highlightRow != null) {
                 scrollToHighlight = false;
+                int top = highlightRow.getTop();
+                if (highlightRow.getParent() instanceof View
+                        && highlightRow.getParent() != listBox) {
+                    top += ((View) highlightRow.getParent()).getTop();
+                }
                 scrollView.scrollTo(0, Math.max(0,
-                        highlightRow.getTop() - Ui.dp(this, 72)));
+                        top - Ui.dp(this, 72)));
             } else {
                 scrollView.scrollTo(0, keepY);
             }
@@ -1557,6 +1937,8 @@ public class DirectoryActivity extends Activity {
                            boolean wantHighlight, String hl) {
         lastRows = scan.rows;
         highlightRow = null;
+        pendingPair = null;
+        pendingFilled294 = 0;
         listBox.removeAllViews();
         if (scan.showAuth) {
             addRow(fmRow(this, "授权「所有文件访问」显示全部文件",
@@ -1642,21 +2024,117 @@ public class DirectoryActivity extends Activity {
         }
     }
 
+    // 287 landscape audit: file rows were one stretched column
+    // inside the 840dp cap on tablet/landscape. Keyed file rows
+    // pair up at >=720dp (pending pair + filler, so incremental
+    // batches pair across batch boundaries and an odd last row
+    // keeps half width); unkeyed header/bookmark rows stay full
+    // width and close any pending pair so a section title can
+    // never land inside a pair. vc294: at >=1080dp the cap is
+    // 1040dp but rows still paired into two ~500dp cells (the
+    // last wide list left behind by vc293's three columns), so
+    // the pending group now tracks its filled count like Pip's
+    // and triples there; batches still group across boundaries.
+    private LinearLayout pendingPair;
+    private int pendingFilled294;
+    private boolean lastTwoColumn;
+    private int lastDirColumns294;
+    // Landscape17: selection-bar narrow tier last built;
+    // a split drag across 360dp stays in column tier 1, so
+    // the column guard below never rebuilt the footer.
+    private boolean lastSelNarrowL17;
+
     private void addRow(View row, boolean highlighted) {
+        pendingPair = null;
+        pendingFilled294 = 0;
         listBox.addView(row);
         if (highlighted) highlightRow = row;
+        listBox.addView(rowDivider());
+    }
+
+    private View rowDivider() {
         View line = Ui.divider(this);
         LinearLayout.LayoutParams lp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1,
                         Ui.dp(this, 1) / 2));
         lp.setMarginStart(Ui.dp(this, 52));
         line.setLayoutParams(lp);
-        listBox.addView(line);
+        return line;
     }
 
     private void addRow(View row, boolean hl, String key) {
         row.setTag(key);
-        addRow(row, hl);
+        if (hl) highlightRow = row;
+        int colsDir294 = Ui.columnCount(this);
+        if (colsDir294 <= 1) {
+            pendingPair = null;
+            pendingFilled294 = 0;
+            listBox.addView(row);
+            listBox.addView(rowDivider());
+            return;
+        }
+        if (pendingPair != null) {
+            int slotDir294 = pendingFilled294 * 2;
+            pendingPair.removeViewAt(slotDir294);
+            pendingPair.addView(row, slotDir294, Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            pendingFilled294++;
+            if (pendingFilled294 >= colsDir294) {
+                pendingPair = null;
+                pendingFilled294 = 0;
+            }
+            return;
+        }
+        LinearLayout pair = Ui.row(this);
+        pair.setGravity(Gravity.TOP);
+        pair.addView(row, Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        for (int fillDir294 = 1; fillDir294 < colsDir294;
+                fillDir294++) {
+            pair.addView(Ui.spacer(this, 16, 1));
+            pair.addView(Ui.spacer(this, 1, 1), Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        listBox.addView(pair);
+        listBox.addView(rowDivider());
+        pendingPair = pair;
+        pendingFilled294 = 1;
+    }
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean two = Ui.twoColumn(this);
+        int colsDirCfg294 = Ui.columnCount(this);
+        // Tier flip, not just twoColumn: dragging a split pane
+        // 720->1080dp kept two stretched columns (vc294).
+        if (colsDirCfg294 != lastDirColumns294 && listBox != null) {
+            lastTwoColumn = two;
+            lastDirColumns294 = colsDirCfg294;
+            saveScroll();
+            desiredScroll = scrollView != null
+                    ? scrollView.getScrollY() : 0;
+            renderList();
+        }
+        if (selectMode && footerBox != null
+                && Ui.isNarrow(this) != lastSelNarrowL17) {
+            rebuildFooter();
+        }
+    }
+
+    /** Rows may sit inside a two-column pair; find by tag
+     *  recursively instead of only scanning listBox children. */
+    private View findRowByTag(View root, String key) {
+        if (key.equals(root.getTag())) return root;
+        if (root instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) root;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View hit = findRowByTag(g.getChildAt(i), key);
+                if (hit != null) return hit;
+            }
+        }
+        return null;
     }
 
     /** Background scan of an internal folder. One stat snapshot
@@ -1675,11 +2153,11 @@ public class DirectoryActivity extends Activity {
             boolean atRoot = "/storage/emulated/0".equals(
                     scanDir.getAbsolutePath());
             upSub = atRoot ? "返回"
-                    : isProjectsRoot(scanDir)
-                            || isProjectsAncestor(scanDir)
+                    : isProjectsRootOrAncestor(scanDir)
                             ? "返回内部存储" : "返回上一级";
         }
         String lowerQ = q.toLowerCase(Locale.ROOT);
+        boolean queryAsciiH10 = isAscii(lowerQ);
         File[] kids = scanDir.listFiles();
         List<FmRowData> rows = new ArrayList<>(
                 kids == null ? 0 : kids.length);
@@ -1690,7 +2168,7 @@ public class DirectoryActivity extends Activity {
                 String n = kid.getName();
                 if (n.equals(".git") || n.equals("__pycache__")
                         || n.equals(".external")) continue;
-                if (!matchesQuery(n, lowerQ)) continue;
+                if (!matchesQuery(n, lowerQ, queryAsciiH10)) continue;
                 boolean isDir = kid.isDirectory();
                 // fmMeta ignores size for folders and childCount
                 // for files, so stat only what the row shows.
@@ -1727,12 +2205,13 @@ public class DirectoryActivity extends Activity {
             return a.name.compareToIgnoreCase(b.name);
         });
         String lowerQ = q.toLowerCase(Locale.ROOT);
+        boolean queryAsciiH10 = isAscii(lowerQ);
         List<FmRowData> rows = new ArrayList<>(docs.size());
         for (Doc d : docs) {
             if (d.name.equals(".git") || d.name.equals("__pycache__")) {
                 continue;
             }
-            if (!matchesQuery(d.name, lowerQ)) continue;
+            if (!matchesQuery(d.name, lowerQ, queryAsciiH10)) continue;
             rows.add(new FmRowData(null, d, d.name,
                     fmMeta(d.lastModified, d.isDir, d.size, -1),
                     d.isDir, d.documentId, d.uri.toString()));
@@ -1810,15 +2289,37 @@ public class DirectoryActivity extends Activity {
 
     /** App-private projects root (/data/user/0/<pkg>/files/projects):
      *  reachable, but its plumbing ancestors are not levels. */
+    // Canonical projects path, resolved once per page:
+    // getCanonicalPath hits the filesystem, and the paired
+    // root/ancestor checks below used to canonicalize both
+    // the candidate and the projects dir twice per render /
+    // navigation (audit P1-4/P2-9 startup + file-list path).
+    private String projectsCanonCache;
+
+    private String projectsCanon() {
+        if (projectsCanonCache == null) {
+            projectsCanonCache = canonPath(prefs.projectsDir());
+        }
+        return projectsCanonCache;
+    }
+
     private boolean isProjectsRoot(File f) {
-        return f != null && canonPath(f).equals(
-                canonPath(prefs.projectsDir()));
+        return f != null && canonPath(f).equals(projectsCanon());
     }
 
     private boolean isProjectsAncestor(File f) {
         if (f == null) return false;
-        return canonPath(prefs.projectsDir()).startsWith(
+        return projectsCanon().startsWith(
                 canonPath(f) + File.separator);
+    }
+
+    /** Root-or-ancestor with one canonicalization of f. */
+    private boolean isProjectsRootOrAncestor(File f) {
+        if (f == null) return false;
+        String path = canonPath(f);
+        String projects = projectsCanon();
+        return path.equals(projects)
+                || projects.startsWith(path + File.separator);
     }
 
     /** File manager must not leave /storage/emulated/0 upward
@@ -1910,7 +2411,7 @@ public class DirectoryActivity extends Activity {
             // From the private projects root (or a plumbing
             // ancestor of it) back goes straight to internal
             // storage, never through files/ -> <pkg>/ -> /data.
-            if (isProjectsRoot(dir) || isProjectsAncestor(dir)) {
+            if (isProjectsRootOrAncestor(dir)) {
                 enterInternal(new File("/storage/emulated/0"));
                 return;
             }
@@ -1941,7 +2442,9 @@ public class DirectoryActivity extends Activity {
         Ui.showInputDialog(this, "输入路径跳转",
                 external ? "文件夹内相对路径，或内部存储绝对路径"
                         : "目录或文件完整路径",
-                displayPath(), "跳转", value -> {
+                displayPath(), "跳转",
+                value -> value == null || value.trim().isEmpty()
+                        ? "路径不能为空" : null, value -> {
                     String raw = value != null ? value.trim() : "";
                     if (raw.isEmpty()) return;
                     if (raw.equals("~") || raw.startsWith("~/")) {
@@ -2159,6 +2662,11 @@ public class DirectoryActivity extends Activity {
     }
 
     private void renderBookmarks() {
+        // Lowercased query + ASCII flag once (307
+        // hot-path10): every row below used to re-lowercase
+        // the query and re-scan it for ASCII.
+        String lowerQH10 = query.toLowerCase(Locale.ROOT);
+        boolean queryAsciiH10 = isAscii(lowerQH10);
         TextView common = Ui.sectionTitle(this, "常用路径");
         listBox.addView(common);
         String[][] rows = {
@@ -2168,32 +2676,39 @@ public class DirectoryActivity extends Activity {
                         .getAbsolutePath()},
         };
         for (String[] row : rows) {
-            if (!matchesQuery(row[0]) && !matchesQuery(row[1])) continue;
+            if (!matchesQuery(row[0], lowerQH10, queryAsciiH10)
+                    && !matchesQuery(row[1], lowerQH10,
+                            queryAsciiH10)) continue;
             File f = new File(row[1]);
             if (!f.isDirectory()) continue;
-            addRow(fmRow(this, row[0], row[1], true, false, null,
+            addRow(fmRowAnchored(this, row[0], row[1], true, false, null,
                     () -> enterInternal(f),
-                    () -> bookmarkRowMenu(row[0], row[1], null, null)),
+                    anchorL19 -> bookmarkRowMenu(row[0], row[1], null, anchorL19)),
                     false);
         }
         List<Prefs.ExternalProject> externals = prefs.externalProjects();
         if (!externals.isEmpty()) {
             listBox.addView(Ui.sectionTitle(this, "外部文件夹"));
             for (Prefs.ExternalProject e : externals) {
-                if (!matchesQuery(e.name)) continue;
-                addRow(fmRow(this, e.name, "外部文件夹 · 长按菜单", true,
+                if (!matchesQuery(e.name, lowerQH10, queryAsciiH10)) continue;
+                addRow(fmRowAnchored(this, e.name, "外部文件夹 · 长按菜单", true,
                         false, null,
                         () -> enterExternal(e.treeUri, e.name, null, null),
-                        () -> Ui.showMenu(this, null, e.name, Arrays.asList(
+                        anchorL19 -> Ui.showMenu(this, anchorL19, e.name, Arrays.asList(
                                 new Ui.MenuItem(R.drawable.ic_open, "打开",
                                         () -> enterExternal(e.treeUri,
                                                 e.name, null, null)),
                                 new Ui.MenuItem(R.drawable.ic_trash,
-                                        "移除记录", true, () -> {
-                                            prefs.removeExternalProject(
-                                                    e.treeUri);
-                                            renderList();
-                                        })), false)), false);
+                                        "移除记录", true, () ->
+                                            Ui.showDialog(this,
+                                                    "移除这条记录？",
+                                                    "只移除外部文件夹记录，"
+                                                            + "文件夹和里面的文件不删。",
+                                                    "移除", true, () -> {
+                                                        prefs.removeExternalProject(
+                                                                e.treeUri);
+                                                        renderList();
+                                                    }))), false)), false);
             }
         }
         listBox.addView(Ui.sectionTitle(this, "我的书签"));
@@ -2207,39 +2722,42 @@ public class DirectoryActivity extends Activity {
             listBox.addView(empty);
         }
         for (ExtBookmark b : extMarks) {
-            if (!matchesQuery(b.name)) continue;
-            addRow(fmRow(this, b.name,
+            if (!matchesQuery(b.name, lowerQH10, queryAsciiH10)) continue;
+            addRow(fmRowAnchored(this, b.name,
                     "外部文件夹 · " + (b.project != null ? b.project : ""),
                     true, false, null,
                     () -> enterExternal(b.treeUri, b.project, b.docId,
                             b.name),
-                    () -> Ui.showMenu(this, null, b.name, Arrays.asList(
+                    anchorL19 -> Ui.showMenu(this, anchorL19, b.name, Arrays.asList(
                             new Ui.MenuItem(R.drawable.ic_open, "打开",
                                     () -> enterExternal(b.treeUri,
                                             b.project, b.docId, b.name)),
                             new Ui.MenuItem(R.drawable.ic_trash, "删除书签",
-                                    true, () -> {
-                                        removeExtBookmark(this, b.treeUri,
-                                                b.docId);
-                                        Ui.notice(this, "已删除书签");
-                                        renderList();
-                                    })), false)), false);
+                                    true, () -> Ui.showDialog(this,
+                                            "删除这个书签？",
+                                            "只删除书签，文件夹本身不删。",
+                                            "删除", true, () -> {
+                                                removeExtBookmark(this,
+                                                        b.treeUri, b.docId);
+                                                Ui.notice(this, "已删除书签");
+                                                renderList();
+                                            }))), false)), false);
         }
         for (String mark : marks) {
-            if (!matchesQuery(mark)) continue;
+            if (!matchesQuery(mark, lowerQH10, queryAsciiH10)) continue;
             File f = new File(mark);
-            addRow(fmRow(this, f.getName(), mark, true, false, null,
+            addRow(fmRowAnchored(this, f.getName(), mark, true, false, null,
                     () -> {
                         if (f.isDirectory()) enterInternal(f);
                         else Ui.notice(this, "路径不存在：" + mark);
                     },
-                    () -> bookmarkRowMenu(f.getName(), mark, mark, null)),
+                    anchorL19 -> bookmarkRowMenu(f.getName(), mark, mark, anchorL19)),
                     false);
         }
     }
 
     private void bookmarkRowMenu(String label, String path,
-                                 String removablePath, Runnable unused) {
+                                 String removablePath, View anchor) {
         List<Ui.MenuItem> items = new ArrayList<>();
         items.add(new Ui.MenuItem(R.drawable.ic_open, "打开", () -> {
             File f = new File(path);
@@ -2250,24 +2768,20 @@ public class DirectoryActivity extends Activity {
                 () -> copyText(path)));
         if (removablePath != null) {
             items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除书签",
-                    true, () -> {
-                        prefs.removeBookmark(removablePath);
-                        Ui.notice(this, "已删除书签");
-                        renderList();
-                    }));
+                    true, () -> Ui.showDialog(this, "删除这个书签？",
+                            "只删除书签，文件夹本身不删。",
+                            "删除", true, () -> {
+                                prefs.removeBookmark(removablePath);
+                                Ui.notice(this, "已删除书签");
+                                renderList();
+                            })));
         }
-        Ui.showMenu(this, null, label, items, false);
+        Ui.showMenu(this, anchor, label, items, false);
     }
 
     private void copyText(String text) {
-        android.content.ClipboardManager cm =
-                (android.content.ClipboardManager)
-                        getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) {
-            cm.setPrimaryClip(android.content.ClipData
-                    .newPlainText("path", text));
-            Ui.notice(this, "已复制路径");
-        }
+        Ui.notice(this, Ui.copyToClipboard(this, "path", text)
+                ? "已复制路径" : "复制失败，剪贴板不可用");
     }
 
     // ---------- Footer: search (current dir only) / selection bar ----------
@@ -2282,6 +2796,13 @@ public class DirectoryActivity extends Activity {
         footer.setGravity(Gravity.CENTER_VERTICAL);
         footer.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 8), Ui.dp(this, 10));
+        // Landscape15: the selection bar was capped at
+        // 640dp (296) but this search footer still stretched
+        // across the 840/1040dp page cap -- a ~950dp search
+        // field with paste/bookmark a screen away. Centre
+        // at the same 640dp; base 10dp keeps phone edges
+        // within 2dp of the old 12/8dp padding.
+        Ui.applySidePad(footer, () -> 640, 10);
         EditText search = new EditText(this);
         search.setHint("搜索当前目录");
         search.setText(query);
@@ -2293,6 +2814,12 @@ public class DirectoryActivity extends Activity {
         search.setMinHeight(Ui.dp(this, 44));
         search.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
                 Ui.dp(this, 12), Ui.dp(this, 8));
+        android.widget.ImageView clearSearch = Ui.iconBtn(this,
+                R.drawable.ic_close, "清除搜索");
+        clearSearch.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        clearSearch.setVisibility(query.isEmpty()
+                ? View.GONE : View.VISIBLE);
+        clearSearch.setOnClickListener(v -> search.setText(""));
         search.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s,
                     int a, int b, int c) {}
@@ -2300,21 +2827,23 @@ public class DirectoryActivity extends Activity {
                     int a, int b, int c) {}
             @Override public void afterTextChanged(
                     android.text.Editable s) {
+                // One trimmed copy per keystroke, not two, and
+                // a reused debounce task (293 hot-path): the
+                // old body toString().trim()ed twice and
+                // allocated a capturing lambda per character.
+                String next = s.toString().trim();
+                clearSearch.setVisibility(next.isEmpty()
+                        ? View.GONE : View.VISIBLE);
                 // Debounce: each keystroke used to launch a full
                 // directory/SAF rescan immediately.
-                String next = s.toString().trim();
+                pendingSearchQuery = next;
                 searchHandler.removeCallbacks(searchTask);
-                searchTask = () -> {
-                    if (!next.equals(query)) {
-                        query = next;
-                        renderList();
-                    }
-                };
                 searchHandler.postDelayed(searchTask, 150);
             }
         });
         footer.addView(search, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        footer.addView(clearSearch);
         if (hasClipboard()) {
             ImageView paste = Ui.iconBtn(this, R.drawable.ic_paste,
                     "粘贴到当前目录");
@@ -2339,31 +2868,72 @@ public class DirectoryActivity extends Activity {
     }
 
     private View selectionBar() {
-        LinearLayout bar = Ui.row(this);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 6),
-                Ui.dp(this, 6), Ui.dp(this, 18));
+        lastSelNarrowL17 = Ui.isNarrow(this);
         TextView count = Ui.text(this, "已选 " + selected.size(), 13,
                 Ui.TEXT, true);
         count.setSingleLine(true);
         count.setMinWidth(Ui.dp(this, 52));
+        View[] selIconsL17 = {
+            selIcon(R.drawable.ic_select_all, "全选",
+                    this::selectAllVisible),
+            selIcon(R.drawable.ic_invert, "反选",
+                    this::invertVisible),
+            selIcon(R.drawable.ic_archive, "压缩",
+                    this::compressSelected),
+            selIcon(R.drawable.ic_unarchive, "解压",
+                    this::unzipSelected),
+            selIconView(R.drawable.ic_dots, "更多",
+                    this::selectionMoreMenu),
+            selIcon(R.drawable.ic_close, "取消", () -> {
+                clearSelection();
+                refresh();
+            }),
+        };
+        if (lastSelNarrowL17) {
+            // Landscape17: this page never got the drawer
+            // bar's narrow two-row form -- count (52dp min)
+            // plus six 40dp-min columns need ~310dp, so a
+            // 280-320dp split pane squeezed every target
+            // under 44dp and clipped 取消 at the edge.
+            // Two rows of three, like MainActivity's bar.
+            LinearLayout boxL17 = Ui.col(this);
+            boxL17.setPaddingRelative(Ui.dp(this, 12),
+                    Ui.dp(this, 6), Ui.dp(this, 6),
+                    Ui.dp(this, 18));
+            LinearLayout selRow1L17 = Ui.row(this);
+            selRow1L17.setGravity(Gravity.CENTER_VERTICAL);
+            selRow1L17.addView(count, Ui.lp(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            for (int iL17 = 0; iL17 < 3; iL17++) {
+                selRow1L17.addView(selIconsL17[iL17], Ui.lp(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            }
+            boxL17.addView(selRow1L17);
+            LinearLayout selRow2L17 = Ui.row(this);
+            for (int iL17 = 3; iL17 < 6; iL17++) {
+                selRow2L17.addView(selIconsL17[iL17], Ui.lp(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            }
+            boxL17.addView(selRow2L17);
+            return boxL17;
+        }
+        LinearLayout bar = Ui.row(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 6), Ui.dp(this, 18));
+        // Wide panes (296 landscape audit): count + six
+        // weight columns spread across the 1040dp cap, each
+        // icon ~140dp from the next. Centre the bar at
+        // 640dp; phones are below the cap, unchanged.
+        Ui.applySidePad(bar, () -> 640, 8);
         bar.addView(count, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         // Weight columns, not fixed 48dp x6: at 320dp the count
         // was left 14dp and wrapped one character per line.
-        bar.addView(selIcon(R.drawable.ic_select_all, "全选", this::selectAllVisible),
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selIcon(R.drawable.ic_invert, "反选", this::invertVisible),
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selIcon(R.drawable.ic_archive, "压缩", this::compressSelected),
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selIcon(R.drawable.ic_unarchive, "解压", this::unzipSelected),
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selIconView(R.drawable.ic_dots, "更多", this::selectionMoreMenu),
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(selIcon(R.drawable.ic_close, "取消", () -> {
-            clearSelection();
-            refresh();
-        }), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        for (View selIconL17 : selIconsL17) {
+            bar.addView(selIconL17, Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
         return bar;
     }
 
@@ -2417,12 +2987,10 @@ public class DirectoryActivity extends Activity {
             renderList();
             return;
         }
-        for (int i = 0; i < listBox.getChildCount(); i++) {
-            View row = listBox.getChildAt(i);
-            Object tag = row.getTag();
-            if (tag instanceof String) {
-                updateFmRowSelection(row, selected.contains(tag));
-            }
+        for (FmRowData r : lastRows) {
+            View row = findRowByTag(listBox, r.key);
+            if (row != null)
+                updateFmRowSelection(row, selected.contains(r.key));
         }
     }
 
@@ -2467,13 +3035,9 @@ public class DirectoryActivity extends Activity {
             selectMode = false;
             renderList();
         } else {
-            for (int i = 0; i < listBox.getChildCount(); i++) {
-                View row = listBox.getChildAt(i);
-                if (key.equals(row.getTag())) {
-                    updateFmRowSelection(row, selected.contains(key));
-                    break;
-                }
-            }
+            View row = findRowByTag(listBox, key);
+            if (row != null)
+                updateFmRowSelection(row, selected.contains(key));
         }
         rebuildFooter();
         titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
@@ -2858,6 +3422,16 @@ public class DirectoryActivity extends Activity {
                 folder ? "文件夹名" : "文件名，如 helper.py（可带子目录/）",
                 "", "创建", value -> {
                     String raw = value != null ? value.trim() : "";
+                    if (raw.isEmpty()) return "名字不能为空";
+                    File target = parent;
+                    for (String part : raw.split("/")) {
+                        if (part.trim().isEmpty()) continue;
+                        target = new File(target,
+                                Io.sanitizeName(part, "file"));
+                    }
+                    return target.exists() ? "已存在：" + target.getName() : null;
+                }, value -> {
+                    String raw = value != null ? value.trim() : "";
                     if (raw.isEmpty()) return;
                     File target = parent;
                     for (String part : raw.split("/")) {
@@ -2916,6 +3490,10 @@ public class DirectoryActivity extends Activity {
                 folder ? "文件夹名" : "文件名，如 helper.py",
                 "", "创建", value -> {
                     String raw = value != null ? value.trim() : "";
+                    return raw.isEmpty() || raw.equals(".") || raw.equals("..")
+                            ? "名字不合法" : null;
+                }, value -> {
+                    String raw = value != null ? value.trim() : "";
                     if (raw.isEmpty() || raw.equals(".")
                             || raw.equals("..")) {
                         Ui.notice(this, "名字不合法");
@@ -2963,6 +3541,17 @@ public class DirectoryActivity extends Activity {
     private void promptRenameInternal(File f) {
         Ui.showInputDialog(this, "重命名", "新名字", f.getName(), "重命名",
                 value -> {
+                    String raw = value != null ? value.trim() : "";
+                    if (raw.isEmpty() || raw.equals(".") || raw.equals("..")) {
+                        return "名字不合法";
+                    }
+                    String name = Io.sanitizeName(raw, f.getName());
+                    if (!name.equals(f.getName())
+                            && new File(f.getParentFile(), name).exists()) {
+                        return "已存在：" + name;
+                    }
+                    return null;
+                }, value -> {
                     String name = Io.sanitizeName(
                             value != null ? value.trim() : "", f.getName());
                     if (name.equals(f.getName())) return;
@@ -2987,6 +3576,10 @@ public class DirectoryActivity extends Activity {
     private void promptRenameExternal(Doc d) {
         Ui.showInputDialog(this, "重命名", "新名字", d.name, "重命名",
                 value -> {
+                    String raw = value != null ? value.trim() : "";
+                    return raw.isEmpty() || raw.equals(".") || raw.equals("..")
+                            ? "名字不合法" : null;
+                }, value -> {
                     String name = Io.sanitizeName(
                             value != null ? value.trim() : "", d.name);
                     if (name.equals(d.name)) return;
