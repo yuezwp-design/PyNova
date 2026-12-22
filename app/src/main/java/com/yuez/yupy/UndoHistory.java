@@ -127,10 +127,14 @@ final class UndoHistory {
      * false means this keystroke merges into the current typing group
      * whose snapshot is already on the stack.
      */
-    boolean beginTypingEdit(long now, String inserted, String deleted) {
+    // Insert length/newline flags, not the inserted String
+    // (293 hot-path): the watcher used to copy every
+    // keystroke's text just so this could measure it.
+    boolean beginTypingEdit(long now, int insertedLen,
+            boolean insertedNewline, String deleted) {
         redo.clear();
-        boolean boundary = inserted.contains("\n") || deleted.contains("\n")
-                || inserted.length() >= BIG_EDIT
+        boolean boundary = insertedNewline || deleted.contains("\n")
+                || insertedLen >= BIG_EDIT
                 || deleted.length() >= BIG_EDIT;
         boolean ownStep = boundary || now - lastTypingPushAt > GROUP_MS;
         // A boundary edit also ends the group: the next keystroke

@@ -280,6 +280,7 @@ public class YuPyApp extends Application {
     public void onCreate() {
         super.onCreate();
         CrashLog.install(this);
+        OrtBridge.init(this);
         // Python only starts in the :run process, so user code can be
         // hard-stopped by killing that process without touching the editor.
         if (isRunProcess()) {
@@ -297,6 +298,11 @@ public class YuPyApp extends Application {
             } catch (Exception ignored) {
             }
         }, "yupy-temp-cleanup").start();
+        // Non-Chinese dictionary warm-up after the first frame
+        // has had a chance to draw (perf audit P2-11); Chinese
+        // UI returns immediately inside preload.
+        new Handler(Looper.getMainLooper()).postDelayed(
+                () -> I18n.preload(this), 1500);
         registerActivityLifecycleCallbacks(
                 new ActivityLifecycleCallbacks() {
                     @Override
@@ -364,23 +370,57 @@ public class YuPyApp extends Application {
 
     /** Preload shared libs from downloaded GitHub packs
      *  (site-packages/chaquopy/lib) so extension modules that need
-     *  libffi/libxml2/... find them already loaded. Two passes for
-     *  inter-library dependencies; failures are ignored here and
-     *  surface as a normal ImportError in user code. */
+     *  libffi/libxml2/... find them already loaded. Failures are
+     *  ignored here and surface as a normal ImportError in user
+     *  code.
+     *
+     *  GIS packs (fiona/pyogrio/rasterio/gdal) chain four deep in
+     *  reverse alphabetical order: libgdal -> libproj -> libtiff/
+     *  libcurl -> libjpeg/libpsl, and libcurl/libproj also need
+     *  Chaquopy's own libssl_python/libcrypto_python/
+     *  libsqlite3_python from the APK native lib dir, which are
+     *  not loaded yet at this point (Python has not started).
+     *  The old two alphabetical passes therefore never loaded
+     *  libgdal at all. Load the Chaquopy libs first, then repeat
+     *  passes until a pass loads nothing new (bounded), so any
+     *  dependency depth resolves.
+     *
+     *  Versioned libs (libgfortran.so.3, shipped by the
+     *  aubio/jpegio/pycocotools/opencv packs) do not end in
+     *  ".so" but libopenblas.so needs libgfortran.so.3 by that
+     *  exact SONAME; skipping them left libopenblas unloadable
+     *  and "import cv2" died with libopenblas.so not found in
+     *  the 117-pack mega check (2026-12-21). Match ".so" and
+     *  ".so.<digits>" alike. */
     private void preloadPackLibs() {
         try {
             java.io.File dir = new java.io.File(
                     new Prefs(this).sitePackagesDir(), "chaquopy/lib");
             java.io.File[] libs = dir.listFiles(
-                    (d, name) -> name.endsWith(".so"));
-            if (libs == null) return;
+                    (d, name) -> name.endsWith(".so")
+                            || name.matches(".*\\.so\\.\\d+"));
+            if (libs == null || libs.length == 0) return;
+            for (String name : new String[] {
+                    "crypto_python", "ssl_python",
+                    "sqlite3_python"}) {
+                try {
+                    System.loadLibrary(name);
+                } catch (Throwable ignored) {}
+            }
             java.util.Arrays.sort(libs);
-            for (int pass = 0; pass < 2; pass++) {
+            java.util.Set<String> loaded = new java.util.HashSet<>();
+            for (int pass = 0; pass < 16
+                    && loaded.size() < libs.length; pass++) {
+                int progress = 0;
                 for (java.io.File lib : libs) {
+                    if (loaded.contains(lib.getName())) continue;
                     try {
                         System.load(lib.getAbsolutePath());
+                        loaded.add(lib.getName());
+                        progress++;
                     } catch (Throwable ignored) {}
                 }
+                if (progress == 0) break;
             }
         } catch (Throwable ignored) {}
     }

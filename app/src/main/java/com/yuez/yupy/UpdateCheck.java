@@ -102,7 +102,7 @@ final class UpdateCheck {
                                 + "，新版本 " + latest + " 已发布。去 GitHub 下载更新？",
                         "去下载", false, () -> open(activity, url));
                 if (dialog != null) {
-                    dialog.setOnDismissListener(d -> sp.edit()
+                    Ui.chainOnDismiss(dialog, () -> sp.edit()
                             .putString("dismissed_day", today()).apply());
                 }
             });

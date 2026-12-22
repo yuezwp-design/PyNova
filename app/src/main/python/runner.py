@@ -4,6 +4,7 @@ import builtins
 import code
 import glob
 import importlib.abc
+import importlib.util
 import io
 import json
 import linecache
@@ -1498,6 +1499,21 @@ def _setup(bridge, work_dir, site_packages, omp_threads=0, env=None,
     os.environ.setdefault("COLUMNS", "40")
     os.environ.setdefault("LINES", "24")
     os.environ.setdefault("FORCE_COLOR", "1")
+    # GIS packs (fiona/pyogrio/rasterio/gdal) ship proj.db under
+    # chaquopy/share/proj; libproj otherwise looks in its build
+    # prefix and every EPSG lookup fails ("Cannot find proj.db").
+    # Only point at it when a pack actually installed it, and
+    # never override a user-set value from the run config.
+    if site_packages:
+        _proj = os.path.join(site_packages, "chaquopy", "share",
+                             "proj")
+        if os.path.isfile(os.path.join(_proj, "proj.db")):
+            os.environ.setdefault("PROJ_DATA", _proj)
+            os.environ.setdefault("PROJ_LIB", _proj)
+        _gdal = os.path.join(site_packages, "chaquopy", "share",
+                             "gdal")
+        if os.path.isdir(_gdal):
+            os.environ.setdefault("GDAL_DATA", _gdal)
     _install_compat_shims()
     # Bundled matplotlib/pyparsing deprecation noise is not a user
     # error; never flood the console with it.
@@ -1540,6 +1556,7 @@ def _setup(bridge, work_dir, site_packages, omp_threads=0, env=None,
             pass
     builtins.input = _input
     _apply_disabled_builtins(site_packages)
+    _install_numpy_abi_guard(site_packages)
     _patch_os()
     _install_lazy_hooks()
 
@@ -1549,7 +1566,100 @@ _BUILTIN_MODULES = {
     "colorama": ["colorama"], "numpy": ["numpy"],
     "pillow": ["PIL"], "matplotlib": ["matplotlib"],
     "flask": ["flask"], "markupsafe": ["markupsafe"],
+    "ddddocr": ["ddddocr"],
 }
+
+
+# Packs built against the numpy 1.x C-API. The scipy pack installs
+# numpy 2.x into site-packages (shadowing the builtin 1.26.2), and
+# importing these under numpy 2 segfaults the :run process instead
+# of raising (aubio 0.4.9 verified on emulator 2026-12-21: the
+# mega-pack check died silently at "import aubio"). Intercept with
+# a readable ImportError; without the scipy stack they import fine
+# against the builtin numpy 1.26.2. cv2 (self-built OpenCV 4.10,
+# numpy 1.26 host) does not segfault but dies with the opaque
+# "numpy.core.multiarray failed to import" under numpy 2
+# (117-pack mega check 2026-12-21); intercept it the same way.
+_NUMPY1_ABI_MODULES = {"aubio", "jpegio", "pycocotools.mask", "cv2"}
+
+
+def _site_packages_numpy_major(site_packages):
+    try:
+        for name in os.listdir(site_packages):
+            if name.startswith("numpy-") and name.endswith(".dist-info"):
+                ver = name[len("numpy-"):-len(".dist-info")]
+                return int(ver.split(".")[0])
+    except Exception:
+        pass
+    return None
+
+
+def _install_numpy_abi_guard(site_packages):
+    try:
+        if not site_packages:
+            return
+        major = _site_packages_numpy_major(site_packages)
+        blocked = set(_NUMPY1_ABI_MODULES) if (major or 0) >= 2 else set()
+        if (major or 0) >= 2:
+            # Legacy combo: pandas 2.x pack + scipy stack (numpy 2)
+            # dies with a raw "numpy.dtype size changed" ValueError
+            # (164-pack mega check 2026-12-21). pandas 3 shares the
+            # import name and is the numpy-2 build, so only block
+            # when the installed pandas dist is older than 3.
+            try:
+                for name in os.listdir(site_packages):
+                    if name.startswith("pandas-") and \
+                            name.endswith(".dist-info"):
+                        ver = name[len("pandas-"):-len(".dist-info")]
+                        if int(ver.split(".")[0]) < 3:
+                            blocked.add("pandas")
+            except Exception:
+                pass
+        existing = None
+        for finder in sys.meta_path:
+            if getattr(finder, "_yupy_numpy_abi_guard", False):
+                existing = finder
+                break
+        if existing is None:
+            class _Guard(importlib.abc.MetaPathFinder):
+                _yupy_numpy_abi_guard = True
+                blocked = set()
+
+                def find_spec(self, fullname, path=None, target=None):
+                    hit = None
+                    for mod in self.blocked:
+                        if fullname == mod or fullname.startswith(mod + "."):
+                            hit = mod
+                            break
+                    if hit is None:
+                        return None
+
+                    class _Loader(importlib.abc.Loader):
+                        def create_module(self, spec):
+                            return None
+
+                        def exec_module(self, module):
+                            raise ImportError(
+                                "%s 与已安装的 scipy 栈（numpy 2）不兼容："
+                                "它按 numpy 1 编译，强行导入会让运行进程"
+                                "直接崩溃，已拦截。要用 %s 请先在 Pip 页"
+                                "卸载 scipy 库包（恢复内置 numpy 1.26.2）。"
+                                % (hit, hit))
+
+                    return importlib.util.spec_from_loader(
+                        fullname, _Loader())
+
+            existing = _Guard()
+            sys.meta_path.insert(0, existing)
+        existing.blocked = blocked
+        # A module imported before the guard armed (same reused
+        # process, scipy installed between runs) must not slip past.
+        for mod in list(sys.modules):
+            for hit in blocked:
+                if mod == hit or mod.startswith(hit + "."):
+                    del sys.modules[mod]
+    except Exception:
+        pass
 
 
 def _apply_disabled_builtins(site_packages):

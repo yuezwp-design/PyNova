@@ -18,6 +18,10 @@ import threading
 _bridge = None
 _current = None
 _closed = threading.Event()
+# pynova_game touch feed: (action, x, y) in game logical pixels,
+# appended by GuiActivity through _touch(). Plain list: appends
+# from the Java callback thread, pops from the game loop thread.
+_touch_queue = []
 
 
 def _set_bridge(bridge):
@@ -31,6 +35,12 @@ class Window:
         self.bg = bg
         self.items = []
         self.callbacks = {}
+        # Generic event handlers: id -> fn(value:str). The tkinter
+        # compatibility layer registers one dispatcher here so entry
+        # text, listbox rows, scale positions etc. come back with a
+        # value, not just button taps.
+        self.event_handlers = {}
+        self.align = "center"  # tkinter layer sets "top"
 
     def _add(self, item):
         self.items.append(item)
@@ -66,6 +76,22 @@ class Window:
             except Exception:
                 pass
 
+    def push(self):
+        """Re-send current items to the open native window."""
+        if _bridge is not None and _current is self:
+            try:
+                _bridge.updateGui(_state_json())
+            except Exception:
+                pass
+
+    def close(self):
+        """Ask the native window to finish (tkinter destroy())."""
+        if _bridge is not None and _current is self:
+            try:
+                _bridge.closeGui()
+            except Exception:
+                _closed.set()
+
     def show(self):
         global _current
         if _bridge is None:
@@ -83,14 +109,32 @@ def _state_json():
         return json.dumps({"title": "PyNova GUI", "bg": "#F7F7F5",
                            "items": []})
     return json.dumps({"title": w.title, "bg": w.bg,
+                       "align": getattr(w, "align", "center"),
                        "items": w.items}, ensure_ascii=False)
 
 
 def _click(bid):
+    _event(bid, "")
+
+
+def _event(bid, value=""):
     w = _current
-    if w is not None and bid in w.callbacks:
+    if w is None:
+        return
+    handler = w.event_handlers.get(bid)
+    if handler is not None:
+        handler("" if value is None else str(value))
+    elif bid in w.callbacks:
         w.callbacks[bid]()
 
 
 def _closed_window():
     _closed.set()
+
+
+def _touch(action, x, y):
+    # Cap the queue so a stalled game loop cannot grow it forever;
+    # moves are the expendable ones.
+    if len(_touch_queue) > 256 and action == "move":
+        return
+    _touch_queue.append((str(action), int(x), int(y)))
