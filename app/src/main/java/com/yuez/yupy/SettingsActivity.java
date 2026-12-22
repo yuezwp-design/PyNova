@@ -64,13 +64,37 @@ public class SettingsActivity extends Activity {
 
     private int lastConfigKey = -1;
     private int configKey(android.content.res.Configuration cfg) {
-        return cfg.orientation * 2 + (Ui.isWide(this) ? 1 : 0);
+        // vc294: split-screen drags cross the 720dp value-cap
+        // tier and the compact-height tier without an
+        // orientation/wide flip, leaving baked row padding,
+        // subtitle lines and value caps stale until recreate.
+        // screenHeightDp does not move for the IME, so the
+        // keyboard still never rebuilds the page.
+        return cfg.orientation * 16
+                + (Ui.isWide(this) ? 8 : 0)
+                + (Ui.twoColumn(this) ? 4 : 0)
+                + (Ui.isCompactHeight(this) ? 2 : 0)
+                + (Ui.columnCount(this) >= 3 ? 1 : 0);
     }
 
     private LinearLayout settingsList;
     private TextView settingsTitle;
     private TextView settingsSubtitle;
     private String currentCategory;
+    // True when an external caller deep-linked straight into a
+    // category via the focus extra (274, audit P1-20): back then
+    // returns to that caller instead of the settings home the
+    // user never saw. Cleared once the home is shown.
+    private boolean enteredViaFocus;
+    // Which font section to scroll to when the font page opens
+    // (277, audit P2-83): the appearance page has separate
+    // 界面字体 / 代码字体 rows but both landed at the page top.
+    private Boolean fontFocusCode;
+    // Import-font target chosen before the picker opens
+    // (audit P2-92): "both" / "ui" / "code". The old flow
+    // silently overwrote both fonts and demanded Chinese
+    // glyphs even for a pure code font.
+    private String pendingFontScope = "both";
     private final java.util.Map<String, TextView> navItems = new java.util.HashMap<>();
 
     private void buildUi() {
@@ -94,8 +118,26 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams subP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         subP.topMargin = Ui.dp(this, 2);
-        if (!Ui.isCompactHeight(this)) titles.addView(settingsSubtitle, subP);
-                // Full title/subtitle always in content descriptions,
+        // Always added, hidden in compact height: split-screen
+        // drags change height without an orientation flip, so
+        // the old baked add/skip kept the subtitle in a short
+        // pane (or missing in a tall one) until recreate.
+        settingsSubtitle.setVisibility(Ui.isCompactHeight(this)
+                ? android.view.View.GONE
+                : android.view.View.VISIBLE);
+        titles.addView(settingsSubtitle, subP);
+        bar.addOnLayoutChangeListener(
+                (sv293, sl293, st293, sr293, sb293,
+                        sol293, sot293, sor293, sob293) -> {
+                    int subVis293 = Ui.isCompactHeight(this)
+                            ? android.view.View.GONE
+                            : android.view.View.VISIBLE;
+                    if (settingsSubtitle.getVisibility()
+                            != subVis293) {
+                        settingsSubtitle.setVisibility(subVis293);
+                    }
+                });
+        // Full title/subtitle always in content descriptions,
         // however often the text changes (ellipsis + tap = full).
         android.text.TextWatcher descSync = new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence c, int s2, int n2, int a2) {}
@@ -109,11 +151,15 @@ public class SettingsActivity extends Activity {
         settingsSubtitle.addTextChangedListener(descSync);
         settingsTitle.setContentDescription(settingsTitle.getText());
         settingsSubtitle.setContentDescription(settingsSubtitle.getText());
-        titles.setMinimumHeight(Ui.dp(this, Ui.isCompactHeight(this) ? 40 : 44));
+        titles.setMinimumHeight(Ui.dp(this, 44));
         titles.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        titles.setClickable(true);
-        titles.setOnClickListener(v -> Ui.showInfoDialog(this, "完整标题",
-                settingsTitle.getText() + "\n" + settingsSubtitle.getText()));
+        // Same rule as Ui.topBar (audit P2-124): clickable
+        // with ripple only while title/subtitle really
+        // ellipsize; short titles no longer pop a dialog
+        // repeating what is already fully visible. Reads
+        // current text, so category switches stay correct.
+        Ui.bindTitleFullText(this, titles, "完整标题",
+                settingsTitle, settingsSubtitle);
         bar.addView(titles, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         root.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -130,9 +176,15 @@ public class SettingsActivity extends Activity {
                     {"ai", "AI 助手"}, {"about", "关于与法律信息"}};
             for (String[] cat : cats) {
                 TextView item = Ui.text(this, cat[1], compact ? 14 : 15, Ui.TEXT, false);
+                // Landscape19: compact nav (26% of a 600dp
+                // pane) hard-clipped 关于与法律信息.
+                item.setSingleLine(true);
+                item.setEllipsize(
+                        android.text.TextUtils.TruncateAt.END);
+                item.setContentDescription(cat[1]);
                 item.setPadding(Ui.dp(this, 12), Ui.dp(this, compact ? 8 : 14),
                         Ui.dp(this, 12), Ui.dp(this, compact ? 8 : 14));
-                item.setMinHeight(Ui.dp(this, compact ? 40 : 48));
+                item.setMinHeight(Ui.dp(this, compact ? 44 : 48));
                 item.setBackground(Ui.ripple(this, Ui.R_CTRL));
                 item.setClickable(true);
                 item.setOnClickListener(v -> showCategory(cat[0]));
@@ -141,12 +193,44 @@ public class SettingsActivity extends Activity {
             }
             ScrollView navScroll = new ScrollView(this);
             navScroll.setVerticalScrollBarEnabled(false);
-            navScroll.addView(nav);
+            // Sidebar colour must fill the full height: without
+            // fillViewport the nav column ended after its items
+            // and the bare (white) scroll area showed below it
+            // in landscape.
+            navScroll.setFillViewport(true);
+            navScroll.setBackgroundColor(Ui.CARD);
+            navScroll.addView(nav, Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
             LinearLayout body = Ui.row(this);
             body.addView(navScroll, Ui.lp(Math.min(Ui.dp(this, compact ? 176 : 240),
-                    (int) (getResources().getDisplayMetrics().widthPixels
+                    (int) (Ui.windowWidthPx(this)
                             * (compact ? 0.26f : 0.34f))),
                     ViewGroup.LayoutParams.MATCH_PARENT));
+            // Split-screen drags within the wide tier do not
+            // recreate (configKey only flips on orientation /
+            // wide), so the nav width baked above went stale:
+            // dragging the pane narrower kept a 240dp nav and
+            // starved the settings column, wider kept the
+            // cramped compact nav. Re-derive from the body's
+            // real width on layout (vc291 landscape audit).
+            body.addOnLayoutChangeListener(
+                    (bv, bl, bt, br, bb, obl, obt, obr, obb) -> {
+                        int bodyW = br - bl;
+                        if (bodyW <= 0) return;
+                        boolean compactNow =
+                                Ui.isCompactHeight(this);
+                        int wantW = Math.min(
+                                Ui.dp(this, compactNow ? 176 : 240),
+                                (int) (bodyW * (compactNow
+                                        ? 0.26f : 0.34f)));
+                        ViewGroup.LayoutParams navLp =
+                                navScroll.getLayoutParams();
+                        if (navLp != null && navLp.width != wantW) {
+                            navLp.width = wantW;
+                            navScroll.setLayoutParams(navLp);
+                        }
+                    });
             body.addView(Ui.divider(this), Ui.lp(Math.max(1, Ui.dp(this, 1)), ViewGroup.LayoutParams.MATCH_PARENT));
             scroll = new ScrollView(this);
             scroll.setFillViewport(true);
@@ -155,7 +239,15 @@ public class SettingsActivity extends Activity {
             int listPad = Ui.dp(this, compact ? 16 : 24);
             settingsList.setPadding(listPad, Ui.dp(this, compact ? 2 : 8),
                     listPad, Ui.dp(this, compact ? 12 : 24));
-            scroll.addView(settingsList);
+            // Right column capped at 720dp and centred: on a
+            // wide screen the rows stretched the full pane and
+            // switch/value ends sat far from their labels (267).
+            // Third tier (296): at >=1280dp the 240dp nav
+            // plus an 840dp column left ~200dp empty.
+            scroll.addView(Ui.capped(this, settingsList,
+                    () -> getResources().getConfiguration()
+                            .screenWidthDp >= 1280 ? 960
+                            : Ui.capForWidth(this, 720, 840)));
             body.addView(scroll, Ui.lp(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             root.addView(body, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
             setContentView(root);
@@ -169,15 +261,17 @@ public class SettingsActivity extends Activity {
         scroll.setVerticalScrollBarEnabled(false);
         settingsList = Ui.col(this);
         settingsList.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 24));
-        scroll.addView(settingsList);
+        scroll.addView(Ui.capped(this, settingsList,
+                    () -> Ui.capForWidth(this, 720, 840)));
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
         Ui.safeBottom(root);
 
         String focus = getIntent().getStringExtra("focus");
-        if ("ai".equals(focus)) showCategory("ai");
-        else if ("terminal".equals(focus)) showCategory("terminal");
-        else showHome();
+        if ("ai".equals(focus)) { enteredViaFocus = true; showCategory("ai"); }
+        else if ("terminal".equals(focus)) {
+            enteredViaFocus = true; showCategory("terminal");
+        } else showHome();
     }
 
     @Override
@@ -186,7 +280,8 @@ public class SettingsActivity extends Activity {
             showCategory("appearance");
             return;
         }
-        if (currentCategory != null && !Ui.isWide(this)) {
+        if (currentCategory != null && !Ui.isWide(this)
+                && !enteredViaFocus) {
             showHome();
             return;
         }
@@ -195,6 +290,7 @@ public class SettingsActivity extends Activity {
 
     private void showHome() {
         currentCategory = null;
+        enteredViaFocus = false;
         settingsTitle.setText(I18n.t(this, "设置"));
         settingsSubtitle.setText(I18n.t(this, "外观、编辑器、终端与 AI"));
         settingsList.removeAllViews();
@@ -235,8 +331,8 @@ public class SettingsActivity extends Activity {
                 buildAppearance(settingsList);
                 break;
             case "style-theme":
-                settingsTitle.setText(I18n.t(this, "主题风格"));
-                settingsSubtitle.setText(I18n.t(this, "点选即时应用"));
+                settingsTitle.setText(I18n.t(this, "主题"));
+                settingsSubtitle.setText(I18n.t(this, "预设 · 自定义 · 风格包，点选即时应用"));
                 buildStyleThemePage(settingsList);
                 break;
             case "style-shape":
@@ -303,15 +399,14 @@ public class SettingsActivity extends Activity {
                     Ui.recreateForTheme(this);
                 }));
         themeGroup.addView(insetDivider());
-        themeGroup.addView(valueRow(R.drawable.ic_palette, "主题风格", "",
+        // Audit P2-85: one 主题 entry on the appearance page;
+        // 预设 / 自定义 / 风格包 split inside it (themeHubNav)
+        // instead of three overlapping rows across two sections.
+        themeGroup.addView(valueRow(R.drawable.ic_palette, "主题",
+                "预设 · 自定义 · 风格包",
                 prefs.activeCustomTheme().isEmpty() ? styleName()
                         : prefs.activeCustomTheme(),
                 v -> showCategory("style-theme")));
-        themeGroup.addView(insetDivider());
-        themeGroup.addView(valueRow(R.drawable.ic_edit, "自定义主题", "",
-                prefs.activeCustomTheme().isEmpty() ? "未启用"
-                        : prefs.activeCustomTheme(),
-                v -> showCategory("style-custom")));
         list.addView(themeGroup);
         list.addView(section("语言", false));
         LinearLayout langGroup = group();
@@ -321,22 +416,25 @@ public class SettingsActivity extends Activity {
         list.addView(section("字体", false));
         LinearLayout fontGroup = group();
         fontGroup.addView(valueRow(R.drawable.ic_text, "界面字体", "",
-                fontLabel(prefs.uiFont()), v -> showCategory("style-font")));
+                fontLabel(prefs.uiFont()),
+                v -> { fontFocusCode = Boolean.FALSE; showCategory("style-font"); }));
         fontGroup.addView(insetDivider());
         fontGroup.addView(valueRow(R.drawable.ic_code, "代码字体", "",
-                fontLabel(prefs.codeFont()), v -> showCategory("style-font")));
+                fontLabel(prefs.codeFont()),
+                v -> { fontFocusCode = Boolean.TRUE; showCategory("style-font"); }));
         list.addView(fontGroup);
         list.addView(section("风格", false));
         LinearLayout styleGroup = group();
         styleGroup.addView(valueRow(R.drawable.ic_layout, "图标/卡片/窗口风格", "",
                 shapeName(), v -> showCategory("style-shape")));
-        styleGroup.addView(insetDivider());
-        styleGroup.addView(valueRow(R.drawable.ic_share, "风格包", "",
-                "管理", v -> showCategory("style-pack")));
         list.addView(styleGroup);
-        list.addView(section("横屏", false));
+        list.addView(section("横屏与宽屏", false));
         LinearLayout landGroup = group();
-        landGroup.addView(switchRow(R.drawable.ic_layout_row, "横屏版本", "",
+        // 277, audit P2-98: this switch also gates the wide split
+        // layout (Ui.isWide), so "横屏版本" alone misled tablet
+        // users about what turning it off does.
+        landGroup.addView(switchRow(R.drawable.ic_layout_row, "横屏 / 宽屏布局",
+                "开启后横屏显示，宽屏（≥600dp）启用分栏",
                 prefs.landscapeVersion(), v -> { prefs.setLandscapeVersion(v); Ui.recreateForTheme(this); }));
         landGroup.addView(insetDivider());
         landGroup.addView(switchRow(R.drawable.ic_lock, "禁止自动旋转", "",
@@ -360,12 +458,28 @@ public class SettingsActivity extends Activity {
 
     private View presetCard(String title, boolean selected, View preview,
                             Runnable onTap) {
+        return presetCard(title, selected, preview, onTap, null);
+    }
+
+    /** onMore (nullable) adds a visible ⋮ button in the card
+     *  head (audit P1-22): custom-theme actions used to hide
+     *  behind an invisible long-press hint / a separate menu
+     *  that flattened every theme's actions into one list. */
+    private View presetCard(String title, boolean selected, View preview,
+                            Runnable onTap,
+                            java.util.function.Consumer<View> onMore) {
         LinearLayout card = Ui.col(this);
         card.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
                 Ui.dp(this, 14), Ui.dp(this, 12));
+        // Audit P2-90: unselected presets were flat hairlines
+        // (flat hairline) and nearly invisible; give every preset a
+        // clear border, selected gets the accent stroke + check.
+        // bgStrokeWidth, not bgStroke: the latter follows the
+        // border-width setting and can be 0.
         card.setBackground(selected
-                ? Ui.bgStroke(Ui.CARD, Ui.BLUE_DARK, Ui.R_CARD, this)
-                : Ui.cardBg(this));
+                ? Ui.bgStrokeWidth(Ui.CARD, Ui.BLUE_DARK, Ui.R_CARD, 2f, this)
+                : Ui.bgStrokeWidth(Ui.CARD, Ui.panelBorder(), Ui.R_CARD, 1.5f, this));
+        card.setContentDescription(title + (selected ? "，当前" : ""));
         LinearLayout head = Ui.row(this);
         TextView t = Ui.text(this, title, 15, Ui.TEXT, true);
         head.addView(t, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -378,6 +492,13 @@ public class SettingsActivity extends Activity {
             head.addView(check, Ui.lp(Ui.dp(this, 26), Ui.dp(this, 26)));
             TextView cur = Ui.text(this, "当前", 12, Ui.BLUE_DARK, true);
             head.addView(cur);
+        }
+        if (onMore != null) {
+            ImageView more = Ui.iconBtn(this, R.drawable.ic_dots,
+                    title + " 更多操作");
+            more.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+            more.setOnClickListener(onMore::accept);
+            head.addView(more);
         }
         card.addView(head);
         LinearLayout.LayoutParams pp = Ui.lp(
@@ -397,45 +518,68 @@ public class SettingsActivity extends Activity {
     }
 
     private View themeMock(int[] c, boolean darkMock) {
+        return themeMock(c, darkMock, 0, 0, 0);
+    }
+
+    /** Audit P2-89: token colours come from the theme being
+     *  previewed, not one hardcoded violet/orange pair. A
+     *  custom theme passes its own keyword/string/number
+     *  (0 = unset); presets fall back to the exact hues
+     *  Ui.EditorTheme uses, contrast-repaired against the
+     *  mock surface the code actually sits on. No inner card:
+     *  code sits flat on the mock, split by one hairline. */
+    private View themeMock(int[] c, boolean darkMock,
+                           int keyword, int string, int number) {
         LinearLayout mock = Ui.col(this);
         mock.setBackground(Ui.bgStrokeWidth(c[0], Ui.panelBorder(), 10, 1.5f, this));
-        mock.setMinimumHeight(Ui.dp(this, 132));
+        // 298b: 132dp mock minimum ate over a third of a
+        // phone-landscape settings page per preview card;
+        // the content itself is ~96dp, so compact height
+        // only drops the empty tail.
+        mock.setMinimumHeight(Ui.dp(this,
+                Ui.isCompactHeight(this) ? 104 : 132));
         mock.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
                 Ui.dp(this, 10), Ui.dp(this, 10));
-        TextView bar = Ui.text(this, darkMock ? "深色" : "浅色", 11, c[3], true);
+        int fg = Ui.ensureContrast(c[3], c[0], 4.5);
+        TextView bar = Ui.text(this, darkMock ? "深色" : "浅色", 11, fg, true);
         mock.addView(bar);
-        LinearLayout inner = Ui.col(this);
-        inner.setBackground(Ui.bg(c[1], 8, this));
-        inner.setPadding(Ui.dp(this, 8), Ui.dp(this, 6),
-                Ui.dp(this, 8), Ui.dp(this, 8));
-        int kw = darkMock ? 0xFFC4B5FD : 0xFF6D28D9;
-        int num = darkMock ? 0xFFFDBA74 : 0xFFC2410C;
+        View hair = new View(this);
+        hair.setBackgroundColor(Ui.blend(c[0], fg, 0.18f));
+        LinearLayout.LayoutParams hp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(1, Ui.dp(this, 1)));
+        hp.topMargin = Ui.dp(this, 6);
+        hp.bottomMargin = Ui.dp(this, 6);
+        mock.addView(hair, hp);
+        int kw = Ui.ensureContrast(keyword != 0 ? keyword
+                : (darkMock ? 0xFFC4B5FD : 0xFF6D28D9), c[0], 4.5);
+        int str = Ui.ensureContrast(string != 0 ? string
+                : (darkMock ? 0xFF86EFAC : 0xFF15803D), c[0], 4.5);
+        int num = Ui.ensureContrast(number != 0 ? number
+                : (darkMock ? 0xFFFDBA74 : 0xFFC2410C), c[0], 4.5);
         android.text.SpannableString codeSpan =
                 new android.text.SpannableString("def hello():");
         codeSpan.setSpan(new android.text.style.ForegroundColorSpan(kw),
                 0, 3, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        codeSpan.setSpan(new android.text.style.ForegroundColorSpan(c[3]),
+        codeSpan.setSpan(new android.text.style.ForegroundColorSpan(fg),
                 3, codeSpan.length(),
                 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        TextView code = Ui.text(this, "", 11, c[3], true);
+        TextView code = Ui.text(this, "", 11, fg, true);
         code.setText(codeSpan);
         code.setTypeface(Ui.typeface(this, true, true));
-        inner.addView(code);
+        mock.addView(code);
         android.text.SpannableString code2Span =
-                new android.text.SpannableString("    return 42");
+                new android.text.SpannableString("    return \"hi\", 42");
         code2Span.setSpan(new android.text.style.ForegroundColorSpan(kw),
                 4, 10, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        code2Span.setSpan(new android.text.style.ForegroundColorSpan(str),
+                11, 15, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         code2Span.setSpan(new android.text.style.ForegroundColorSpan(num),
-                11, 13, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        TextView code2 = Ui.text(this, "", 11, c[3], false);
+                17, 19, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView code2 = Ui.text(this, "", 11, fg, false);
         code2.setText(code2Span);
         code2.setTypeface(Ui.typeface(this, true, false));
-        inner.addView(code2);
-        LinearLayout.LayoutParams ip = Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        ip.topMargin = Ui.dp(this, 6);
-        mock.addView(inner, ip);
+        mock.addView(code2);
         LinearLayout btnRow = Ui.row(this);
         TextView btn = Ui.text(this, "运行", 11,
                 Ui.contrastText(c[2]), true);
@@ -444,7 +588,7 @@ public class SettingsActivity extends Activity {
         btn.setPadding(Ui.dp(this, 12), Ui.dp(this, 4),
                 Ui.dp(this, 12), Ui.dp(this, 4));
         btnRow.addView(btn);
-        TextView chip = Ui.text(this, "已选中", 11, c[3], false);
+        TextView chip = Ui.text(this, "已选中", 11, fg, false);
         chip.setBackground(Ui.bg(c[4], 6, this));
         chip.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
                 Ui.dp(this, 8), Ui.dp(this, 4));
@@ -461,7 +605,30 @@ public class SettingsActivity extends Activity {
         return mock;
     }
 
+    /** Audit P2-85: shared hub nav for the three theme pages,
+     *  so 预设 / 自定义 / 风格包 switch in place instead of
+     *  back-to-appearance round trips. Current row is inert
+     *  and labelled 当前. */
+    private void themeHubNav(LinearLayout list, String current) {
+        LinearLayout nav = group();
+        nav.addView(valueRow(R.drawable.ic_palette, "预设主题", "",
+                "style-theme".equals(current) ? "当前" : styleName(),
+                v -> { if (!"style-theme".equals(current)) showCategory("style-theme"); }));
+        nav.addView(insetDivider());
+        nav.addView(valueRow(R.drawable.ic_edit, "自定义主题", "",
+                "style-custom".equals(current) ? "当前"
+                        : prefs.activeCustomTheme().isEmpty() ? "未启用"
+                        : prefs.activeCustomTheme(),
+                v -> { if (!"style-custom".equals(current)) showCategory("style-custom"); }));
+        nav.addView(insetDivider());
+        nav.addView(valueRow(R.drawable.ic_share, "风格包", "",
+                "style-pack".equals(current) ? "当前" : "管理",
+                v -> { if (!"style-pack".equals(current)) showCategory("style-pack"); }));
+        list.addView(nav);
+    }
+
     private void buildStyleThemePage(LinearLayout list) {
+        themeHubNav(list, "style-theme");
         for (String[] st : Ui.STYLES) {
             boolean selected = st[0].equals(prefs.styleTheme())
                     && prefs.activeCustomTheme().isEmpty();
@@ -479,11 +646,19 @@ public class SettingsActivity extends Activity {
         }
     }
 
-    private View shapeMock(int cardR, int winR, int iconR, int shadow,
+    private View shapeMock(int cardR, int winR, int iconR,
                            int border, boolean vertical) {
         LinearLayout mock = Ui.col(this);
-        mock.setBackground(Ui.bgStrokeWidth(Ui.BG, Ui.panelBorder(), winR, 1.5f, this));
-        mock.setMinimumHeight(Ui.dp(this, 132));
+        // Preview the real floating panel (audit P2-88): panel
+        // tint + panel border like Ui.panelBg, not page BG; the
+        // inner card stroke follows the border setting, and the
+        // buttons below mirror the real dialog buttons.
+        mock.setBackground(Ui.bgStrokeWidth(Ui.panelColor(),
+                Ui.panelBorder(), winR, 1.5f, this));
+        // 298b: same compact-height trim as themeMock;
+        // shapeMock/info pair side by side, keep equal.
+        mock.setMinimumHeight(Ui.dp(this,
+                Ui.isCompactHeight(this) ? 104 : 132));
         mock.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
                 Ui.dp(this, 10), Ui.dp(this, 10));
         LinearLayout inner = Ui.col(this);
@@ -512,14 +687,14 @@ public class SettingsActivity extends Activity {
         mock.addView(inner);
         LinearLayout btns = vertical ? Ui.col(this) : Ui.row(this);
         TextView ok = Ui.text(this, "确定", 12,
-                Ui.contrastText(Ui.BLUE_DARK), true);
+                Ui.contrastText(Ui.BLUE), true);
         ok.setGravity(Gravity.CENTER);
-        ok.setBackground(Ui.bg(Ui.BLUE_DARK, Math.min(iconR, 10), this));
+        ok.setBackground(Ui.bg(Ui.BLUE, 8, this));
         ok.setPadding(Ui.dp(this, 14), Ui.dp(this, 6),
                 Ui.dp(this, 14), Ui.dp(this, 6));
-        TextView cancel = Ui.text(this, "取消", 12, Ui.TEXT, false);
+        TextView cancel = Ui.text(this, "取消", 12, Ui.MUTED, false);
         cancel.setGravity(Gravity.CENTER);
-        cancel.setBackground(Ui.bg(Ui.TRACK, Math.min(iconR, 10), this));
+        cancel.setBackground(null);
         cancel.setPadding(Ui.dp(this, 14), Ui.dp(this, 6),
                 Ui.dp(this, 14), Ui.dp(this, 6));
         if (vertical) {
@@ -547,70 +722,245 @@ public class SettingsActivity extends Activity {
 
     private void buildShapePage(LinearLayout list) {
         Object[][] presets = {
-                {"classic", "经典", 14, 24, 12, 0, 1, "horizontal"},
-                {"rounded", "大圆角", 24, 36, 20, 0, 1, "horizontal"},
-                {"sharp", "锐利直角", 2, 4, 2, 0, 1, "horizontal"},
-                {"soft", "柔和卡片", 20, 28, 16, 0, 0, "horizontal"},
-                {"flat", "扁平无影", 12, 20, 10, 0, 0, "horizontal"},
-                {"outline", "描边窗口", 16, 24, 12, 0, 3, "vertical"}};
+                {"classic", "经典", 14, 24, 12, 1, "horizontal"},
+                {"rounded", "大圆角", 24, 36, 20, 1, "horizontal"},
+                {"sharp", "锐利直角", 2, 4, 2, 1, "horizontal"},
+                {"soft", "柔和卡片", 20, 28, 16, 0, "horizontal"},
+                {"flat", "扁平无影", 12, 20, 10, 0, "horizontal"},
+                {"outline", "描边窗口", 16, 24, 12, 3, "vertical"}};
         for (Object[] pr : presets) {
             boolean selected = pr[0].equals(prefs.shapeStyle());
             list.addView(presetCard((String) pr[1], selected,
                     shapeMock((int) pr[2], (int) pr[3], (int) pr[4],
-                            (int) pr[5], (int) pr[6],
-                            "vertical".equals(pr[7])),
+                            (int) pr[5], "vertical".equals(pr[6])),
                     () -> applyShape((String) pr[0], (int) pr[2],
                             (int) pr[3], (int) pr[4], (int) pr[5],
-                            (int) pr[6], (String) pr[7])));
+                            (String) pr[6])));
         }
         boolean customSel = "custom".equals(prefs.shapeStyle());
         list.addView(presetCard("自定义设计", customSel,
                 shapeMock(prefs.cardRadius(), prefs.windowRadius(),
-                        prefs.iconCorner(), prefs.shadowLevel(),
-                        prefs.borderWidth(),
+                        prefs.iconCorner(), prefs.borderWidth(),
                         "vertical".equals(prefs.buttonLayout())),
-                () -> designShape(0, new int[5])));
+                () -> designShape()));
     }
 
     private void buildFontPage(LinearLayout list) {
-        list.addView(section("界面字体", true));
+        // Audit P2-91/92: import pinned to the top (was the
+        // last row under 字重与行高), a search field filters
+        // both ~14-row sections in place, and an imported
+        // font can be deleted here to restore the defaults.
+        list.addView(section("导入字体", true));
+        LinearLayout importGroup = group();
+        boolean hasCustom = !prefs.customFontPath().isEmpty();
+        importGroup.addView(valueRow(R.drawable.ic_import, "导入字体文件",
+                "导入时选择应用到界面、代码或两者",
+                hasCustom ? "已导入" : "未导入",
+                v -> chooseFontImportScope(v)));
+        if (hasCustom) {
+            boolean uiCustom = "custom".equals(prefs.uiFont());
+            boolean codeCustom = "custom".equals(prefs.codeFont());
+            String using = uiCustom && codeCustom ? "界面和代码"
+                    : uiCustom ? "界面" : codeCustom ? "代码" : "";
+            importGroup.addView(insetDivider());
+            importGroup.addView(valueRow(R.drawable.ic_close, "删除导入字体",
+                    using.isEmpty() ? "删除后恢复默认字体"
+                            : "正在用于" + using + "，删除后恢复默认",
+                    "", v -> confirmDeleteCustomFont()));
+        }
+        list.addView(importGroup);
+
+        LinearLayout searchRow = Ui.row(this);
+        searchRow.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 2));
+        EditText search = new EditText(this);
+        search.setHint(I18n.t(this, "搜索字体"));
+        search.setSingleLine(true);
+        search.setTextSize(14);
+        search.setTextColor(Ui.TEXT);
+        search.setHintTextColor(Ui.MUTED);
+        search.setTypeface(Ui.typeface(this, false, false));
+        search.setBackground(Ui.bgStrokeWidth(Ui.TRACK, Ui.panelBorder(),
+                Math.min(Ui.R_CTRL, 10), 1.5f, this));
+        search.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 12), Ui.dp(this, 10));
+        search.setMinHeight(Ui.dp(this, 44));
+        search.setContentDescription("搜索字体");
+        TextView clear = Ui.text(this, "清除", 13, Ui.BLUE_DARK, true);
+        clear.setGravity(Gravity.CENTER);
+        clear.setMinHeight(Ui.dp(this, 44));
+        // Landscape21: two glyphs + padding landed under
+        // the 44dp width floor.
+        clear.setMinWidth(Ui.dp(this, 44));
+        clear.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
+                Ui.dp(this, 4), Ui.dp(this, 8));
+        clear.setClickable(true);
+        Ui.addRipple(clear, 0);
+        clear.setVisibility(View.GONE);
+        clear.setOnClickListener(v -> search.setText(""));
+        searchRow.addView(search, Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        searchRow.addView(clear);
+        list.addView(searchRow);
+
+        TextView uiSection = section("界面字体", false);
+        list.addView(uiSection);
         LinearLayout uiGroup = group();
-        boolean first = true;
-        for (String[] f : Ui.FONTS) {
-            if ("custom".equals(f[0]) && prefs.customFontPath().isEmpty()) continue;
-            if (!first) uiGroup.addView(insetDivider());
-            first = false;
-            uiGroup.addView(fontRow(f, false));
-        }
         list.addView(uiGroup);
-        list.addView(section("代码字体", false));
+        TextView codeSection = section("代码字体", false);
+        list.addView(codeSection);
         LinearLayout codeGroup = group();
-        first = true;
-        for (String[] f : Ui.FONTS) {
-            if ("custom".equals(f[0]) && prefs.customFontPath().isEmpty()) continue;
-            if (!first) codeGroup.addView(insetDivider());
-            first = false;
-            codeGroup.addView(fontRow(f, true));
-        }
         list.addView(codeGroup);
+        TextView noMatch = Ui.text(this,
+                "没有匹配的字体，换个关键词或清除搜索", 13, Ui.MUTED, false);
+        noMatch.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        noMatch.setVisibility(View.GONE);
+        list.addView(noMatch);
+        // Debounced (295 hot-path): each keystroke removed
+        // and rebuilt both font groups (56 rows with
+        // typefaces/ripples) even though only the settled
+        // query is ever read. Focus stays in the field --
+        // the groups below rebuild in place, as before --
+        // and the clear affordance still flips instantly
+        // in the watcher.
+        Runnable renderFonts = () -> {
+            if (isFinishing() || isDestroyed()) return;
+            String q = search.getText().toString().trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            clear.setVisibility(q.isEmpty() ? View.GONE : View.VISIBLE);
+            int uiShown = fillFontGroup(uiGroup, false, q);
+            int codeShown = fillFontGroup(codeGroup, true, q);
+            uiSection.setVisibility(uiShown > 0 ? View.VISIBLE : View.GONE);
+            codeSection.setVisibility(codeShown > 0 ? View.VISIBLE : View.GONE);
+            noMatch.setVisibility(uiShown + codeShown == 0
+                    ? View.VISIBLE : View.GONE);
+        };
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                boolean blank = true;
+                for (int i = 0; i < e.length(); i++) {
+                    if (e.charAt(i) > ' ') { blank = false; break; }
+                }
+                clear.setVisibility(blank
+                        ? View.GONE : View.VISIBLE);
+                search.removeCallbacks(renderFonts);
+                search.postDelayed(renderFonts, 120);
+            }
+        });
+        renderFonts.run();
+
         list.addView(section("字重与行高", false));
         LinearLayout metrics = group();
         metrics.addView(valueRow(R.drawable.ic_text, "字重", "",
                 String.valueOf(prefs.fontWeight()),
-                v -> showFontMetricsMenu(v)));
+                v -> showFontMetricsMenu(v, true)));
         metrics.addView(insetDivider());
         metrics.addView(valueRow(R.drawable.ic_text, "行高", "",
                 String.valueOf(prefs.lineHeight()),
-                v -> showFontMetricsMenu(v)));
-        metrics.addView(insetDivider());
-        metrics.addView(valueRow(R.drawable.ic_import, "导入字体文件", "",
-                prefs.customFontPath().isEmpty() ? "未导入" : "已导入",
-                v -> importFont()));
+                v -> showFontMetricsMenu(v, false)));
         list.addView(metrics);
+        // 277, audit P2-83: land on the section the user tapped
+        // on the appearance page instead of always the top.
+        // Consumed once so later rebuilds (rotation) keep place.
+        if (fontFocusCode != null && scroll != null) {
+            final View target = fontFocusCode ? codeSection : uiSection;
+            fontFocusCode = null;
+            scroll.post(() -> scroll.scrollTo(0, Math.max(0,
+                    target.getTop() - Ui.dp(this, 8))));
+        }
     }
 
-    private View fontRow(String[] f, boolean code) {
-        boolean selected = f[0].equals(code ? prefs.codeFont() : prefs.uiFont());
+    /** Fill one font section, honouring the search query;
+     *  returns how many rows are shown. */
+    // Pre-lowercased font names (290 hot-path): the search
+    // watcher refills both groups per keystroke and used to
+    // toLowerCase every name/id plus re-read three prefs
+    // (SP map lookups) per row.
+    private static String[] fontNameLower, fontIdLower;
+
+    private int fillFontGroup(LinearLayout group, boolean code, String q) {
+        group.removeAllViews();
+        if (fontNameLower == null) {
+            fontNameLower = new String[Ui.FONTS.length];
+            fontIdLower = new String[Ui.FONTS.length];
+            for (int i = 0; i < Ui.FONTS.length; i++) {
+                fontNameLower[i] = Ui.FONTS[i][1]
+                        .toLowerCase(java.util.Locale.ROOT);
+                fontIdLower[i] = Ui.FONTS[i][0]
+                        .toLowerCase(java.util.Locale.ROOT);
+            }
+        }
+        boolean hasCustom = !prefs.customFontPath().isEmpty();
+        String selectedFont = code ? prefs.codeFont() : prefs.uiFont();
+        int shown = 0;
+        for (int i = 0; i < Ui.FONTS.length; i++) {
+            String[] f = Ui.FONTS[i];
+            if ("custom".equals(f[0]) && !hasCustom) continue;
+            if (!q.isEmpty()
+                    && !fontNameLower[i].contains(q)
+                    && !fontIdLower[i].contains(q)) {
+                continue;
+            }
+            if (shown > 0) group.addView(insetDivider());
+            group.addView(fontRow(f, code, selectedFont));
+            shown++;
+        }
+        return shown;
+    }
+
+    /** Audit P2-92: pick the import target up front instead
+     *  of silently overwriting both fonts. */
+    private void chooseFontImportScope(View anchor) {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_text, "界面和代码",
+                "需要中文字形", () -> {
+            pendingFontScope = "both"; importFont();
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_text, "仅界面字体",
+                "需要中文字形，代码字体不变", () -> {
+            pendingFontScope = "ui"; importFont();
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_code, "仅代码字体",
+                "不要求中文，界面字体不变", () -> {
+            pendingFontScope = "code"; importFont();
+        }));
+        Ui.showMenu(this, anchor, "导入字体应用到", items, false);
+    }
+
+    /** Audit P2-91/92: delete the imported font and restore
+     *  whichever side was using it to its default. */
+    private void confirmDeleteCustomFont() {
+        boolean uiCustom = "custom".equals(prefs.uiFont());
+        boolean codeCustom = "custom".equals(prefs.codeFont());
+        String using = uiCustom && codeCustom ? "界面和代码"
+                : uiCustom ? "界面" : codeCustom ? "代码" : "";
+        Ui.showDialog(this, "删除导入字体？",
+                using.isEmpty() ? "删除后恢复默认字体。"
+                        : "它正在用于" + using + "，删除后恢复默认字体。",
+                "删除", true, () -> {
+            java.io.File dir = new java.io.File(getFilesDir(), "fonts");
+            for (String name : new String[]{"custom-font.ttf",
+                    "custom-font.bak", "custom-font.tmp"}) {
+                java.io.File f = new java.io.File(dir, name);
+                if (f.exists()) f.delete();
+            }
+            String path = prefs.customFontPath();
+            if (!path.isEmpty()) {
+                java.io.File f = new java.io.File(path);
+                if (f.exists()) f.delete();
+            }
+            prefs.setCustomFontPath("");
+            if (uiCustom) prefs.setUiFont("system");
+            if (codeCustom) prefs.setCodeFont("monospace");
+            Ui.notice(this, "已删除导入字体，恢复默认");
+            recreate();
+        });
+    }
+
+    private View fontRow(String[] f, boolean code,
+            String selectedFont) {
+        boolean selected = f[0].equals(selectedFont);
         LinearLayout row = Ui.row(this);
         row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         LinearLayout texts = Ui.col(this);
@@ -640,6 +990,7 @@ public class SettingsActivity extends Activity {
     }
 
     private void buildCustomPage(LinearLayout list) {
+        themeHubNav(list, "style-custom");
         org.json.JSONArray arr = customArray();
         if (arr.length() == 0) {
             TextView empty = Ui.text(this,
@@ -657,11 +1008,16 @@ public class SettingsActivity extends Activity {
                     parseHex(o.optString("accent"), Ui.BLUE_DARK),
                     parseHex(o.optString("text"), Ui.TEXT),
                     Ui.TRACK};
+            final org.json.JSONObject themeObj = o;
             list.addView(presetCard(name, selected,
-                    themeMock(c, Ui.luminance(c[0]) < 0.18), () -> {
+                    themeMock(c, Ui.luminance(c[0]) < 0.18,
+                            parseHex(o.optString("keyword"), 0),
+                            parseHex(o.optString("string"), 0),
+                            parseHex(o.optString("number"), 0)), () -> {
                         prefs.setActiveCustomTheme(name);
                         Ui.recreateForTheme(this);
-                    }));
+                    }, anchor -> showCustomThemeActions(
+                            anchor, themeObj, name, selected)));
         }
         LinearLayout actions = group();
         LinearLayout.LayoutParams ap = Ui.lp(
@@ -672,7 +1028,7 @@ public class SettingsActivity extends Activity {
         actions.addView(valueRow(R.drawable.ic_edit, "新建 / 设计主题", "",
                 "", v -> designTheme(null)));
         actions.addView(insetDivider());
-        actions.addView(valueRow(R.drawable.ic_import, "导入 / 编辑 / 分享 / 删除", "",
+        actions.addView(valueRow(R.drawable.ic_import, "导入 / 管理全部主题", "",
                 "", v -> showCustomThemeMenu(v)));
         if (!prefs.activeCustomTheme().isEmpty()) {
             actions.addView(insetDivider());
@@ -694,6 +1050,7 @@ public class SettingsActivity extends Activity {
     }
 
     private void buildPackPage(LinearLayout list) {
+        themeHubNav(list, "style-pack");
         TextView cur = Ui.text(this, "当前：" + styleName() + " · "
                 + shapeName() + " · " + fontLabel(prefs.uiFont()),
                 13, Ui.MUTED, false);
@@ -713,8 +1070,7 @@ public class SettingsActivity extends Activity {
         srp.topMargin = Ui.dp(this, 8);
         shapeRow.setLayoutParams(srp);
         shapeRow.addView(shapeMock(prefs.cardRadius(), prefs.windowRadius(),
-                        prefs.iconCorner(), prefs.shadowLevel(),
-                        prefs.borderWidth(),
+                        prefs.iconCorner(), prefs.borderWidth(),
                         "vertical".equals(prefs.buttonLayout())),
                 Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         shapeRow.addView(Ui.spacer(this, 8, 1));
@@ -722,7 +1078,8 @@ public class SettingsActivity extends Activity {
         info.setBackground(Ui.panelBg(10, this));
         info.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
                 Ui.dp(this, 12), Ui.dp(this, 10));
-        info.setMinimumHeight(Ui.dp(this, 132));
+        info.setMinimumHeight(Ui.dp(this,
+                Ui.isCompactHeight(this) ? 104 : 132));
         info.addView(Ui.text(this, "包含内容", 13, Ui.TEXT, true));
         TextView detail = Ui.text(this,
                 "主题 · 形状 · 字体\n字重行高 · 编辑器主题\n横屏与旋转设置",
@@ -755,7 +1112,8 @@ public class SettingsActivity extends Activity {
         list.addView(section("编辑", true));
         LinearLayout editorGroup = group();
         editorGroup.addView(seekRow(R.drawable.ic_edit, "字号", "编辑器代码大小",
-                12, 22, Math.round(prefs.fontSize()), v -> prefs.setFontSize(v)));
+                12, 22, Math.round(prefs.fontSize()), fmtSize(prefs.fontSize()),
+                v -> prefs.setFontSize(v)));
         editorGroup.addView(insetDivider());
         editorGroup.addView(seekRow(R.drawable.ic_code, "Tab 宽度", "缩进空格数",
                 2, 8, prefs.tabWidth(), v -> prefs.setTabWidth(v)));
@@ -805,9 +1163,16 @@ public class SettingsActivity extends Activity {
                 new java.util.ArrayList<>(prefs.disabledIssueCodes());
         java.util.Collections.sort(disabled);
         if (disabled.isEmpty()) {
+            // Audit P3-138: empty state is plain explanation
+            // text, not a valueRow shaped like a tappable row.
             analysisGroup.addView(insetDivider());
-            analysisGroup.addView(valueRow(R.drawable.ic_info, "已禁用的消息",
-                    "在编辑器点错误/警告详情可禁用某类消息", "无", null));
+            TextView none = Ui.text(this,
+                    "已禁用的消息：无。在编辑器点错误/警告详情可禁用某类消息。",
+                    12, Ui.MUTED, false);
+            none.setPadding(Ui.dp(this, 46), Ui.dp(this, 8),
+                    Ui.dp(this, 4), Ui.dp(this, 8));
+            none.setLineSpacing(0, 1.35f);
+            analysisGroup.addView(none);
         } else {
             for (String key : disabled) {
                 analysisGroup.addView(insetDivider());
@@ -862,7 +1227,8 @@ public class SettingsActivity extends Activity {
         list.addView(section("终端与装包", true));
         LinearLayout sysGroup = group();
         sysGroup.addView(seekRow(R.drawable.ic_terminal, "终端字号", "终端与控制台输出",
-                11, 20, Math.round(prefs.termFontSize()), v -> prefs.setTermFontSize(v)));
+                11, 20, Math.round(prefs.termFontSize()), fmtSize(prefs.termFontSize()),
+                v -> prefs.setTermFontSize(v)));
         sysGroup.addView(insetDivider());
         sysGroup.addView(valueRow(R.drawable.ic_package, "Pip 装包源",
                 "默认清华 · 终端 pip 同步使用", pipSourceName(),
@@ -870,7 +1236,8 @@ public class SettingsActivity extends Activity {
         sysGroup.addView(insetDivider());
         sysGroup.addView(valueRow(R.drawable.ic_code, "解释器名称", "解释器页显示的名字",
                 prefs.interpreterName(), v -> Ui.showInputDialog(this, "解释器名称",
-                        "如 PyNova Python " + BuildConfig.PY_VERSION, prefs.interpreterName(), "保存", value -> {
+                        "如 PyNova Python " + BuildConfig.PY_VERSION, prefs.interpreterName(), "保存",
+                        value -> value.trim().isEmpty() ? "解释器名称不能为空" : null, value -> {
                             if (!value.trim().isEmpty()) {
                                 prefs.setInterpreterName(value.trim());
                                 recreate();
@@ -883,6 +1250,11 @@ public class SettingsActivity extends Activity {
         sysGroup.addView(valueRow(R.drawable.ic_terminal, "自定义 Shell 路径", "终端启动的 shell",
                 prefs.shellPath(), v -> Ui.showInputDialog(this, "自定义 Shell 路径",
                         "/system/bin/sh", prefs.shellPath(), "保存", value -> {
+                            String path = value.trim();
+                            if (path.isEmpty()) path = "/system/bin/sh";
+                            return new java.io.File(path).exists() ? null
+                                    : "这个路径不存在，没有保存";
+                        }, value -> {
                             String path = value.trim();
                             if (path.isEmpty()) path = "/system/bin/sh";
                             if (!new java.io.File(path).exists()) {
@@ -920,16 +1292,18 @@ public class SettingsActivity extends Activity {
             } else if (model != null && !model.isEmpty()) {
                 summary = model;
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            // Audit P3-137: a read failure used to masquerade as
+            // "未设置", misleading users who had configured AI.
+            summary = "读取失败，点按重试";
+        }
         LinearLayout aiGroup = group();
+        // Audit P2-86: "AI 设置" and "当前默认模型" both opened
+        // AiSettings; merge into one row carrying the current
+        // default model as its value.
         aiGroup.addView(valueRow(R.drawable.ic_sparkle, "AI 设置",
-                "供应商、模型、助手与 MCP 服务器", "",
+                "供应商、模型、助手与 MCP 服务器 · 右侧为当前默认模型", summary,
                 v -> startActivity(new Intent(this, AiSettingsActivity.class))));
-        aiGroup.addView(insetDivider());
-        aiGroup.addView(valueRow(R.drawable.ic_model, "当前默认模型",
-                "聊天与代码辅助默认使用", summary,
-                v -> startActivity(new Intent(this, AiSettingsActivity.class)
-                        .putExtra("focus", "picker"))));
         aiGroup.addView(insetDivider());
         aiGroup.addView(valueRow(R.drawable.ic_sparkle, "打开 AI 聊天",
                 "流式回答，记录只存本机", "",
@@ -965,7 +1339,9 @@ public class SettingsActivity extends Activity {
 
         list.addView(section("法律信息", false));
         LinearLayout aboutGroup = group();
-        aboutGroup.addView(valueRow(R.drawable.ic_info, "关于 PyNova", "版本 " + BuildConfig.VERSION_NAME + " · Python " + BuildConfig.PY_VERSION,
+        // 277, audit P2-87: version/Python already shown in the
+        // header row above; don't repeat them here.
+        aboutGroup.addView(valueRow(R.drawable.ic_info, "关于 PyNova", "功能介绍与更新",
                 "", v -> startActivity(new Intent(this, AboutActivity.class))));
         aboutGroup.addView(insetDivider());
         aboutGroup.addView(valueRow(R.drawable.ic_lock, "隐私政策", "数据只存本机",
@@ -1112,12 +1488,6 @@ public class SettingsActivity extends Activity {
         option.setBackground(bg);
     }
 
-    private String fontName(String key) {
-        if ("serif".equals(key)) return "衬线";
-        if ("sans".equals(key)) return "无衬线";
-        return "等宽";
-    }
-
 
     private String styleName() {
         for (String[] st : Ui.STYLES) if (st[0].equals(prefs.styleTheme())) return st[1];
@@ -1138,42 +1508,24 @@ public class SettingsActivity extends Activity {
         }
         Ui.showMenu(this, anchor, "语言与地区", items, false);
     }
-    private void showStyleMenu(View anchor) {
+    private void showFontMetricsMenu(View anchor, boolean weight) {
+        // Each row adjusts only itself (audit P2-84): the weight
+        // row no longer opens a mixed weight+line-height menu.
         java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-        for (String[] st : Ui.STYLES) {
-            items.add(new Ui.MenuItem(R.drawable.ic_palette, st[1],
-                    st[0].equals(prefs.styleTheme()) && prefs.activeCustomTheme().isEmpty() ? "当前" : null, () -> {
-                prefs.setStyleTheme(st[0]);
-                prefs.setActiveCustomTheme("");
-                Ui.recreateForTheme(this);
-            }));
+        if (weight) {
+            for (int w : new int[]{300, 400, 500, 600, 700}) {
+                items.add(new Ui.MenuItem(R.drawable.ic_text, "字重 " + w,
+                        w == prefs.fontWeight() ? "当前" : null,
+                        () -> { prefs.setFontWeight(w); recreate(); }));
+            }
+        } else {
+            for (float h : new float[]{1.15f, 1.35f, 1.55f, 1.8f}) {
+                items.add(new Ui.MenuItem(R.drawable.ic_text, "行高 " + h,
+                        Math.abs(h - prefs.lineHeight()) < 0.01f ? "当前" : null,
+                        () -> { prefs.setLineHeight(h); recreate(); }));
+            }
         }
-        Ui.showMenu(this, anchor, "主题风格", items, false);
-    }
-    private void showUiFontMenu(View anchor, boolean code) {
-        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-        for (String[] f : Ui.FONTS) {
-            if ("custom".equals(f[0]) && prefs.customFontPath().isEmpty()) continue;
-            items.add(new Ui.MenuItem(R.drawable.ic_text, f[1] + "  Aa 中文 123",
-                    f[0].equals(code ? prefs.codeFont() : prefs.uiFont()) ? "当前" : null, () -> {
-                if (code) prefs.setCodeFont(f[0]); else prefs.setUiFont(f[0]);
-                recreate();
-            }));
-        }
-        Ui.showMenu(this, anchor, code ? "代码字体" : "界面字体", items, false);
-    }
-    private void showFontMetricsMenu(View anchor) {
-        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-        for (int w : new int[]{300, 400, 500, 600, 700}) {
-            items.add(new Ui.MenuItem(R.drawable.ic_text, "字重 " + w,
-                    w == prefs.fontWeight() ? "当前" : null, () -> { prefs.setFontWeight(w); recreate(); }));
-        }
-        for (float h : new float[]{1.15f, 1.35f, 1.55f, 1.8f}) {
-            items.add(new Ui.MenuItem(R.drawable.ic_text, "行高 " + h,
-                    Math.abs(h - prefs.lineHeight()) < 0.01f ? "当前" : null,
-                    () -> { prefs.setLineHeight(h); recreate(); }));
-        }
-        Ui.showMenu(this, anchor, "字重与行高", items, false);
+        Ui.showMenu(this, anchor, weight ? "字重" : "行高", items, false);
     }
     private void importFont() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -1185,6 +1537,7 @@ public class SettingsActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != 4107 || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final String scope = pendingFontScope;
         exec.execute(() -> {
             java.io.File tmp = null;
             try {
@@ -1224,10 +1577,17 @@ public class SettingsActivity extends Activity {
                 if (tf == null) throw new java.io.IOException("bad font");
                 android.graphics.Paint paint = new android.graphics.Paint();
                 paint.setTypeface(tf); paint.setTextSize(32f);
+                // Audit P2-92: Chinese glyphs only gate fonts
+                // that will render the UI; a code-only font
+                // just needs Latin/digits.
+                boolean needChinese = !"code".equals(scope);
+                // minSdk 24: hasGlyph (API 23) always present.
                 if (paint.measureText("PyNova 中文 123") <= 0
-                        || (android.os.Build.VERSION.SDK_INT >= 23
-                            && (!paint.hasGlyph("中") || !paint.hasGlyph("文")))) {
-                    throw new java.io.IOException("font lacks Chinese glyphs");
+                        || (needChinese
+                            ? (!paint.hasGlyph("中") || !paint.hasGlyph("文"))
+                            : (!paint.hasGlyph("A") || !paint.hasGlyph("0")))) {
+                    throw new java.io.IOException(needChinese
+                            ? "font lacks Chinese glyphs" : "bad font");
                 }
                 java.io.File out = new java.io.File(dir, "custom-font.ttf");
                 java.io.File bak = new java.io.File(dir, "custom-font.bak");
@@ -1241,18 +1601,76 @@ public class SettingsActivity extends Activity {
                 }
                 if (bak.exists()) bak.delete();
                 prefs.setCustomFontPath(out.getAbsolutePath());
-                prefs.setUiFont("custom");
-                prefs.setCodeFont("custom");
-                ui.post(() -> { Ui.notice(this, "字体已导入并启用"); recreate(); });
+                if (!"code".equals(scope)) prefs.setUiFont("custom");
+                if (!"ui".equals(scope)) prefs.setCodeFont("custom");
+                String applied = "code".equals(scope) ? "代码字体"
+                        : "ui".equals(scope) ? "界面字体" : "界面和代码字体";
+                ui.post(() -> {
+                    Ui.notice(this, "字体已导入并用于" + applied);
+                    recreate();
+                });
             } catch (Exception e) {
                 if (tmp != null && tmp.exists()) tmp.delete();
-                ui.post(() -> Ui.notice(this, "字体导入失败，现有字体未改"));
+                boolean lacksChinese = e.getMessage() != null
+                        && e.getMessage().contains("Chinese");
+                ui.post(() -> Ui.notice(this, lacksChinese
+                        ? "字体缺少中文字形，未导入；可改选「仅代码字体」"
+                        : "字体导入失败，现有字体未改"));
             }
         });
     }
     private org.json.JSONArray customArray() {
         try { return new org.json.JSONArray(prefs.customThemes()); }
         catch (Exception e) { return new org.json.JSONArray(); }
+    }
+    /** One theme's actions, shared by the card ⋮ button and
+     *  the manage-all menu submenu (audit P1-22/P2-93): each
+     *  theme is one row; 启用/编辑/分享/删除 live inside it
+     *  instead of four flattened rows per theme. */
+    private java.util.List<Ui.MenuItem> customThemeActions(
+            org.json.JSONObject o, String name, boolean activeTheme) {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_check,
+                activeTheme ? "正在使用" : "启用",
+                activeTheme ? "当前" : null, () -> {
+            prefs.setActiveCustomTheme(name);
+            Ui.recreateForTheme(this);
+        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_edit, "编辑",
+                null, () -> designTheme(o)));
+        items.add(new Ui.MenuItem(R.drawable.ic_share, "分享",
+                "导出 JSON", () -> shareTheme(o)));
+        items.add(new Ui.MenuItem(R.drawable.ic_close, "删除", true,
+                () -> confirmDeleteCustomTheme(name, activeTheme)));
+        return items;
+    }
+    private void showCustomThemeActions(View anchor,
+            org.json.JSONObject o, String name, boolean activeTheme) {
+        Ui.showMenu(this, anchor, name,
+                customThemeActions(o, name, activeTheme), false);
+    }
+    private void confirmDeleteCustomTheme(String name,
+                                          boolean activeTheme) {
+        Ui.showDialog(this, "删除自定义主题？",
+                "删除「" + name + "」后不可恢复。"
+                        + (activeTheme
+                                ? "它正在使用，删除后切回默认主题。"
+                                : ""),
+                "删除", true, () -> {
+            org.json.JSONArray arr = customArray();
+            org.json.JSONArray next = new org.json.JSONArray();
+            for (int j = 0; j < arr.length(); j++) {
+                org.json.JSONObject x = arr.optJSONObject(j);
+                if (x != null && !name.equals(x.optString("name"))) {
+                    next.put(x);
+                }
+            }
+            prefs.setCustomThemes(next.toString());
+            if (name.equals(prefs.activeCustomTheme())) {
+                prefs.setActiveCustomTheme("");
+            }
+            Ui.recreateForTheme(this);
+        });
     }
     private void showCustomThemeMenu(View anchor) {
         java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
@@ -1262,26 +1680,21 @@ public class SettingsActivity extends Activity {
             org.json.JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
             String name = o.optString("name");
-            items.add(new Ui.MenuItem(R.drawable.ic_sparkle, name,
-                    name.equals(prefs.activeCustomTheme()) ? "当前使用" : "点按启用，长按菜单编辑", () -> {
-                prefs.setActiveCustomTheme(name);
-                Ui.recreateForTheme(this);
-            }));
-            items.add(new Ui.MenuItem(R.drawable.ic_edit, "编辑 " + name, null, () -> designTheme(o)));
-            items.add(new Ui.MenuItem(R.drawable.ic_share, "分享 " + name, "导出 JSON", () -> shareTheme(o)));
-            items.add(new Ui.MenuItem(R.drawable.ic_close, "删除 " + name, null, () -> {
-                org.json.JSONArray next = new org.json.JSONArray();
-                for (int j = 0; j < arr.length(); j++) {
-                    org.json.JSONObject x = arr.optJSONObject(j);
-                    if (x != null && !name.equals(x.optString("name"))) next.put(x);
-                }
-                prefs.setCustomThemes(next.toString());
-                if (name.equals(prefs.activeCustomTheme())) prefs.setActiveCustomTheme("");
-                Ui.recreateForTheme(this);
-            }));
+            boolean activeTheme = name.equals(prefs.activeCustomTheme());
+            items.add(Ui.MenuItem.sub(R.drawable.ic_sparkle,
+                    activeTheme ? name + "（当前使用）" : name,
+                    customThemeActions(o, name, activeTheme)));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_import, "导入主题 JSON", "粘贴分享的主题", () ->
                 Ui.showInputDialog(this, "导入主题", "粘贴主题 JSON", "", "导入", value -> {
+                    try {
+                        if (value.length() > 65536) return "主题 JSON 太大";
+                        org.json.JSONObject o = new org.json.JSONObject(value.trim());
+                        return validCustomTheme(o) ? null : "主题 JSON 格式不对";
+                    } catch (Exception e) {
+                        return "主题 JSON 格式不对";
+                    }
+                }, value -> {
                     try {
                         if (value.length() > 65536) throw new Exception("too large");
                         org.json.JSONObject o = new org.json.JSONObject(value.trim());
@@ -1314,82 +1727,355 @@ public class SettingsActivity extends Activity {
         startActivity(Intent.createChooser(send, "分享主题"));
     }
     private void designTheme(org.json.JSONObject existing) {
-        String[] keys = {"name", "bg", "card", "text", "accent", "keyword", "string", "number"};
-        String[] labels = {"主题名称", "背景 #RRGGBB", "卡片 #RRGGBB", "文字 #RRGGBB",
-                "强调/主色 #RRGGBB", "语法·关键字", "语法·字符串", "语法·数字"};
-        String[] defaults = {"我的主题", "#F7F7F5", "#FFFFFF", "#191A18", "#A18B4E", "#8A7440", "#5F6F3E", "#A65A2E"};
-        org.json.JSONObject draft = existing == null ? new org.json.JSONObject() : existing;
-        designStep(draft, keys, labels, defaults, 0);
-    }
-    private void designStep(org.json.JSONObject draft, String[] keys, String[] labels,
-                            String[] defaults, int idx) {
-        if (idx >= keys.length) {
-            if (!validCustomTheme(draft)) { Ui.notice(this, "主题颜色格式不对，未保存"); return; }
-            try {
-                org.json.JSONArray arr = customArray();
-                org.json.JSONArray next = new org.json.JSONArray();
-                for (int i = 0; i < arr.length(); i++) {
-                    org.json.JSONObject x = arr.optJSONObject(i);
-                    if (x != null && !draft.optString("name").equals(x.optString("name"))) next.put(x);
-                }
-                next.put(draft);
-                prefs.setCustomThemes(next.toString());
-                prefs.setActiveCustomTheme(draft.optString("name"));
-                Ui.notice(this, "主题已保存并启用");
-                Ui.recreateForTheme(this);
-            } catch (Exception e) { Ui.notice(this, "主题保存失败"); }
-            return;
-        }
-        String cur = draft.optString(keys[idx], defaults[idx]);
-        Ui.showInputDialog(this, labels[idx] + "（" + (idx + 1) + "/" + keys.length + "）",
-                defaults[idx], cur, idx == keys.length - 1 ? "保存主题" : "下一步", value -> {
-            try { draft.put(keys[idx], value.trim().isEmpty() ? defaults[idx] : value.trim()); }
-            catch (Exception ignored) {}
-            designStep(draft, keys, labels, defaults, idx + 1);
-        });
+        // Work on a copy: cancelling must not mutate the stored
+        // theme object, and remember the original name so a
+        // rename replaces the old entry instead of copying it.
+        org.json.JSONObject draft;
+        try {
+            draft = existing == null ? new org.json.JSONObject()
+                    : new org.json.JSONObject(existing.toString());
+        } catch (Exception e) { draft = new org.json.JSONObject(); }
+        String originalName = existing == null ? ""
+                : existing.optString("name");
+        designThemeForm(draft, originalName);
     }
 
+    /** Single-page theme form (audit P1-24): the old 8-step
+     *  wizard lost all progress on cancel/back, silently
+     *  defaulted empty values and only validated colours at
+     *  the very end. Now every field is on one scrollable
+     *  page with a live colour swatch, validation errors
+     *  stay in place with the typed values intact, and a
+     *  name collision returns to this same filled form. */
+    private void designThemeForm(org.json.JSONObject draft,
+                                 String originalName) {
+        String[] keys = {"name", "bg", "card", "text", "accent",
+                "keyword", "string", "number"};
+        String[] labels = {"主题名称", "背景", "卡片", "文字",
+                "强调/主色", "语法·关键字", "语法·字符串", "语法·数字"};
+        String[] defaults = {"我的主题", "#F7F7F5", "#FFFFFF",
+                "#191A18", "#A18B4E", "#8A7440", "#5F6F3E", "#A65A2E"};
+        LinearLayout form = Ui.col(this);
+        EditText[] inputs = new EditText[keys.length];
+        TextView error = Ui.text(this, "", 12, Ui.RED, false);
+        error.setVisibility(View.GONE);
+        for (int i = 0; i < keys.length; i++) {
+            final int idx = i;
+            TextView label = Ui.text(this,
+                    labels[i] + (i == 0 ? "" : "（#RRGGBB）"),
+                    13, Ui.MUTED, true);
+            LinearLayout.LayoutParams labelP = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            labelP.topMargin = Ui.dp(this, i == 0 ? 0 : 12);
+            form.addView(label, labelP);
+            LinearLayout row = Ui.row(this);
+            LinearLayout.LayoutParams rowP = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowP.topMargin = Ui.dp(this, 4);
+            String cur = draft.optString(keys[i], defaults[i]);
+            if (cur.isEmpty()) cur = defaults[i];
+            EditText input = Ui.input(this, defaults[i], cur);
+            if (i > 0) {
+                input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType
+                                .TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            }
+            inputs[i] = input;
+            row.addView(input, Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            if (i > 0) {
+                View swatch = new View(this);
+                swatch.setContentDescription(labels[i] + "颜色预览");
+                Runnable paint = () -> {
+                    String v = input.getText().toString().trim();
+                    int color = isHexColor(v)
+                            ? parseHex(v, Ui.TRACK) : Ui.TRACK;
+                    swatch.setBackground(Ui.bgStroke(color,
+                            Ui.panelBorder(), 8, this));
+                };
+                paint.run();
+                LinearLayout.LayoutParams swP = Ui.lp(
+                        Ui.dp(this, 44), Ui.dp(this, 44));
+                swP.setMarginStart(Ui.dp(this, 8));
+                row.addView(swatch, swP);
+                input.addTextChangedListener(
+                        new android.text.TextWatcher() {
+                    @Override public void beforeTextChanged(
+                            CharSequence c, int s, int n, int a) {}
+                    @Override public void onTextChanged(
+                            CharSequence c, int s, int n, int a) {}
+                    @Override public void afterTextChanged(
+                            android.text.Editable e) {
+                        paint.run();
+                        error.setVisibility(View.GONE);
+                    }
+                });
+            } else {
+                input.addTextChangedListener(
+                        new android.text.TextWatcher() {
+                    @Override public void beforeTextChanged(
+                            CharSequence c, int s, int n, int a) {}
+                    @Override public void onTextChanged(
+                            CharSequence c, int s, int n, int a) {}
+                    @Override public void afterTextChanged(
+                            android.text.Editable e) {
+                        error.setVisibility(View.GONE);
+                    }
+                });
+            }
+            form.addView(row, rowP);
+        }
+        LinearLayout.LayoutParams errorP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        errorP.topMargin = Ui.dp(this, 10);
+        form.addView(error, errorP);
+        Ui.showDialog(this,
+                originalName.isEmpty() ? "设计主题" : "编辑主题",
+                "一页填完；颜色格式不对会就地提示，已填内容不会丢。",
+                form, new String[]{"取消", "保存主题"}, null,
+                new Ui.GatedDialogButton[]{null, () -> {
+            // Validate in place: no silent defaults, no lost
+            // input (the dialog stays open on any error).
+            for (int i = 0; i < keys.length; i++) {
+                String v = inputs[i].getText().toString().trim();
+                String problem = null;
+                if (i == 0) {
+                    if (v.isEmpty()) problem = "主题名称不能为空";
+                    else if (v.length() > 64) {
+                        problem = "主题名称最多 64 字";
+                    }
+                } else if (!isHexColor(v)) {
+                    problem = "「" + labels[i]
+                            + "」要填 #RRGGBB 格式的颜色";
+                }
+                if (problem != null) {
+                    error.setText(problem);
+                    error.setContentDescription(problem);
+                    error.setVisibility(View.VISIBLE);
+                    inputs[i].requestFocus();
+                    return false;
+                }
+                try { draft.put(keys[i], v); }
+                catch (Exception ignored) {}
+            }
+            String newName = draft.optString("name");
+            // Collision: the new name belongs to a *different*
+            // theme. Never silently overwrite it; returning to
+            // edit reopens this form with every value kept.
+            org.json.JSONArray arr = customArray();
+            boolean collision = false;
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject x = arr.optJSONObject(i);
+                if (x != null && newName.equals(x.optString("name"))
+                        && !newName.equals(originalName)) {
+                    collision = true;
+                }
+            }
+            if (collision) {
+                ui.post(() -> Ui.showDialog(this, "主题名已存在",
+                        "已经有一套叫「" + newName + "」的主题。覆盖会替换掉那一套，"
+                                + "返回编辑改个名字则两套都保留。",
+                        null,
+                        new String[]{"返回编辑", "覆盖"},
+                        new boolean[]{false, true},
+                        new Ui.DialogButton[]{
+                                () -> designThemeForm(draft,
+                                        originalName),
+                                () -> saveDesignedTheme(draft,
+                                        originalName)}));
+            } else {
+                // Post: let this dialog dismiss before the
+                // save recreates the page for the new theme.
+                ui.post(() -> saveDesignedTheme(draft, originalName));
+            }
+            return true;
+        }});
+    }
+
+    /** Persist a designed theme. Editing removes the entry under
+     *  its original name too, so renaming is a rename, not a copy
+     *  that leaves the old theme behind (270). */
+    private void saveDesignedTheme(org.json.JSONObject draft,
+                                   String originalName) {
+        try {
+            org.json.JSONArray arr = customArray();
+            org.json.JSONArray next = new org.json.JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject x = arr.optJSONObject(i);
+                if (x == null) continue;
+                String n = x.optString("name");
+                if (n.equals(draft.optString("name"))) continue;
+                if (!originalName.isEmpty() && n.equals(originalName)) continue;
+                next.put(x);
+            }
+            next.put(draft);
+            prefs.setCustomThemes(next.toString());
+            prefs.setActiveCustomTheme(draft.optString("name"));
+            Ui.notice(this, "主题已保存并启用");
+            Ui.recreateForTheme(this);
+        } catch (Exception e) { Ui.notice(this, "主题保存失败"); }
+    }
 
     private String shapeName() {
         for (String[] sh : Ui.SHAPES) if (sh[0].equals(prefs.shapeStyle())) return sh[1];
         return "custom".equals(prefs.shapeStyle()) ? "自定义" : prefs.shapeStyle();
     }
-    private void applyShape(String id, int card, int win, int icon, int shadow, int border, String buttons) {
+    private void applyShape(String id, int card, int win, int icon, int border, String buttons) {
         prefs.setShapeStyle(id);
-        prefs.setShape(card, win, icon, 0, border, buttons); // shadows removed app-wide
+        prefs.setShape(card, win, icon, border, buttons);
         Ui.recreateForTheme(this);
     }
-    private void showShapeMenu(View anchor) {
-        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-        items.add(new Ui.MenuItem(R.drawable.ic_square, "经典", ("classic".equals(prefs.shapeStyle()) ? "当前 · " : "") + "卡片14 窗口24", () -> applyShape("classic", 14, 24, 12, 2, 1, "horizontal")));
-        items.add(new Ui.MenuItem(R.drawable.ic_square, "大圆角", ("rounded".equals(prefs.shapeStyle()) ? "当前 · " : "") + "卡片24 窗口36", () -> applyShape("rounded", 24, 36, 20, 3, 1, "horizontal")));
-        items.add(new Ui.MenuItem(R.drawable.ic_square, "锐利直角", ("sharp".equals(prefs.shapeStyle()) ? "当前 · " : "") + "卡片2 窗口4", () -> applyShape("sharp", 2, 4, 2, 1, 1, "horizontal")));
-        items.add(new Ui.MenuItem(R.drawable.ic_square, "柔和卡片", ("soft".equals(prefs.shapeStyle()) ? "当前 · " : "") + "卡片20", () -> applyShape("soft", 20, 28, 16, 4, 0, "horizontal")));
-        items.add(new Ui.MenuItem(R.drawable.ic_square, "扁平无影", ("flat".equals(prefs.shapeStyle()) ? "当前 · " : "") + "无阴影无边框", () -> applyShape("flat", 12, 20, 10, 0, 0, "horizontal")));
-        items.add(new Ui.MenuItem(R.drawable.ic_square, "描边窗口", ("outline".equals(prefs.shapeStyle()) ? "当前 · " : "") + "粗边框 纵向按钮", () -> applyShape("outline", 16, 24, 12, 1, 3, "vertical")));
-        items.add(new Ui.MenuItem(R.drawable.ic_edit, "自定义设计", ("custom".equals(prefs.shapeStyle()) ? "当前 · " : "") + "圆角/边框/按钮逐步设置", () -> designShape(0, new int[5])));
-        Ui.showMenu(this, anchor, "图标/卡片/窗口风格", items, false);
-    }
-    private void designShape(int idx, int[] vals) {
-        String[] labels = {"卡片圆角 0-32", "窗口圆角 0-40", "控件圆角 0-24", "边框宽度 0-3"};
-        int[] defs = {prefs.cardRadius(), prefs.windowRadius(), prefs.iconCorner(), prefs.borderWidth()};
-        if (idx >= labels.length) {
-            java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-            items.add(new Ui.MenuItem(R.drawable.ic_layout_row, "按钮横排", null,
-                    () -> applyShape("custom", vals[0], vals[1], vals[2], 0, vals[3], "horizontal")));
-            items.add(new Ui.MenuItem(R.drawable.ic_layout_col, "按钮纵排", null,
-                    () -> applyShape("custom", vals[0], vals[1], vals[2], 0, vals[3], "vertical")));
-            Ui.showMenu(this, settingsList, "窗口按钮布局", items, false);
-            return;
+    /** Single-page shape form (audit P1-25): the old 4-step
+     *  wizard silently reset illegal numbers to defaults,
+     *  lost progress on cancel and anchored its last menu to
+     *  the whole settings list. Now all four values plus the
+     *  button layout sit on one page with a live preview;
+     *  out-of-range input is reported in place, never
+     *  silently clamped or defaulted. */
+    private void designShape() {
+        String[] labels = {"卡片圆角", "窗口圆角", "控件圆角", "边框宽度"};
+        int[] max = {32, 40, 24, 3};
+        int[] defs = {prefs.cardRadius(), prefs.windowRadius(),
+                prefs.iconCorner(), prefs.borderWidth()};
+        boolean[] vertical = {"vertical".equals(prefs.buttonLayout())};
+        LinearLayout form = Ui.col(this);
+        LinearLayout previewBox = Ui.col(this);
+        form.addView(previewBox, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        EditText[] inputs = new EditText[labels.length];
+        TextView error = Ui.text(this, "", 12, Ui.RED, false);
+        error.setVisibility(View.GONE);
+        Runnable refreshPreview = () -> {
+            int[] vals = new int[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                try {
+                    vals[i] = Integer.parseInt(
+                            inputs[i].getText().toString().trim());
+                } catch (Exception e) {
+                    return; // keep last good preview while typing
+                }
+                if (vals[i] < 0 || vals[i] > max[i]) return;
+            }
+            previewBox.removeAllViews();
+            previewBox.addView(shapeMock(vals[0], vals[1], vals[2],
+                    vals[3], vertical[0]));
+        };
+        for (int i = 0; i < labels.length; i++) {
+            TextView label = Ui.text(this,
+                    labels[i] + "（0-" + max[i] + "）",
+                    13, Ui.MUTED, true);
+            LinearLayout.LayoutParams labelP = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            labelP.topMargin = Ui.dp(this, 12);
+            form.addView(label, labelP);
+            EditText input = Ui.input(this, String.valueOf(defs[i]),
+                    String.valueOf(defs[i]));
+            input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            inputs[i] = input;
+            LinearLayout.LayoutParams inputP = Ui.lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            inputP.topMargin = Ui.dp(this, 4);
+            form.addView(input, inputP);
+            input.addTextChangedListener(new android.text.TextWatcher() {
+                @Override public void beforeTextChanged(
+                        CharSequence c, int s, int n, int a) {}
+                @Override public void onTextChanged(
+                        CharSequence c, int s, int n, int a) {}
+                @Override public void afterTextChanged(
+                        android.text.Editable e) {
+                    error.setVisibility(View.GONE);
+                    refreshPreview.run();
+                }
+            });
         }
-        Ui.showInputDialog(this, labels[idx], String.valueOf(defs[idx]),
-                String.valueOf(defs[idx]), "下一步", value -> {
-            int v;
-            try { v = Integer.parseInt(value.trim()); } catch (Exception e) { v = defs[idx]; }
-            int[] max = {32, 40, 24, 3};
-            vals[idx] = Math.max(0, Math.min(max[idx], v));
-            designShape(idx + 1, vals);
-        });
+        TextView layoutLabel = Ui.text(this, "窗口按钮布局",
+                13, Ui.MUTED, true);
+        LinearLayout.LayoutParams layoutP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        layoutP.topMargin = Ui.dp(this, 12);
+        form.addView(layoutLabel, layoutP);
+        LinearLayout chipRow = Ui.row(this);
+        LinearLayout.LayoutParams chipRowP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipRowP.topMargin = Ui.dp(this, 4);
+        TextView[] chips = new TextView[2];
+        String[] chipLabels = {"按钮横排", "按钮纵排"};
+        Runnable paintChips = () -> {
+            for (int i = 0; i < chips.length; i++) {
+                boolean selected = vertical[0] == (i == 1);
+                chips[i].setBackground(selected
+                        ? Ui.bg(Ui.BLUE, 8, this)
+                        : Ui.bg(Ui.TRACK, 8, this));
+                chips[i].setTextColor(selected
+                        ? Ui.contrastText(Ui.BLUE) : Ui.TEXT);
+                chips[i].setContentDescription(chipLabels[i]
+                        + (selected ? "（当前）" : ""));
+            }
+        };
+        for (int i = 0; i < chips.length; i++) {
+            final boolean chipVertical = i == 1;
+            TextView chip = Ui.text(this, chipLabels[i], 14,
+                    Ui.TEXT, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setMinHeight(Ui.dp(this, 44));
+            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                    Ui.dp(this, 12), Ui.dp(this, 8));
+            Ui.addRipple(chip, 8);
+            chip.setClickable(true);
+            chip.setOnClickListener(v -> {
+                vertical[0] = chipVertical;
+                paintChips.run();
+                refreshPreview.run();
+            });
+            chips[i] = chip;
+            if (i > 0) chipRow.addView(Ui.spacer(this, 8, 1));
+            chipRow.addView(chip, Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        paintChips.run();
+        form.addView(chipRow, chipRowP);
+        LinearLayout.LayoutParams errorP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        errorP.topMargin = Ui.dp(this, 10);
+        form.addView(error, errorP);
+        refreshPreview.run();
+        Ui.showDialog(this, "自定义形状",
+                "改数字即时预览；填错会就地提示，不会悄悄改回默认。",
+                form, new String[]{"取消", "应用形状"}, null,
+                new Ui.GatedDialogButton[]{null, () -> {
+            int[] vals = new int[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                String v = inputs[i].getText().toString().trim();
+                try {
+                    vals[i] = Integer.parseInt(v);
+                } catch (Exception e) {
+                    vals[i] = -1;
+                }
+                if (vals[i] < 0 || vals[i] > max[i]) {
+                    String problem = "「" + labels[i] + "」要填 0-"
+                            + max[i] + " 的整数";
+                    error.setText(problem);
+                    error.setContentDescription(problem);
+                    error.setVisibility(View.VISIBLE);
+                    inputs[i].requestFocus();
+                    return false;
+                }
+            }
+            // Post: dismiss first, then apply (recreates page).
+            ui.post(() -> applyShape("custom", vals[0], vals[1],
+                    vals[2], vals[3],
+                    vertical[0] ? "vertical" : "horizontal"));
+            return true;
+        }});
     }
     private String stylePackJson() throws Exception {
         org.json.JSONObject o = new org.json.JSONObject();
@@ -1400,7 +2086,9 @@ public class SettingsActivity extends Activity {
         o.put("activeCustomTheme", prefs.activeCustomTheme());
         o.put("shapeStyle", prefs.shapeStyle());
         o.put("cardRadius", prefs.cardRadius()); o.put("windowRadius", prefs.windowRadius());
-        o.put("iconCorner", prefs.iconCorner()); o.put("shadowLevel", prefs.shadowLevel());
+        o.put("iconCorner", prefs.iconCorner());
+        // No shadowLevel in new packs (audit P1-10); import
+        // ignores the field in old packs instead of applying it.
         o.put("borderWidth", prefs.borderWidth()); o.put("buttonLayout", prefs.buttonLayout());
         o.put("uiFont", prefs.uiFont()); o.put("codeFont", prefs.codeFont());
         o.put("fontWeight", prefs.fontWeight()); o.put("lineHeight", prefs.lineHeight());
@@ -1419,7 +2107,21 @@ public class SettingsActivity extends Activity {
     }
     private boolean validColor(String v) {
         if (v == null || v.isEmpty()) return true; // optional = default
-        return v.trim().matches("#[0-9a-fA-F]{6}");
+        return isHexColor(v.trim());
+    }
+
+    /** "#[0-9a-fA-F]{6}" by hand (303 hot-path6): the theme
+     *  editor's swatch repaint runs this per keystroke and
+     *  String.matches recompiled the pattern each time. */
+    private static boolean isHexColor(String v) {
+        if (v.length() != 7 || v.charAt(0) != '#') return false;
+        for (int i = 1; i < 7; i++) {
+            char c = v.charAt(i);
+            if (!((c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
     }
     private boolean validCustomTheme(org.json.JSONObject t) {
         if (t == null) return false;
@@ -1529,14 +2231,15 @@ public class SettingsActivity extends Activity {
             Integer card = strictInt(o, "cardRadius", prefs.cardRadius());
             Integer win = strictInt(o, "windowRadius", prefs.windowRadius());
             Integer icon = strictInt(o, "iconCorner", prefs.iconCorner());
-            Integer shadow = strictInt(o, "shadowLevel", prefs.shadowLevel());
+            // Old packs may carry shadowLevel: ignored on purpose
+            // (audit P1-10), whatever its type or value.
             Integer border = strictInt(o, "borderWidth", prefs.borderWidth());
             Integer weight = strictInt(o, "fontWeight", prefs.fontWeight());
             Double line = strictDouble(o, "lineHeight", prefs.lineHeight());
-            if (card == null || win == null || icon == null || shadow == null
+            if (card == null || win == null || icon == null
                     || border == null || weight == null || line == null) return false;
             if (card < 0 || card > 32 || win < 0 || win > 40 || icon < 0 || icon > 24
-                    || shadow < 0 || shadow > 6 || border < 0 || border > 3
+                    || border < 0 || border > 3
                     || weight < 100 || weight > 900 || line < 1.0 || line > 2.2
                     || Double.isNaN(line)) return false;
             if (o.has("customThemes") && !o.isNull("customThemes")
@@ -1578,6 +2281,19 @@ public class SettingsActivity extends Activity {
                                     : "dark".equals(themeMode) ? "深色" : "浅色")
                             .append("\n形状风格：")
                             .append(labelOf(Ui.SHAPES, shape))
+                            .append("\n圆角：卡片 ").append(card)
+                            .append(" · 窗口 ").append(win)
+                            .append(" · 图标 ").append(icon)
+                            .append("\n边框宽度：").append(border)
+                            .append("\n按钮布局：")
+                            .append("vertical".equals(buttons)
+                                    ? "纵排" : "横排")
+                            .append("\n字重：").append(weight)
+                            .append(" · 行高：").append(line)
+                            .append("\n编辑器主题：")
+                            .append("follow".equals(editorTheme)
+                                    ? "跟随" : "light".equals(editorTheme)
+                                    ? "浅色" : "深色")
                             .append("\n界面字体：")
                             .append(labelOf(Ui.FONTS, uiFont))
                             .append("\n代码字体：")
@@ -1587,7 +2303,7 @@ public class SettingsActivity extends Activity {
                                     : themes.length() + " 套")
                             .append(active.isEmpty() ? ""
                                     : "（启用 " + active + "）")
-                            .append("\n横屏版本：")
+                            .append("\n横屏 / 宽屏布局：")
                             .append(landscape ? "开" : "关")
                             .append("\n禁止自动旋转：")
                             .append(lockRot ? "开" : "关");
@@ -1602,7 +2318,7 @@ public class SettingsActivity extends Activity {
             // All valid: one atomic commit, all fields or none.
             return prefs.applyStylePackAtomic(language, style, themeMode,
                     themes == null ? null : themes.toString(), active,
-                    shape, card, win, icon, shadow, border, buttons,
+                    shape, card, win, icon, border, buttons,
                     uiFont, codeFont, weight, line.floatValue(),
                     editorTheme, landscape, lockRot);
         } catch (Exception e) { return false; }
@@ -1661,26 +2377,13 @@ public class SettingsActivity extends Activity {
             } catch (Exception e) { Ui.notice(this, "没有可用备份"); }
         }));
         items.add(new Ui.MenuItem(R.drawable.ic_import, "导入风格包", "粘贴 JSON，坏包不改现有设置", () ->
-                Ui.showInputDialog(this, "导入风格包", "粘贴风格包 JSON", "", "预览", value ->
-                        previewStylePack(value))));
+                Ui.showInputDialog(this, "导入风格包", "粘贴风格包 JSON", "", "预览",
+                        value -> applyStylePack(value, true, new StringBuilder())
+                                ? null : "风格包无效或版本太新，现有设置未改",
+                        value -> previewStylePack(value))));
         return items;
     }
-    private void showStylePackMenu(View anchor) {
-        Ui.showMenu(this, anchor, "风格包", stylePackActions(), false);
-    }
 
-    private void showFontMenu(View anchor) {
-        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-        String[][] fonts = {{"monospace", "等宽（推荐写代码）"}, {"sans", "无衬线"}, {"serif", "衬线"}};
-        for (String[] f : fonts) {
-            items.add(new Ui.MenuItem(R.drawable.ic_edit, f[1],
-                    f[0].equals(prefs.fontFamily()) ? "当前" : null, () -> {
-                prefs.setFontFamily(f[0]);
-                recreate();
-            }));
-        }
-        Ui.showMenu(this, anchor, "编辑器字体", items, false);
-    }
 
     private interface IndexSetter { void set(int idx); }
 
@@ -1697,8 +2400,21 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams cp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.topMargin = Ui.dp(this, 10);
-        cp.setMarginStart(Ui.dp(this, 46));
+        cp.setMarginStart(Ui.dp(this, Ui.isNarrow(this) ? 0 : 46));
         cp.setMarginEnd(Ui.dp(this, 4));
+        // Landscape19: 46dp indent baked at build; a split
+        // drag under 360dp starved the equal-weight chips.
+        col.addOnLayoutChangeListener(
+                (chipVL19, chipLL19, chipTL19, chipRL19,
+                        chipBL19, chipOlL19, chipOtL19,
+                        chipOrL19, chipObL19) -> {
+                    int chipWantL19 = Ui.dp(this,
+                            Ui.isNarrow(this) ? 0 : 46);
+                    if (cp.getMarginStart() != chipWantL19) {
+                        cp.setMarginStart(chipWantL19);
+                        chips.setLayoutParams(cp);
+                    }
+                });
         TextView[] chipViews = new TextView[options.length];
         for (int i = 0; i < options.length; i++) {
             final int idx = i;
@@ -1708,11 +2424,13 @@ public class SettingsActivity extends Activity {
                 setter.set(idx);
                 for (int j = 0; j < chipViews.length; j++) {
                     boolean active = j == idx;
-                    chipViews[j].setBackground(active ? Ui.tabUnderline(this) : null);
-                    chipViews[j].setTextColor(active ? Ui.BLUE : Ui.MUTED);
-                    chipViews[j].setTypeface(active
-                            ? android.graphics.Typeface.DEFAULT_BOLD
-                            : android.graphics.Typeface.DEFAULT);
+                    // Audit P2-96: match Ui.chip's initial style
+                    // (TEXT + UI font/weight + selectionBg); the
+                    // old BLUE + DEFAULT_BOLD made a tapped chip
+                    // look different from an initially-selected one.
+                    chipViews[j].setBackground(active ? Ui.selectionBg(this) : null);
+                    chipViews[j].setTextColor(active ? Ui.TEXT : Ui.MUTED);
+                    chipViews[j].setTypeface(Ui.typeface(this, false, active));
                 }
             });
             if (i > 0) chips.addView(Ui.spacer(this, 8, 1));
@@ -1734,9 +2452,47 @@ public class SettingsActivity extends Activity {
             TextView v = Ui.text(this, value, 13, Ui.MUTED, false);
             v.setMaxLines(2);
             v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            v.setMaxWidth(Math.min(Ui.dp(this, 170),
-                    (int) (getResources().getDisplayMetrics().widthPixels * 0.38f)));
-            v.setContentDescription(value);
+            // 277, audit P2-95: the 170dp cap truncated long model
+            // names even on tablets with room to spare; widen the
+            // cap on wide screens and let a long press show the
+            // full value (row tap still opens the setting).
+            boolean wide = getResources().getConfiguration().screenWidthDp >= 720;
+            // Landscape15: >=1080dp the settings column is
+            // 840/960dp wide but the value still capped at
+            // the 720dp tier's 320dp and truncated beside
+            // hundreds of dp of label space.
+            final int valueCapL21 = Ui.dp(this,
+                    Ui.columnCount(this) >= 3 ? 400
+                            : wide ? 320 : 170);
+            v.setMaxWidth(Math.min(valueCapL21,
+                    (int) (Ui.windowWidthPx(this) * 0.38f)));
+            // Landscape21: the cap was baked from window width
+            // at build; a same-tier split drag (700->320dp)
+            // kept a 170dp value squeezing the label. Follow
+            // the row's real width instead.
+            row.addOnLayoutChangeListener(
+                    (valueRowL21, valueL21, valueT21, valueR21,
+                            valueB21, valueOl21, valueOt21,
+                            valueOr21, valueOb21) -> {
+                        int rowWL21 = valueR21 - valueL21;
+                        if (rowWL21 <= 0) return;
+                        int wantL21 = Math.min(valueCapL21,
+                                (int) (rowWL21 * 0.38f));
+                        if (v.getMaxWidth() != wantL21) {
+                            v.setMaxWidth(wantL21);
+                        }
+                    });
+            v.setContentDescription(value + "，长按看全文");
+            // Landscape19: the long-press target was only as
+            // tall as the (possibly one-line) value text.
+            v.setMinHeight(Ui.dp(this, 44));
+            v.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            v.setOnLongClickListener(x -> {
+                Ui.showInfoDialog(this, label, value);
+                return true;
+            });
+            // Long-clickable value ate the row tap (310).
+            Ui.forwardTapToParent(v);
             row.addView(v);
         }
         if (click != null) {
@@ -1750,7 +2506,7 @@ public class SettingsActivity extends Activity {
             Ui.pressable(row);
         }
         row.setClickable(click != null);
-        row.setMinimumHeight(Ui.dp(this, Ui.isCompactHeight(this) ? 42 : 48));
+        row.setMinimumHeight(Ui.dp(this, Ui.isCompactHeight(this) ? 44 : 48));
         row.setOnClickListener(click);
         return row;
     }
@@ -1767,9 +2523,15 @@ public class SettingsActivity extends Activity {
         labelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         labelView.setContentDescription(label);
         texts.addView(labelView);
-        if (sub != null && !sub.isEmpty() && !Ui.isCompactHeight(this)) {
+        final TextView[] subRefL19 = new TextView[1];
+        if (sub != null && !sub.isEmpty()) {
             TextView s = Ui.text(this, sub, 12, Ui.MUTED, false);
-            s.setMaxLines(2);
+            subRefL19[0] = s;
+            // 277, audit P2-94: compact (phone landscape) used to
+            // drop every subtitle, so rows lost their explanation
+            // exactly where the wide layout had room sideways.
+            // Keep one line there, two elsewhere.
+            s.setMaxLines(Ui.isCompactHeight(this) ? 1 : 2);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
             s.setContentDescription(sub);
             LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1777,18 +2539,53 @@ public class SettingsActivity extends Activity {
             p.topMargin = Ui.dp(this, 2);
             texts.addView(s, p);
         }
+        // Landscape19: label/sub ellipsize in narrow panes
+        // (value/switch ends keep their width) with the full
+        // text only in descriptions. Long-press the text
+        // block reads it in full when really truncated; tap
+        // still reaches the row action.
+        texts.setLongClickable(true);
+        // Centre of the row is this texts block; without
+        // forwarding its long-clickable touch ate every
+        // centre tap and only the edges opened the row.
+        Ui.forwardTapToParent(texts);
+        texts.setOnLongClickListener(v -> {
+            if (!Ui.isTruncated(labelView)
+                    && (subRefL19[0] == null
+                            || !Ui.isTruncated(subRefL19[0]))) {
+                return false;
+            }
+            Ui.showInfoDialog(this, label,
+                    sub == null || sub.isEmpty() ? label
+                            : label + "\n" + sub);
+            return true;
+        });
         return texts;
+    }
+
+    /** Audit P2-97: pinch-set editor size and the 12.5 terminal
+     *  default are fractional; show one decimal instead of a
+     *  rounded integer that disagrees with the real value. */
+    private static String fmtSize(float v) {
+        return v == Math.round(v) ? String.valueOf(Math.round(v))
+                : String.format(java.util.Locale.ROOT, "%.1f", v);
     }
 
     private View seekRow(int iconRes, String label, String sub, int min, int max,
                          int initial, IntSetter setter) {
+        return seekRow(iconRes, label, sub, min, max, initial,
+                String.valueOf(initial), setter);
+    }
+
+    private View seekRow(int iconRes, String label, String sub, int min, int max,
+                         int initial, String initialText, IntSetter setter) {
         LinearLayout col = Ui.col(this);
         col.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 4));
         LinearLayout row = Ui.row(this);
         row.addView(tile(iconRes), Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         row.addView(Ui.spacer(this, 10, 1));
         row.addView(rowTexts(label, sub), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView value = Ui.text(this, String.valueOf(initial), 13, Ui.BLUE_DARK, true);
+        TextView value = Ui.text(this, initialText, 13, Ui.BLUE_DARK, true);
         value.setGravity(Gravity.CENTER);
         value.setMinWidth(Ui.dp(this, 40));
         value.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
@@ -1800,18 +2597,48 @@ public class SettingsActivity extends Activity {
         bar.setProgress(Math.max(0, Math.min(max - min, initial - min)));
         Ui.styleSlider(bar);
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            // Persist on release (298 hot-path): the setter
+            // writes SharedPreferences, and apply() queues a
+            // whole-file XML write plus fires every live
+            // Prefs listener (theme-signature invalidation
+            // included) -- a 60->160 line-length drag fired
+            // ~100 of those. The label still tracks live;
+            // non-touch changes (keyboard/accessibility,
+            // which never start tracking) apply at once.
+            private boolean tracking298;
+            private int pending298 = initial;
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 int v = min + progress;
                 value.setText(String.valueOf(v));
-                setter.set(v);
+                if (tracking298) pending298 = v;
+                else setter.set(v);
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {
+                tracking298 = true;
+                pending298 = min + seekBar.getProgress();
+            }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                tracking298 = false;
+                setter.set(pending298);
+            }
         });
         LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        bp.setMarginStart(Ui.dp(this, 46));
+        bp.setMarginStart(Ui.dp(this, Ui.isNarrow(this) ? 0 : 46));
         col.addView(bar, bp);
+        // Landscape19: same baked indent as chipRow; a narrow
+        // split pane lost 46dp of slider travel.
+        col.addOnLayoutChangeListener(
+                (seekVL19, seekLL19, seekTL19, seekRL19,
+                        seekBL19, seekOlL19, seekOtL19,
+                        seekOrL19, seekObL19) -> {
+                    int seekWantL19 = Ui.dp(this,
+                            Ui.isNarrow(this) ? 0 : 46);
+                    if (bp.getMarginStart() != seekWantL19) {
+                        bp.setMarginStart(seekWantL19);
+                        bar.setLayoutParams(bp);
+                    }
+                });
         return col;
     }
 
@@ -1860,6 +2687,14 @@ public class SettingsActivity extends Activity {
         if (Ui.recreateIfThemeStale(this)) return;
         Ui.applyTheme(this); // reassert status/nav bar after subpages
         // Default-model summary may have changed inside AI settings.
-        if ("ai".equals(currentCategory)) showCategory("ai");
+        // Rebuild to refresh it, but keep the scroll position
+        // (274, audit P1-21: returning used to jump to the top).
+        if ("ai".equals(currentCategory)) {
+            final int sy = scroll == null ? 0 : scroll.getScrollY();
+            showCategory("ai");
+            if (scroll != null && sy > 0) {
+                scroll.post(() -> scroll.scrollTo(0, sy));
+            }
+        }
     }
 }

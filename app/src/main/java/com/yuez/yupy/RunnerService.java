@@ -25,6 +25,9 @@ import java.util.concurrent.LinkedBlockingQueue;
  */
 public class RunnerService extends Service {
     public static volatile String guiStateJson = "";
+    /** Set by bridge.closeGui() (tkinter destroy()); GuiActivity
+     *  polls and finishes itself. */
+    public static volatile boolean guiCloseRequested = false;
     public static final int MSG_RUN = 1;
     public static final int MSG_REPL_START = 2;
     public static final int MSG_REPL_LINE = 3;
@@ -154,6 +157,7 @@ public class RunnerService extends Service {
          *  Python module from GuiActivity returned an empty item
          *  list on real devices (blank window, Yue screenshot). */
         public void openGui(String json) {
+            guiCloseRequested = false;
             guiStateJson = json == null ? "" : json;
             android.content.Intent intent = new android.content.Intent(
                     RunnerService.this, GuiActivity.class);
@@ -164,6 +168,10 @@ public class RunnerService extends Service {
 
         public void updateGui(String json) {
             guiStateJson = json == null ? "" : json;
+        }
+
+        public void closeGui() {
+            guiCloseRequested = true;
         }
 
         public String waitDebugCommand() {

@@ -41,6 +41,18 @@ public class TerminalActivity extends Activity {
     private static final String MARKER = "__YUPY_DONE_";
     private static final java.util.regex.Pattern MARKER_PATTERN =
             java.util.regex.Pattern.compile(MARKER + "(\\d+)__(.*)__\\n?");
+    // Precompiled (290 hot-path): appendChunk used
+    // String.replaceAll, recompiling both patterns on every
+    // finished command.
+    private static final java.util.regex.Pattern MARKER_OK_PATTERN =
+            java.util.regex.Pattern.compile(MARKER + "0__.*__\\n?");
+    private static final java.util.regex.Pattern MARKER_EXIT_PATTERN =
+            java.util.regex.Pattern.compile(MARKER + "(\\d+)__.*__\\n?");
+    // Compiled once (300 batch 3): rewriteEchoDashE runs on
+    // every shell command and recompiled this each time.
+    private static final java.util.regex.Pattern ECHO_DASH_E_P =
+            java.util.regex.Pattern.compile(
+                    "^echo\\s+-([en]+)(?:\\s+('[^']*'|\"[^\"]*\"|\\S+))?\\s*$");
     private Prefs prefs;
     private InlineConsoleView console;
     private Process process;
@@ -48,6 +60,15 @@ public class TerminalActivity extends Activity {
     private Thread readerThread;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<String> history = new ArrayList<>();
+    // History file dirty flag (300 batch 3): persistHistory
+    // rewrote the whole file on the main thread per command
+    // and again identically in onPause/onDestroy. Writes
+    // now happen only when history actually changed since
+    // the last successful persist; loadHistory leaves it
+    // clean: its in-memory de-dup/trim reaches the file on
+    // the next real change, as the visible history is the
+    // same either way.
+    private boolean historyDirty300;
     private int historyIndex = 0;
     private String historyDraft = "";
     private volatile boolean alive;
@@ -172,6 +193,12 @@ public class TerminalActivity extends Activity {
         darkTheme = theme.dark;
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(theme.bg);
+        // Same cap as ConsoleActivity (vc292 landscape
+        // audit): top bar, terminal and keys bar stretched
+        // the full tablet width while every other capped
+        // page centred at 1040/1280dp.
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 1040, 1280));
         Ui.safeBottom(root);
         LinearLayout bar = Ui.topBar(this, "终端", null, true);
         android.widget.ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "更多");
@@ -465,6 +492,28 @@ public class TerminalActivity extends Activity {
         return out;
     }
 
+    /** "[A-Za-z_][A-Za-z0-9_.]*" without recompiling the
+     *  regex per python -m command (302 hot-path batch 5). */
+    private static boolean isModuleName302(String s) {
+        if (s.isEmpty()) return false;
+        char first302 = s.charAt(0);
+        if (!((first302 >= 'A' && first302 <= 'Z')
+                || (first302 >= 'a' && first302 <= 'z')
+                || first302 == '_')) {
+            return false;
+        }
+        for (int i302 = 1; i302 < s.length(); i302++) {
+            char c302 = s.charAt(i302);
+            if (!((c302 >= 'A' && c302 <= 'Z')
+                    || (c302 >= 'a' && c302 <= 'z')
+                    || (c302 >= '0' && c302 <= '9')
+                    || c302 == '_' || c302 == '.')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Returns true if the command was handled as python/pip. */
     private boolean handlePythonCommand(String cmd) {
         List<String> args = splitArgs(cmd);
@@ -504,7 +553,7 @@ public class TerminalActivity extends Activity {
                 return true;
             }
             if (a1.equals("-m") && args.size() >= 3
-                    && args.get(2).matches("[A-Za-z_][A-Za-z0-9_.]*")) {
+                    && isModuleName302(args.get(2))) {
                 try {
                     File tmp = new File(tempRunDirCleaned(), "terminal-m.py");
                     Io.write(tmp, "import runpy, sys\n"
@@ -573,7 +622,12 @@ public class TerminalActivity extends Activity {
             if (t.startsWith("-")) {
                 throw new Exception("requirements 里暂不支持选项行：" + t);
             }
-            t = t.replaceAll("\\s+--hash=\\S+", "").trim();
+            // Pattern needs the literal "--hash="; without it
+            // replaceAll is identity and t is already trimmed,
+            // so skip the per-line regex compile (302).
+            if (t.contains("--hash=")) {
+                t = t.replaceAll("\\s+--hash=\\S+", "").trim();
+            }
             if (!t.isEmpty()) names.add(t);
         }
     }
@@ -594,8 +648,13 @@ public class TerminalActivity extends Activity {
                 printLine("-------------- -------");
                 for (String[] row : core.listInstalled()) {
                     String ver = row[1];
-                    if ("内置".equals(ver) || "已禁用".equals(ver)
-                            || "库包".equals(ver)) ver = "-";
+                    if ("内置".equals(ver) || "已禁用".equals(ver)) {
+                        ver = PipCore.builtinVersion(row[0])
+                                + ("已禁用".equals(row[1]) ? "（已禁用）" : "");
+                    } else if ("库包".equals(ver)) {
+                        ver = core.installedVersion(row[0]);
+                        if (ver.isEmpty()) ver = "-";
+                    }
                     printLine(String.format(java.util.Locale.US, "%-14s %s", row[0], ver));
                 }
                 prompt();
@@ -798,9 +857,7 @@ public class TerminalActivity extends Activity {
      *  to printf %b, which interprets escapes the same way without
      *  dropping output. Anything more complex passes through as-is. */
     static String rewriteEchoDashE(String cmd) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                "^echo\\s+-([en]+)(?:\\s+('[^']*'|\"[^\"]*\"|\\S+))?\\s*$")
-                .matcher(cmd);
+        java.util.regex.Matcher m = ECHO_DASH_E_P.matcher(cmd);
         if (!m.matches()) return cmd;
         String flags = m.group(1);
         String arg = m.group(2);
@@ -942,6 +999,7 @@ public class TerminalActivity extends Activity {
         if (history.isEmpty() || !history.get(history.size() - 1).equals(cmd)) {
             history.add(cmd);
             while (history.size() > 500) history.remove(0);
+            historyDirty300 = true;
             persistHistory();
         }
         historyIndex = history.size();
@@ -1001,26 +1059,51 @@ public class TerminalActivity extends Activity {
 
     /** Stream output, holding back a possible split done-marker tail. */
     private void appendChunk(String chunk) {
-        pending += chunk;
+        // No-copy common case (293 hot-path): pending is
+        // empty between commands, so pending += chunk copied
+        // the whole chunk (up to 256k in a flood) for nothing.
+        pending = pending.isEmpty() ? chunk : pending + chunk;
         int holdFrom = pending.length();
         int markerAt = pending.lastIndexOf(MARKER);
         java.util.regex.Pattern markerPattern = MARKER_PATTERN;
         if (markerAt >= 0
-                && !markerPattern.matcher(pending.substring(markerAt)).find()) {
+                && !markerPattern.matcher(pending)
+                        .region(markerAt, pending.length()).find()) {
             // Marker started but its line has not fully arrived.
             holdFrom = markerAt;
         } else {
             // Suffix that is a prefix of the marker may complete next chunk.
             for (int i = Math.min(MARKER.length() - 1, pending.length()); i > 0; i--) {
-                if (pending.endsWith(MARKER.substring(0, i))) {
+                // regionMatches, not endsWith(substring): no
+                // throwaway String per candidate length, per chunk.
+                if (pending.regionMatches(pending.length() - i,
+                        MARKER, 0, i)) {
                     holdFrom = pending.length() - i;
                     break;
                 }
             }
         }
-        String flush = pending.substring(0, holdFrom);
-        pending = pending.substring(holdFrom);
-        boolean commandDone = flush.contains(MARKER);
+        // Whole-buffer flush / whole-buffer hold need no
+        // substring copies either (293 hot-path).
+        String flush;
+        if (holdFrom >= pending.length()) {
+            flush = pending;
+            pending = "";
+        } else if (holdFrom <= 0) {
+            flush = "";
+        } else {
+            flush = pending.substring(0, holdFrom);
+            pending = pending.substring(holdFrom);
+        }
+        // flush is a prefix of pending (295 hot-path): when
+        // lastIndexOf already proved pending holds no marker,
+        // contains() re-scanned the whole chunk (up to 256k
+        // in a flood) for the same answer. The scan now runs
+        // only when a marker is actually present, so the
+        // two-marker / split-marker cases keep exact
+        // contains() semantics.
+        boolean commandDone = markerAt >= 0
+                && flush.contains(MARKER);
         if (commandDone) {
             busy = false;
             java.util.regex.Matcher exitMatcher = MARKER_PATTERN.matcher(flush);
@@ -1033,11 +1116,12 @@ public class TerminalActivity extends Activity {
                 if (cwd != null && !cwd.isEmpty()) promptDir = cwd;
             }
             // promptText() now reflects the synced cwd.
-            flush = flush.replaceAll(MARKER + "0__.*__\\n?",
-                    java.util.regex.Matcher.quoteReplacement(promptText()));
-            flush = flush.replaceAll(MARKER + "(\\d+)__.*__\\n?",
-                    "[退出码 $1]\n"
-                            + java.util.regex.Matcher.quoteReplacement(promptText()));
+            String prompt = java.util.regex.Matcher
+                    .quoteReplacement(promptText());
+            flush = MARKER_OK_PATTERN.matcher(flush)
+                    .replaceAll(prompt);
+            flush = MARKER_EXIT_PATTERN.matcher(flush)
+                    .replaceAll("[退出码 $1]\n" + prompt);
         }
         if (!flush.isEmpty()) {
             termAppend(flush);
@@ -1057,7 +1141,12 @@ public class TerminalActivity extends Activity {
 
     private void recordTerm(String s) {
         termOutput.append(s);
-        if (termOutput.length() > 12000) {
+        // Hysteresis (293 hot-path): trimming back to 12000
+        // on every append shifted ~12k chars per output
+        // chunk once full. The only reader takes the last
+        // 6000 chars for the snapshot, so letting it grow
+        // to 24000 before halving changes nothing visible.
+        if (termOutput.length() > 24000) {
             termOutput.delete(0, termOutput.length() - 12000);
         }
         scheduleConsoleSnapshot();
@@ -1078,8 +1167,12 @@ public class TerminalActivity extends Activity {
     private void writeConsoleSnapshot() {
         try {
             JSONObject fields = new JSONObject();
-            fields.put("consoleOutput",
-                    AiContextSnapshotWriter.tail(termOutput.toString(), 6000));
+            // Substring the tail directly (296 hot-path):
+            // toString() copied the whole 24k buffer every
+            // 800ms snapshot during output, then tail()
+            // copied the last 6000 again. Same result.
+            fields.put("consoleOutput", termOutput.substring(
+                    Math.max(0, termOutput.length() - 6000)));
             fields.put("consoleExit",
                     lastExit != null ? lastExit : JSONObject.NULL);
             fields.put("consoleFile", lastConsoleFile);
@@ -1128,14 +1221,21 @@ public class TerminalActivity extends Activity {
     }
 
     private void persistHistory() {
+        if (!historyDirty300) return;
         try {
             StringBuilder sb = new StringBuilder();
             int from = Math.max(0, history.size() - 500);
             for (int i = from; i < history.size(); i++) {
-                sb.append(history.get(i).replace("\n", " ")).append("\n");
+                String h = history.get(i);
+                // replace() allocated per entry even though
+                // stored commands are single-line (300).
+                sb.append(h.indexOf('\n') < 0 ? h
+                        : h.replace("\n", " ")).append("\n");
             }
             Io.write(historyFile(), sb.toString());
+            historyDirty300 = false;
         } catch (Exception ignored) {
+            // Stay dirty: onPause/onDestroy retry the write.
         }
     }
 
@@ -1175,7 +1275,7 @@ public class TerminalActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        Ui.recreateIfThemeStale(this);
+        if (!pyRunning) Ui.recreateIfThemeStale(this);
         if (console != null) console.post(() -> console.focusAndShowKeyboard());
     }
 }

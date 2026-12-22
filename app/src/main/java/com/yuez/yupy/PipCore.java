@@ -33,12 +33,145 @@ public final class PipCore {
     private static final java.util.concurrent.locks.ReentrantLock
             MUTATION_LOCK = new java.util.concurrent.locks.ReentrantLock();
 
+    // Precompiled once (300 hot-path batch 3): the mirror index
+    // scan runs wheelTagOk / requiresPythonOk /
+    // versionSatisfies per link (hundreds to thousands), the
+    // release fallback sorts every version with compareVersion,
+    // and versionKey alone compiled three patterns per call --
+    // six per comparison. Same regexes, compiled once.
+    private static final Pattern REQ_PY_CLAUSE_P = Pattern.compile(
+            "^\\s*(>=|<=|==|!=|~=|>|<)\\s*([0-9]+(?:\\.[0-9]+)*)(\\.\\*)?\\s*$");
+    private static final Pattern WHEEL_TAG_P = Pattern.compile(
+            "^(py|cp|pp|ip)([0-9])([0-9]*)$");
+    private static final Pattern VERSION_SPEC_CLAUSE_P = Pattern.compile(
+            "^(===|==|!=|>=|<=|~=|>|<)\\s*([^\\s;]+)$");
+    private static final Pattern DEP_HEAD_P = Pattern.compile(
+            "^([A-Za-z0-9_.-]+)\\s*(?:\\[([^\\]]*)\\])?\\s*(.*)$");
+    private static final Pattern VER_DEV_P = Pattern.compile(
+            "[._-]?dev(\\d*)$");
+    private static final Pattern VER_POST_P = Pattern.compile(
+            "[._-]?(?:post|r)(\\d+)$");
+    private static final Pattern VER_PRE_P = Pattern.compile(
+            "[._-]?(alpha|beta|preview|pre|rc|a|b|c)(\\d*)$");
+    private static final Pattern PRE_RELEASE_P = Pattern.compile(
+            ".*(a|b|rc|dev)\\d.*");
+    private static final Pattern REQUIRES_PYTHON_ATTR_P = Pattern.compile(
+            "data-requires-python=\"([^\"]*)\"");
+    private static final Pattern SDIST_STEM_P = Pattern.compile(
+            "\\.(tar\\.gz|zip)$");
+    private static final Pattern SHA256_HEX_P = Pattern.compile(
+            "[0-9a-fA-F]{64}");
+    private static final Pattern WHEEL_LINK_P = Pattern.compile(
+            "<a\\s[^>]*href=\"([^\"]+\\.whl)"
+                    + "(?:#sha256=([0-9a-fA-F]{64}))?\"[^>]*>");
+    private static final Pattern SDIST_LINK_P = Pattern.compile(
+            "<a\\s[^>]*href=\"([^\"]+\\.(?:tar\\.gz|zip))"
+                    + "(?:#sha256=([0-9a-fA-F]{64}))?\"[^>]*>");
+    private static final Pattern MARKER_ATOM_P = Pattern.compile(
+            "^([A-Za-z_][A-Za-z0-9_]*)\\s*"
+                    + "(===|==|!=|>=|<=|>|<|not\\s+in|in)\\s*"
+                    + "['\"]([^'\"]*)['\"]");
+    private static final char[] HEX_DIGITS_300 =
+            "0123456789abcdef".toCharArray();
+    // Compiled once (302 hot-path batch 5): searchPage
+    // recompiled this per PyPI search.
+    private static final Pattern SEARCH_SNIPPET_P302 =
+            Pattern.compile(
+                    "package-snippet__name\">\\s*([^<]+?)\\s*</span>"
+                            + "\\s*<span class=\"package-snippet__version\">\\s*([^<]*?)\\s*</span>"
+                            + "(?:(?:(?!</a>).)*?<p class=\"package-snippet__description\">"
+                            + "\\s*([^<]*?)\\s*</p>)?",
+                    Pattern.DOTALL);
+
+    /** ASCII-fold ".dist-info" suffix check: the uninstall /
+     *  cleanup sweeps toLowerCase()d every site-packages child
+     *  name just for this test (300 hot-path batch 3). */
+    private static boolean endsWithDistInfo300(String n) {
+        int len = n.length();
+        if (len < 10) return false;
+        String suf = ".dist-info";
+        for (int i = 0; i < 10; i++) {
+            char c = n.charAt(len - 10 + i);
+            if (c >= 'A' && c <= 'Z') c = (char) (c + 32);
+            if (c != suf.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    // Every distribution Chaquopy actually embeds (full scan of
+    // requirements-common.imy dist-info dirs, 35 packages).
+    // black/pyflakes/jedi/dulwich + their deps (platformdirs,
+    // pathspec, parso, mypy-extensions) were embedded but missing
+    // here, so pip treated them as not installed.
     public static final Set<String> BUILTIN = new HashSet<>(Arrays.asList(
             "requests", "urllib3", "certifi", "charset-normalizer", "idna", "tqdm", "colorama",
             "numpy", "pillow", "matplotlib",
             "flask", "markupsafe", "jinja2", "werkzeug", "itsdangerous", "blinker", "click",
             "contourpy", "cycler", "fonttools", "kiwisolver", "packaging",
-            "pyparsing", "python-dateutil", "tzdata", "six", "pytz"));
+            "pyparsing", "python-dateutil", "tzdata", "six", "pytz",
+            "black", "pyflakes", "jedi", "dulwich",
+            "platformdirs", "pathspec", "parso", "mypy-extensions",
+            // Source-bundled in app/src/main/python (not a Chaquopy
+            // dist), so it was missing from the builtin list.
+            "ddddocr"));
+
+    /** Real embedded version per builtin, scanned from the
+     *  dist-info dirs inside requirements-common.imy. Every one
+     *  is pinned == in app/build.gradle (direct + transitive),
+     *  so this table cannot drift from the APK on rebuild.
+     *  Before this, listInstalled reported the sentinel "内置"
+     *  as the version and versionSatisfies compared it as 0:
+     *  aiohttp's idna>=2.0 (embedded idna is 3.22) was rejected
+     *  as unsatisfied, and any <= spec passed by accident. */
+    private static final java.util.Map<String, String> BUILTIN_VERSIONS =
+            new java.util.HashMap<>();
+    static {
+        BUILTIN_VERSIONS.put("black", "24.10.0");
+        BUILTIN_VERSIONS.put("blinker", "1.9.0");
+        BUILTIN_VERSIONS.put("certifi", "2026.11.20");
+        BUILTIN_VERSIONS.put("charset-normalizer", "3.5.3");
+        BUILTIN_VERSIONS.put("click", "8.5.1");
+        BUILTIN_VERSIONS.put("colorama", "0.4.6");
+        // 32-bit (Python 3.11) embeds older contourpy/matplotlib.
+        BUILTIN_VERSIONS.put("contourpy",
+                "3.11".equals(BuildConfig.PY_VERSION) ? "1.0.5" : "1.0.7");
+        BUILTIN_VERSIONS.put("cycler", "0.12.1");
+        BUILTIN_VERSIONS.put("ddddocr", "1.6.1");
+        BUILTIN_VERSIONS.put("dulwich", "0.22.8");
+        BUILTIN_VERSIONS.put("flask", "3.1.2");
+        BUILTIN_VERSIONS.put("fonttools", "4.69.1");
+        BUILTIN_VERSIONS.put("idna", "3.22");
+        BUILTIN_VERSIONS.put("itsdangerous", "2.2.0");
+        BUILTIN_VERSIONS.put("jedi", "0.19.2");
+        BUILTIN_VERSIONS.put("jinja2", "3.1.6");
+        BUILTIN_VERSIONS.put("kiwisolver", "1.4.5");
+        BUILTIN_VERSIONS.put("markupsafe", "3.0.3");
+        BUILTIN_VERSIONS.put("matplotlib",
+                "3.11".equals(BuildConfig.PY_VERSION) ? "3.6.0" : "3.8.2");
+        BUILTIN_VERSIONS.put("mypy-extensions", "1.2.0");
+        BUILTIN_VERSIONS.put("numpy", "1.26.2");
+        BUILTIN_VERSIONS.put("packaging", "26.4");
+        BUILTIN_VERSIONS.put("parso", "0.8.8");
+        BUILTIN_VERSIONS.put("pathspec", "1.1.1");
+        BUILTIN_VERSIONS.put("pillow", "11.0.0");
+        BUILTIN_VERSIONS.put("platformdirs", "4.16.0");
+        BUILTIN_VERSIONS.put("pyflakes", "4.1.0");
+        BUILTIN_VERSIONS.put("pyparsing", "3.1.2");
+        BUILTIN_VERSIONS.put("python-dateutil", "4.0.0");
+        BUILTIN_VERSIONS.put("pytz", "2026.6");
+        BUILTIN_VERSIONS.put("requests", "2.34.2");
+        BUILTIN_VERSIONS.put("six", "1.17.0");
+        BUILTIN_VERSIONS.put("tqdm", "4.70.2");
+        BUILTIN_VERSIONS.put("tzdata", "2026.6");
+        BUILTIN_VERSIONS.put("urllib3", "2.8.1");
+        BUILTIN_VERSIONS.put("werkzeug", "3.1.9");
+    }
+
+    /** Embedded version of a builtin, or "" when not builtin. */
+    public static String builtinVersion(String name) {
+        String v = BUILTIN_VERSIONS.get(normalize(name == null ? "" : name));
+        return v == null ? "" : v;
+    }
 
     // Extraction/download budgets: every archive Pip touches
     // (wheel, sdist zip/tar.gz, GitHub pack) is untrusted input.
@@ -310,18 +443,20 @@ public final class PipCore {
             case "opencv-python":
             case "opencv-python-headless":
             case "opencv":
-                return "替代：图像读写/缩放/滤镜用已预置的 pillow（PIL），数组运算用 numpy。";
+                return "替代：到 Pip 页「方案」下载 OpenCV 库包（自编译 4.10，装好即可 import cv2）；"
+                        + "只做图像读写/缩放/滤镜也可用已预置的 pillow（PIL）。";
             case "lxml":
                 return "替代：到 Pip 页「方案」下载 lxml 库包（GitHub）；或用标准库 xml.etree.ElementTree，HTML 解析装纯 Python 的 beautifulsoup4。";
             case "ddddocr":
             case "onnxruntime":
-                return "ddddocr 本体是纯 Python，但依赖 onnxruntime + opencv-python-headless，"
-                        + "两者都没有 Python 3.12 的 Android 原生轮子（Chaquopy 仓库无 onnxruntime，"
-                        + "opencv 只有 cp38/cp310），暂时做不了库包，装了也会 import 失败。"
-                        + "替代：验证码/OCR 可调用在线 OCR 接口，或在电脑上跑 ddddocr 后把结果传回。";
+                return "ddddocr 与 onnxruntime 已内置在 PyNova 里（默认 OCR + beta OCR + det 检测模型、滑块匹配），"
+                        + "不用 pip 安装，直接 import ddddocr 即可识别验证码，"
+                        + "DdddOcr(beta=True) 也可直接用（内置的是 int8 量化版 beta 模型）。";
             case "pygame":
-                return "替代：PyNova 没有图形窗口运行时；可用 matplotlib 画图保存图片，"
-                        + "或把游戏逻辑写成控制台版练习。";
+                return "替代：pygame 没有 Android 轮子，装不进来（不是 PyNova 不想装）；"
+                        + "可用内置 pynova_game 写 pygame 风格小游戏"
+                        + "（窗口/矩形/圆/触摸/帧循环子集，非 pygame 本体，"
+                        + "见示例页「小游戏接球」），或用 matplotlib 画图保存图片。";
             case "torch":
             case "tensorflow":
             case "jax":
@@ -375,6 +510,29 @@ public final class PipCore {
     }
 
     public static String normalize(String name) {
+        // Fast path (302 hot-path batch 5): most ids reaching
+        // here are already normalized (pack ids, dist-info
+        // names, meta keys) and the old body still paid trim
+        // + toLowerCase + two replace scans, allocating at
+        // each step, per row / per file sweep. A name with
+        // no trim edge, no cut char past index 0, no '_'/'.'
+        // and no char toLowerCase(US) would change (ASCII
+        // upper or any non-ASCII) is its own normalize().
+        // Fuzz-checked against the body below.
+        int len302 = name.length();
+        boolean clean302 = len302 > 0
+                && name.charAt(0) > ' '
+                && name.charAt(len302 - 1) > ' ';
+        for (int i302 = 0; clean302 && i302 < len302; i302++) {
+            char c302 = name.charAt(i302);
+            if (c302 > 127 || (c302 >= 'A' && c302 <= 'Z')
+                    || c302 == '_' || c302 == '.'
+                    || (i302 > 0 && (c302 == '[' || c302 == '='
+                            || c302 == '<' || c302 == '>'))) {
+                clean302 = false;
+            }
+        }
+        if (clean302) return name;
         String n = name.trim();
         int bracket = n.indexOf('[');
         if (bracket > 0) n = n.substring(0, bracket);
@@ -486,11 +644,13 @@ public final class PipCore {
     }
 
     private static String hexDigest(java.security.MessageDigest md) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : md.digest()) {
-            sb.append(String.format(Locale.US, "%02x", b));
+        byte[] digest = md.digest();
+        char[] out = new char[digest.length * 2];
+        for (int i = 0; i < digest.length; i++) {
+            out[i * 2] = HEX_DIGITS_300[(digest[i] >> 4) & 0xf];
+            out[i * 2 + 1] = HEX_DIGITS_300[digest[i] & 0xf];
         }
-        return sb.toString();
+        return new String(out);
     }
 
     /** Final integrity gate before commit: exact size (index size
@@ -508,7 +668,7 @@ public final class PipCore {
                     + " 字节），已中止，旧版本未受影响");
         }
         if (r != null && r.sha256 != null
-                && r.sha256.matches("[0-9a-fA-F]{64}")
+                && SHA256_HEX_P.matcher(r.sha256).matches()
                 && !hexDigest(md).equalsIgnoreCase(r.sha256)) {
             throw new IllegalStateException(name
                     + " 校验失败（sha256 不一致），已丢弃，请重试");
@@ -522,10 +682,19 @@ public final class PipCore {
         }
     }
 
-    static int[] pyVer() {
+    // BuildConfig constant: split+parse ran per wheel link /
+    // requires-python clause in the index scans (300 batch 3).
+    // Callers only read the array.
+    private static final int[] PY_VER_300 = parsePyVer300();
+
+    private static int[] parsePyVer300() {
         String[] p = BuildConfig.PY_VERSION.split("\\.");
         return new int[]{Integer.parseInt(p[0]),
                 p.length > 1 ? Integer.parseInt(p[1]) : 0};
+    }
+
+    static int[] pyVer() {
+        return PY_VER_300;
     }
 
     /** PEP 440 requires_python subset: comma clauses with
@@ -536,9 +705,7 @@ public final class PipCore {
                 || "null".equals(spec.trim())) return true;
         int[] cur = pyVer();
         for (String clause : spec.split(",")) {
-            Matcher m = Pattern.compile(
-                    "^\\s*(>=|<=|==|!=|~=|>|<)\\s*([0-9]+(?:\\.[0-9]+)*)(\\.\\*)?\\s*$")
-                    .matcher(clause);
+            Matcher m = REQ_PY_CLAUSE_P.matcher(clause);
             if (!m.matches()) continue;
             String[] vp = m.group(2).split("\\.");
             int maj = Integer.parseInt(vp[0]);
@@ -571,32 +738,57 @@ public final class PipCore {
     static boolean wheelTagOk(String filename) {
         if (filename == null || !filename.endsWith(".whl")) return false;
         String stem = filename.substring(0, filename.length() - 4);
-        String[] parts = stem.split("-");
-        if (parts.length < 5) return false;
-        String pyTag = parts[parts.length - 3];
-        String abiTag = parts[parts.length - 2];
-        String platTag = parts[parts.length - 1];
+        // Last three dash segments without split("-") (304
+        // hot-path batch 7): this runs per wheel link in the
+        // mirror index scan (thousands) and per urls[] entry,
+        // and split allocated the whole segment array plus a
+        // second array for the py tags. split drops trailing
+        // empty segments, so strip trailing dashes first;
+        // parts.length >= 5 is then >= 4 dashes in what
+        // remains. Empty py-tag segments (leading/trailing
+        // dot) never match WHEEL_TAG_P, exactly as split's.
+        int stemEnd304 = stem.length();
+        while (stemEnd304 > 0
+                && stem.charAt(stemEnd304 - 1) == '-') {
+            stemEnd304--;
+        }
+        if (stemEnd304 == 0) return false;
+        int platDash304 = stem.lastIndexOf('-', stemEnd304 - 1);
+        int abiDash304 = platDash304 < 0 ? -1
+                : stem.lastIndexOf('-', platDash304 - 1);
+        int pyDash304 = abiDash304 < 0 ? -1
+                : stem.lastIndexOf('-', abiDash304 - 1);
+        if (pyDash304 < 0
+                || stem.lastIndexOf('-', pyDash304 - 1) < 0) {
+            return false;
+        }
+        String pyTag = stem.substring(pyDash304 + 1, abiDash304);
+        String abiTag = stem.substring(abiDash304 + 1, platDash304);
+        String platTag = stem.substring(platDash304 + 1, stemEnd304);
         if (!"none".equals(abiTag) || !"any".equals(platTag)) return false;
         int[] cur = pyVer();
-        for (String tag : pyTag.split("\\.")) {
-            Matcher m = Pattern.compile("^(py|cp|pp|ip)([0-9])([0-9]*)$")
-                    .matcher(tag);
-            if (!m.matches()) continue;
+        for (int tagFrom304 = 0; ; ) {
+            int dot304 = pyTag.indexOf('.', tagFrom304);
+            String tag = dot304 < 0
+                    ? pyTag.substring(tagFrom304)
+                    : pyTag.substring(tagFrom304, dot304);
+            Matcher m = WHEEL_TAG_P.matcher(tag);
             // PyPy/IronPython wheels do not run on CPython.
-            if ("pp".equals(m.group(1)) || "ip".equals(m.group(1))) {
-                continue;
+            if (m.matches()
+                    && !"pp".equals(m.group(1))
+                    && !"ip".equals(m.group(1))) {
+                int maj = Integer.parseInt(m.group(2));
+                if (maj == cur[0]) {
+                    if (m.group(3).isEmpty()) return true;
+                    int min = Integer.parseInt(m.group(3));
+                    // abi=none + platform=any already enforced
+                    // above: pure-Python wheel, older cp tag
+                    // still runs (same test both branches had).
+                    if (min <= cur[1]) return true;
+                }
             }
-            int maj = Integer.parseInt(m.group(2));
-            if (maj != cur[0]) continue;
-            if (m.group(3).isEmpty()) return true;
-            int min = Integer.parseInt(m.group(3));
-            if ("cp".equals(m.group(1))) {
-                // abi=none + platform=any already enforced above:
-                // pure-Python wheel, older cp tag still runs.
-                if (min <= cur[1]) return true;
-            } else if (min <= cur[1]) {
-                return true;
-            }
+            if (dot304 < 0) break;
+            tagFrom304 = dot304 + 1;
         }
         return false;
     }
@@ -618,12 +810,13 @@ public final class PipCore {
         if (spec == null || spec.trim().isEmpty()) return true;
         if (version == null || version.trim().isEmpty()) return false;
         String v = version.trim();
+        // Sentinels (内置/已禁用/库包) are not versions: comparing
+        // them as 0 failed every >= and passed every <=.
+        if (!Character.isDigit(v.charAt(0))) return false;
         for (String raw : spec.split(",")) {
             String clause = raw.trim();
             if (clause.isEmpty()) continue;
-            Matcher m = Pattern.compile(
-                    "^(===|==|!=|>=|<=|~=|>|<)\\s*([^\\s;]+)$")
-                    .matcher(clause);
+            Matcher m = VERSION_SPEC_CLAUSE_P.matcher(clause);
             if (!m.matches()) continue;
             String op = m.group(1);
             String want = m.group(2);
@@ -676,9 +869,7 @@ public final class PipCore {
             d.marker = s.substring(semi + 1).trim();
             s = s.substring(0, semi).trim();
         }
-        Matcher m = Pattern.compile(
-                "^([A-Za-z0-9_.-]+)\\s*(?:\\[([^\\]]*)\\])?\\s*(.*)$")
-                .matcher(s);
+        Matcher m = DEP_HEAD_P.matcher(s);
         if (!m.matches()) return d;
         d.name = m.group(1);
         if (m.group(2) != null) {
@@ -783,11 +974,7 @@ public final class PipCore {
             if (pos[0] < s.length() && s.charAt(pos[0]) == ')') pos[0]++;
             return v;
         }
-        Matcher m = Pattern.compile(
-                "^([A-Za-z_][A-Za-z0-9_]*)\\s*"
-                        + "(===|==|!=|>=|<=|>|<|not\\s+in|in)\\s*"
-                        + "['\"]([^'\"]*)['\"]")
-                .matcher(s.substring(pos[0]));
+        Matcher m = MARKER_ATOM_P.matcher(s.substring(pos[0]));
         if (!m.find()) {
             // Unparseable atom: skip it, allow the dep.
             pos[0] = s.length();
@@ -795,7 +982,24 @@ public final class PipCore {
         }
         pos[0] += m.end();
         String var = m.group(1);
-        String op = m.group(2).replaceAll("\\s+", " ");
+        // replaceAll("\\s+", " ") only changes an op with a
+        // non-space whitespace or a whitespace run; the
+        // common "==" / "not in" forms pass through as-is
+        // (302 hot-path batch 5, per marker atom).
+        String opRaw302 = m.group(2);
+        boolean opClean302 = true;
+        for (int i302 = 0; i302 < opRaw302.length(); i302++) {
+            char c302 = opRaw302.charAt(i302);
+            if (c302 == '\t' || c302 == '\n' || c302 == '\u000B'
+                    || c302 == '\f' || c302 == '\r'
+                    || (c302 == ' ' && i302 + 1 < opRaw302.length()
+                            && opRaw302.charAt(i302 + 1) == ' ')) {
+                opClean302 = false;
+                break;
+            }
+        }
+        String op = opClean302 ? opRaw302
+                : opRaw302.replaceAll("\\s+", " ");
         String want = m.group(3);
         if ("extra".equals(var)) {
             boolean has = extras != null && extras.contains(
@@ -903,10 +1107,20 @@ public final class PipCore {
                 List<String> vers = new ArrayList<>();
                 Iterator<String> keys = releases.keys();
                 while (keys.hasNext()) vers.add(keys.next());
-                vers.sort((a, b) -> compareVersion(b, a));
+                // Decorate-sort (300 batch 3): the comparator
+                // re-parsed both version keys (3 regexes each)
+                // on every one of the O(n log n) comparisons.
+                java.util.Map<String, VKey> versKeys300 =
+                        new java.util.HashMap<>();
+                for (String v300 : vers) {
+                    versKeys300.put(v300, versionKey(v300));
+                }
+                vers.sort((aSort300, bSort300) -> compareVersionKey(
+                        versKeys300.get(bSort300),
+                        versKeys300.get(aSort300)));
                 int scanned = 0;
                 for (String ver : vers) {
-                    if (ver.matches(".*(a|b|rc|dev)\\d.*")) continue;
+                    if (PRE_RELEASE_P.matcher(ver).matches()) continue;
                     if (!versionSatisfies(ver, spec)) continue;
                     if (++scanned > 300) break;
                     JSONArray rel = releases.optJSONArray(ver);
@@ -965,35 +1179,39 @@ public final class PipCore {
             conn.disconnect();
         }
         String wantVersion = version == null ? "" : version.trim();
-        Matcher m = Pattern.compile(
-                "<a\\s[^>]*href=\"([^\"]+\\.whl)"
-                        + "(?:#sha256=([0-9a-fA-F]{64}))?\"[^>]*>")
-                .matcher(html);
+        Matcher m = WHEEL_LINK_P.matcher(html);
         String bestUrl = null;
         String bestVersion = null;
+        boolean bestPre300 = false;
         String bestHash = "";
         while (m.find()) {
             String href = m.group(1);
             String filename = href.substring(href.lastIndexOf('/') + 1);
             if (!wheelTagOk(filename)) continue;
             if (m.group(0).contains("data-yanked")) continue;
-            Matcher rp = Pattern.compile(
-                    "data-requires-python=\"([^\"]*)\"").matcher(m.group(0));
+            Matcher rp = REQUIRES_PYTHON_ATTR_P.matcher(m.group(0));
             if (rp.find() && !requiresPythonOk(rp.group(1)
                     .replace("&gt;", ">").replace("&lt;", "<")
                     .replace("&amp;", "&"))) continue;
-            String[] parts = filename.split("-");
-            if (parts.length < 2) continue;
-            String ver = parts[1];
+            // wheelTagOk above already proved >= 5 dash
+            // segments, so segment 1 is between the first
+            // two dashes; split("-") rebuilt every segment
+            // per candidate link (304 batch 7).
+            int dash1_304 = filename.indexOf('-');
+            int dash2_304 = filename.indexOf('-', dash1_304 + 1);
+            String ver = filename.substring(dash1_304 + 1,
+                    dash2_304);
             if (!wantVersion.isEmpty() && !wantVersion.equals(ver)) continue;
             if (!versionSatisfies(ver, spec)) continue;
             // Skip pre-releases when a stable wheel exists.
-            boolean pre = ver.matches(".*(a|b|rc|dev)\\d.*");
-            boolean bestPre = bestVersion != null
-                    && bestVersion.matches(".*(a|b|rc|dev)\\d.*");
-            if (bestVersion == null || (bestPre && !pre)
-                    || (pre == bestPre && compareVersion(ver, bestVersion) > 0)) {
+            boolean pre = PRE_RELEASE_P.matcher(ver).matches();
+            // bestPre tracked, not re-matched per candidate
+            // link (300 batch 3); updated exactly where
+            // bestVersion is.
+            if (bestVersion == null || (bestPre300 && !pre)
+                    || (pre == bestPre300 && compareVersion(ver, bestVersion) > 0)) {
                 bestVersion = ver;
+                bestPre300 = pre;
                 bestHash = m.group(2) == null ? "" : m.group(2);
                 try {
                     bestUrl = new URL(new URL(url), href).toString();
@@ -1003,24 +1221,20 @@ public final class PipCore {
             }
         }
         if (bestUrl == null) {
-            Matcher sm = Pattern.compile(
-                    "<a\\s[^>]*href=\"([^\"]+\\.(?:tar\\.gz|zip))"
-                            + "(?:#sha256=([0-9a-fA-F]{64}))?\"[^>]*>")
-                    .matcher(html);
+            Matcher sm = SDIST_LINK_P.matcher(html);
             String sdistUrl = null;
             String sdistVersion = null;
             String sdistHash = "";
             while (sm.find()) {
                 if (sm.group(0).contains("data-yanked")) continue;
-                Matcher rp = Pattern.compile(
-                        "data-requires-python=\"([^\"]*)\"").matcher(sm.group(0));
+                Matcher rp = REQUIRES_PYTHON_ATTR_P.matcher(sm.group(0));
                 if (rp.find() && !requiresPythonOk(rp.group(1)
                         .replace("&gt;", ">").replace("&lt;", "<")
                         .replace("&amp;", "&"))) continue;
                 String href = sm.group(1);
                 String filename = href.substring(href.lastIndexOf('/') + 1);
-                String stem = filename.replaceAll(
-                        "\\.(tar\\.gz|zip)$", "");
+                String stem = SDIST_STEM_P.matcher(filename)
+                        .replaceAll("");
                 int dash = stem.lastIndexOf('-');
                 if (dash <= 0) continue;
                 String ver = stem.substring(dash + 1);
@@ -1087,20 +1301,19 @@ public final class PipCore {
             catch (Exception ignored) { }
             s = s.substring(bang + 1);
         }
-        Matcher devM = Pattern.compile("[._-]?dev(\\d*)$").matcher(s);
+        Matcher devM = VER_DEV_P.matcher(s);
         if (devM.find()) {
             k.dev = devM.group(1).isEmpty() ? 0
                     : Long.parseLong(devM.group(1));
             s = s.substring(0, devM.start());
             if (k.preRank == 4) k.preRank = 0;
         }
-        Matcher postM = Pattern.compile("[._-]?(?:post|r)(\\d+)$").matcher(s);
+        Matcher postM = VER_POST_P.matcher(s);
         if (postM.find()) {
             k.post = Long.parseLong(postM.group(1));
             s = s.substring(0, postM.start());
         }
-        Matcher preM = Pattern.compile(
-                "[._-]?(alpha|beta|preview|pre|rc|a|b|c)(\\d*)$").matcher(s);
+        Matcher preM = VER_PRE_P.matcher(s);
         if (preM.find()) {
             String tag = preM.group(1);
             k.preRank = (tag.equals("a") || tag.equals("alpha")) ? 1
@@ -1109,16 +1322,41 @@ public final class PipCore {
                     : Long.parseLong(preM.group(2));
             s = s.substring(0, preM.start());
         }
-        String[] parts = s.split("[^0-9]+");
-        java.util.List<Long> rel = new ArrayList<>();
-        for (String part : parts) {
-            if (!part.isEmpty()) {
-                try { rel.add(Long.parseLong(part)); }
-                catch (Exception ignored) { rel.add(0L); }
+        // Digit runs scanned in place (304 batch 7):
+        // split("[^0-9]+") recompiled the regex and boxed
+        // every segment into an ArrayList<Long> on every
+        // compareVersion (per mirror candidate, per spec
+        // clause, per marker atom). Same segments split
+        // produced (non-empty digit runs); a run that
+        // overflows long is 0, as parseLong throwing was.
+        long[] rel304 = new long[4];
+        int relN304 = 0;
+        for (int i304 = 0; i304 < s.length(); ) {
+            char c304 = s.charAt(i304);
+            if (c304 < '0' || c304 > '9') { i304++; continue; }
+            long val304 = 0;
+            boolean over304 = false;
+            while (i304 < s.length()) {
+                char d304 = s.charAt(i304);
+                if (d304 < '0' || d304 > '9') break;
+                if (!over304) {
+                    int digit304 = d304 - '0';
+                    if (val304 > (Long.MAX_VALUE - digit304) / 10) {
+                        over304 = true;
+                    } else {
+                        val304 = val304 * 10 + digit304;
+                    }
+                }
+                i304++;
             }
+            if (relN304 == rel304.length) {
+                rel304 = Arrays.copyOf(rel304, relN304 * 2);
+            }
+            rel304[relN304++] = over304 ? 0L : val304;
         }
-        k.rel = new long[Math.max(1, rel.size())];
-        for (int i = 0; i < rel.size(); i++) k.rel[i] = rel.get(i);
+        k.rel = relN304 == 0 ? new long[1]
+                : relN304 == rel304.length ? rel304
+                : Arrays.copyOf(rel304, relN304);
         return k;
     }
 
@@ -1267,12 +1505,7 @@ public final class PipCore {
             conn.disconnect();
         }
         List<String[]> rows = new ArrayList<>();
-        Matcher m = Pattern.compile(
-                "package-snippet__name\">\\s*([^<]+?)\\s*</span>"
-                        + "\\s*<span class=\"package-snippet__version\">\\s*([^<]*?)\\s*</span>"
-                        + "(?:(?:(?!</a>).)*?<p class=\"package-snippet__description\">"
-                        + "\\s*([^<]*?)\\s*</p>)?",
-                Pattern.DOTALL).matcher(html);
+        Matcher m = SEARCH_SNIPPET_P302.matcher(html);
         while (m.find() && rows.size() < 20) {
             String summary = m.group(3) == null ? "" : unescapeHtml(m.group(3).trim());
             rows.add(new String[]{unescapeHtml(m.group(1).trim()),
@@ -1282,6 +1515,9 @@ public final class PipCore {
     }
 
     private static String unescapeHtml(String s) {
+        // Every entity starts with '&'; most names/summaries
+        // have none and paid six full replace scans (302).
+        if (s.indexOf('&') < 0) return s;
         return s.replace("&lt;", "<").replace("&gt;", ">")
                 .replace("&quot;", "\"").replace("&#39;", "'")
                 .replace("&apos;", "'").replace("&amp;", "&");
@@ -1436,19 +1672,13 @@ public final class PipCore {
                 ? downloadAndExtractSdist(resolved, name,
                         resolvedVersion, progress)
                 : downloadAndUnzip(resolved, name, progress);
-        if (existing != null) {
-            // Version switch: drop files the new version no longer
-            // ships, unless another package/pack references them.
-            JSONArray oldFiles = existing.optJSONArray("files");
-            Set<String> keep = new HashSet<>(files);
-            keep.addAll(sharedFiles(key, null));
-            if (oldFiles != null) {
-                for (int i = 0; i < oldFiles.length(); i++) {
-                    String f = oldFiles.optString(i);
-                    if (!keep.contains(f)) deleteInSitePackages(f);
-                }
-            }
-        }
+        // Version switch: drop files the new version no longer
+        // ships, plus residue from replaced distributions whose
+        // record is not this entry (old pack .so files etc.).
+        JSONArray oldFiles = existing == null
+                ? null : existing.optJSONArray("files");
+        pruneStaleInstallFiles(files, oldFiles,
+                sharedFiles(key, null));
         JSONObject meta = loadMeta();
         JSONObject entry = new JSONObject();
         entry.put("version", resolvedVersion);
@@ -2213,7 +2443,7 @@ public final class PipCore {
             for (File child : children) {
                 String n = child.getName();
                 if (!child.isDirectory()
-                        || !n.toLowerCase(Locale.US).endsWith(".dist-info")) continue;
+                        || !endsWithDistInfo300(n)) continue;
                 String base = n.substring(0, n.length() - ".dist-info".length());
                 int dash = base.lastIndexOf('-');
                 String pkg = dash > 0 ? base.substring(0, dash) : base;
@@ -2245,7 +2475,7 @@ public final class PipCore {
         for (File child : children) {
             String n = child.getName();
             if (!child.isDirectory()
-                    || !n.toLowerCase(Locale.US).endsWith(".dist-info")) {
+                    || !endsWithDistInfo300(n)) {
                 continue;
             }
             String base = n.substring(0, n.length() - ".dist-info".length());
@@ -2318,9 +2548,173 @@ public final class PipCore {
         }
     }
 
-    private void deleteInSitePackages(String relative) {
-        File f = new File(prefs.sitePackagesDir(), relative);
-        if (insideSitePackages(f)) f.delete();
+    /**
+     * Prune files left behind by previous versions of what was
+     * just installed. commitStaged only overwrites same-name
+     * files, so when a new pack/wheel drops or renames a file --
+     * the aiohttp stack went pure-Python for multidict/yarl/
+     * frozenlist -- the old native .so stayed in site-packages
+     * and Python kept importing the stale extension over the new
+     * .py, breaking the fresh install. Three sources of truth
+     * for "old files": the previous install record of this same
+     * pack/package, the RECORD of any older dist-info of a
+     * distribution the new install ships (covers residue whose
+     * record was already overwritten or lost), and any .so under
+     * a package dir the new install ships that is not in its
+     * file list (covers same-version pack rebuilds that dropped
+     * the .so, where dist-info dir and RECORD are identical).
+     * Files the new install ships are never touched. Old-record
+     * files still referenced by other packages/packs are kept,
+     * but a replaced distribution's own files are stale even
+     * when another pack's record still claims them (the old
+     * aiohttp pack claimed multidict/_multidict*.so). Shared
+     * chaquopy/ libs are the one exception: several packs
+     * genuinely co-own libffi.so and friends. Best-effort:
+     * never fail an install that already committed. Returns
+     * the number of files deleted.
+     */
+    private int pruneStaleInstallFiles(List<String> newFiles,
+            JSONArray oldRecordFiles, Set<String> shared) {
+        int deleted = 0;
+        try {
+            File root = prefs.sitePackagesDir();
+            Set<String> keep = new HashSet<>(newFiles);
+            Set<String> stale = new java.util.LinkedHashSet<>();
+            if (oldRecordFiles != null) {
+                for (int i = 0; i < oldRecordFiles.length(); i++) {
+                    String f = oldRecordFiles.optString(i, "");
+                    if (!f.isEmpty() && !keep.contains(f)
+                            && !shared.contains(f)) {
+                        stale.add(f);
+                    }
+                }
+            }
+            // Distributions and top-level packages shipped now.
+            Set<String> newDistDirs = new HashSet<>();
+            Set<String> newDistNames = new HashSet<>();
+            Set<String> topDirs = new HashSet<>();
+            Set<String> topStems = new HashSet<>();
+            for (String f : newFiles) {
+                int slash = f.indexOf('/');
+                String top = slash > 0 ? f.substring(0, slash) : f;
+                if (slash > 0 && !top.endsWith(".dist-info")
+                        && !top.equals("chaquopy")) {
+                    topDirs.add(top);
+                    topStems.add(top);
+                } else if (slash < 0 && top.endsWith(".py")) {
+                    topStems.add(top.substring(0, top.length() - 3));
+                }
+                int idx = f.indexOf(".dist-info/");
+                if (idx <= 0
+                        || slash != idx + ".dist-info".length()) {
+                    continue;
+                }
+                String dir = f.substring(
+                        0, idx + ".dist-info".length());
+                newDistDirs.add(dir);
+                String base = dir.substring(0, idx);
+                int dash = base.lastIndexOf('-');
+                newDistNames.add(normalize(
+                        dash > 0 ? base.substring(0, dash) : base));
+            }
+            List<File> oldDistDirs = new ArrayList<>();
+            File[] children = root.listFiles();
+            if (children != null && !newDistNames.isEmpty()) {
+                for (File child : children) {
+                    String n = child.getName();
+                    if (!child.isDirectory()
+                            || !endsWithDistInfo300(n)
+                            || newDistDirs.contains(n)) continue;
+                    String base = n.substring(
+                            0, n.length() - ".dist-info".length());
+                    int dash = base.lastIndexOf('-');
+                    String pkg = dash > 0
+                            ? base.substring(0, dash) : base;
+                    if (!newDistNames.contains(normalize(pkg))) {
+                        continue;
+                    }
+                    oldDistDirs.add(child);
+                    File record = new File(child, "RECORD");
+                    if (!record.isFile()) continue;
+                    try {
+                        for (String line
+                                : Io.read(record).split("\n")) {
+                            String path = recordFirstField(line);
+                            if (path.isEmpty()
+                                    || path.startsWith("..")
+                                    || path.startsWith("/")
+                                    || keep.contains(path)) {
+                                continue;
+                            }
+                            if (path.startsWith("chaquopy/")
+                                    && shared.contains(path)) {
+                                continue;
+                            }
+                            stale.add(path);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            // Stale native extensions under replaced package
+            // dirs (and top-level extension modules): the exact
+            // residue that shadows the new pure-Python module.
+            for (String top : topDirs) {
+                collectStaleSo(new File(root, top), top,
+                        keep, stale);
+            }
+            if (children != null) {
+                for (File child : children) {
+                    String n = child.getName();
+                    if (!child.isFile() || !n.endsWith(".so")
+                            || keep.contains(n)) continue;
+                    int dot = n.indexOf('.');
+                    String stem = dot > 0 ? n.substring(0, dot) : n;
+                    if (topStems.contains(stem)) stale.add(n);
+                }
+            }
+            List<File> parents = new ArrayList<>();
+            for (String rel : stale) {
+                File f = new File(root, rel);
+                if (!insideSitePackages(f) || !f.isFile()) continue;
+                File parent = f.getParentFile();
+                if (f.delete()) {
+                    deleted++;
+                    deletePycacheFor(f);
+                    if (parent != null) parents.add(parent);
+                }
+            }
+            for (File dir : oldDistDirs) {
+                // A leftover ghost dist-info otherwise lists a
+                // phantom old version forever.
+                deleteRecursively(dir);
+            }
+            parents.sort((a, b) -> b.getPath().length()
+                    - a.getPath().length());
+            for (File dir : parents) {
+                File d = dir;
+                while (d != null && !d.equals(root)
+                        && insideSitePackages(d)) {
+                    if (!d.delete()) break;
+                    d = d.getParentFile();
+                }
+            }
+        } catch (Exception ignored) {}
+        return deleted;
+    }
+
+    private void collectStaleSo(File dir, String relPrefix,
+            Set<String> keep, Set<String> stale) {
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            String rel = relPrefix + "/" + child.getName();
+            if (child.isDirectory()) {
+                collectStaleSo(child, rel, keep, stale);
+            } else if (child.getName().endsWith(".so")
+                    && !keep.contains(rel)) {
+                stale.add(rel);
+            }
+        }
     }
 
     private static void deleteRecursively(File f) {
@@ -2342,57 +2736,337 @@ public final class PipCore {
     public static final String PACK_BASE_URL =
             "https://github.com/yuezwp-design/PyNova/releases/download/packs-v1/";
 
-    /** {id, display name, file, size bytes, sha256, import hint} */
+    /** {id, display name, file, size bytes, sha256, import hint}
+     *  Synced with packs/packs.json (327 packs); scipy-stack
+     *  dependency/incompatibility noted in display names. */
     public static final String[][] GITHUB_PACKS = {
-            {"pandas", "pandas 数据分析", "pynova-pack-pandas.zip", "10824073", "77f6be415f7687b3d54a3c27015838bc1eb874ea7a327075a91c137441f39298", "import pandas"},
+            {"pandas", "pandas 数据分析（与 scipy 栈不兼容，装栈改用 pandas 3）", "pynova-pack-pandas.zip", "10824073", "77f6be415f7687b3d54a3c27015838bc1eb874ea7a327075a91c137441f39298", "import pandas"},
             {"lxml", "lxml XML/HTML 解析", "pynova-pack-lxml.zip", "2392377", "e4b69808c6e037278ca63d61af99ef6261100246e8087636dc8abb92f431a1e1", "import lxml"},
-            {"cryptography", "cryptography 加密", "pynova-pack-cryptography.zip", "1375537", "cde33f568da9b585b03bed5af37367989676654755200ec292a2400a64592e05", "import cryptography"},
+            {"cryptography", "cryptography 加密", "pynova-pack-cryptography.zip", "1379432", "4b0e3f97d723e43014fc9b294640e504d6c8a6a1bd28e3224497f965b7cccf74", "import cryptography"},
             {"pycryptodome", "pycryptodome 加密", "pynova-pack-pycryptodome.zip", "1621848", "ac1e739b485c8449caf8ff693b5cd0fdf1e2ce74ca719ea72aedb37cbb1ae591", "import Crypto"},
-            {"bcrypt", "bcrypt 密码哈希", "pynova-pack-bcrypt.zip", "311818", "b3213a010239fc97a0ef6bf6120bf22bdf2709d00756d03d4f9fa323a3b37a58", "import bcrypt"},
-            {"pynacl", "PyNaCl 加密", "pynova-pack-pynacl.zip", "475671", "f5f7c8942ab6ee85f41f5f3e9c259a5501912010855d4a0c7bf409231adc5691", "import nacl"},
-            {"pyyaml", "PyYAML", "pynova-pack-pyyaml.zip", "204925", "4bc4dc28d986c0cc4008a56a147a78c9372aff3709c22ee42c29dbbe50e0920f", "import yaml"},
-            {"regex", "regex 正则", "pynova-pack-regex.zip", "286115", "b4782f2f6457eb461f67b7683cb7704dbcff99dec17dbd647cfcea07ff670edc", "import regex"},
-            {"aiohttp", "aiohttp 异步 HTTP", "pynova-pack-aiohttp.zip", "570774", "3fbbb3ebf1496abbf10d9a9a58ae9a0c7de1587e071f6fe6a30f145a4d92ca6f", "import aiohttp"},
+            {"bcrypt", "bcrypt 密码哈希", "pynova-pack-bcrypt.zip", "319753", "9f8eed1a6caa09cf4dba3aad1599a3f75aa0d63dacf9b37ba1be6e88566cdb52", "import bcrypt"},
+            {"pynacl", "PyNaCl 加密", "pynova-pack-pynacl.zip", "482939", "f4d5ab39808829452e4c65330ba6747292c172db520b0e5017660d4e4c2ba498", "import nacl"},
+            {"pyyaml", "PyYAML YAML 解析", "pynova-pack-pyyaml.zip", "174672", "d2b34195e10d69e9974204b2c26fb8fcc7ba37a5649ee11c473ebc379fbd4887", "import yaml"},
+            {"regex", "regex 正则", "pynova-pack-regex.zip", "287671", "3e41d2087330af87fd3208d5d89022f1923ac9fe145c2ebce652c44e6982f10d", "import regex"},
+            {"aiohttp", "aiohttp 异步 HTTP", "pynova-pack-aiohttp.zip", "818957", "9d14ee5c31585797406909881bda7ad5401f888b241c3bb865e614e053b06f64", "import aiohttp"},
             {"tornado", "tornado Web 框架", "pynova-pack-tornado.zip", "443859", "fbc798850618ce63a90a5edec4f35780004be08b9b2bbbb64b1149e969085cf5", "import tornado"},
             {"psutil", "psutil 系统信息", "pynova-pack-psutil.zip", "227223", "d9598940564b6e0429b056a5c35574a97b4971f35f800bdafeb2dd7788584e6e", "import psutil"},
             {"greenlet", "greenlet 协程", "pynova-pack-greenlet.zip", "260043", "e09d50f21497035e7f73f3367299ef37f40cd0d5cceb7cc5a0e717860d55abbf", "import greenlet"},
-            {"grpcio", "grpcio RPC", "pynova-pack-grpcio.zip", "3631598", "c7896672d032226aa3f3c1bef6759d2382e7e430b736826de2da2492df1d2e5e", "import grpc"},
-            {"zstandard", "zstandard 压缩", "pynova-pack-zstandard.zip", "902573", "5f5d080060b919f2ba13a8d94d0e67096cc40bbe5725bab69413daf435d18982", "import zstandard"},
+            {"grpcio", "grpcio gRPC 远程调用", "pynova-pack-grpcio.zip", "3824079", "e318e52e5025894e38fd068e2567816c946bcf160ebb6f2a1e9c9ecf973a4bbd", "import grpc"},
+            {"zstandard", "zstandard 压缩", "pynova-pack-zstandard.zip", "909070", "e464a81447d2b347836ae31a54bdea9aa9684531d02458019f99a9a16965ac6d", "import zstandard"},
             {"brotli", "Brotli 压缩", "pynova-pack-brotli.zip", "406021", "bd9dc73ee922fe4ba9b6e67814fe4a2181dea5644edc213f58305f3ca70c1c1a", "import brotli"},
-            {"pyproj", "pyproj 地理投影", "pynova-pack-pyproj.zip", "5263936", "e3f71b6240223d487b9dc2dcc70a2b1dbcd208e5f3c2b5c50c851fc2ec2c512c", "import pyproj"},
-            {"argon2-cffi", "argon2 密码哈希", "pynova-pack-argon2-cffi.zip", "328943", "31d80d0f27f9a0806847dd265307e68e4a075b73aecb28443ba81cf210151934", "import argon2"},
+            {"pyproj", "pyproj 地理投影", "pynova-pack-pyproj.zip", "6355960", "98e8ee94715a26131200ab8d2720fd92859d6ad6f5809b63997eca36b218d6ec", "import pyproj"},
+            {"argon2-cffi", "argon2 密码哈希", "pynova-pack-argon2-cffi.zip", "336806", "16ecc9e3b6888abf14cf18c3a60e85a1dd992f306ecf98c179fed121429d68e8", "import argon2"},
             {"bitarray", "bitarray 位数组", "pynova-pack-bitarray.zip", "116373", "7913d6c48e77ee808faaa8f5f3cd6c3ba22845c2726ae5ccb935f11581ef0cd3", "import bitarray"},
-            {"editdistance", "editdistance 编辑距离", "pynova-pack-editdistance.zip", "320016", "d236fc0afbf11b27ef7f95ccbb21b92cd88c3dd12b969ae14145cb05ff2b4291", "import editdistance"},
+            {"editdistance", "editdistance 编辑距离", "pynova-pack-editdistance.zip", "447928", "1f23f95f38457d1e75e6125f22238c38d2bff175bdaa4eb81d3fc83b95e4825b", "import editdistance"},
             {"ephem", "ephem 天文计算", "pynova-pack-ephem.zip", "1415287", "f313ced73b4413de25cf4f1632ccaa4251d2d780d2c759474a37ce79dd8d069c", "import ephem"},
             {"lz4", "lz4 压缩", "pynova-pack-lz4.zip", "164019", "2a70f603f7be04618e59dd839658e35da9e53dc4a6edb65c1acf90ab3dea291c", "import lz4"},
             {"netifaces", "netifaces 网卡信息", "pynova-pack-netifaces.zip", "12168", "a175ecc53d21cf033e02585a365259e810d761b80a20118920034265e33a5c58", "import netifaces"},
-            {"pywavelets", "PyWavelets 小波变换", "pynova-pack-pywavelets.zip", "4193169", "28919d7ab51736a817511437a8a56263733e7934798cee4f3d5fa2156d042461", "import pywt"},
+            {"pywavelets", "PyWavelets 小波变换", "pynova-pack-pywavelets.zip", "4293214", "0286615f070fe8bf57dda65e983e9dfffc78f344c0ac42e193e5b4e3d08c869e", "import pywt"},
             {"pyzbar", "pyzbar 条码识别", "pynova-pack-pyzbar.zip", "876142", "8f11959e99bb6fd13147c846e42dc58a94d98a6430097b7788ffb5a307fd5549", "import pyzbar"},
             {"tgcrypto", "TgCrypto Telegram 加密", "pynova-pack-tgcrypto.zip", "42442", "98d490ac60a553f06cb1f58de3ace2a4a3c4e8017ab124a46b2eb3ef0c16a873", "import tgcrypto"},
-            {"google-crc32c", "google-crc32c 校验", "pynova-pack-google-crc32c.zip", "364900", "28751fbf46602acd5f1003f92477515c5f41ebc5140d681a227fd4c48d28c224", "import google_crc32c"},
-            {"zope-interface", "zope.interface 接口", "pynova-pack-zope-interface.zip", "201350", "23f7a3c481aab688f62835be7cb825ec8314707852c57fe73dc131f971d1413c", "import zope.interface"},
+            {"google-crc32c", "google-crc32c CRC32C 校验", "pynova-pack-google-crc32c.zip", "492744", "9482bad8c447a3d261e94a9170ff6034398f322e0766de9cfb611cdf2cf338bd", "import google_crc32c"},
+            {"zope-interface", "zope.interface 接口定义", "pynova-pack-zope-interface.zip", "201350", "23f7a3c481aab688f62835be7cb825ec8314707852c57fe73dc131f971d1413c", "import zope.interface"},
             {"cytoolz", "cytoolz 函数工具", "pynova-pack-cytoolz.zip", "399478", "3f1dd0a3126f9e69fff2076ac465902fa81f061c7849e9b71e95fe69873f6c4c", "import cytoolz"},
-            {"ruamel-yaml-clib", "ruamel.yaml.clib YAML 加速", "pynova-pack-ruamel-yaml-clib.zip", "120023", "f0cf32ab4663b9a896c7d5fb2385e9db614ae2323aa1bb60d67926bfc5021af6", "import ruamel.yaml.clib"},
+            {"ruamel-yaml-clib", "ruamel.yaml.clib YAML 加速", "pynova-pack-ruamel-yaml-clib.zip", "245853", "175e5eab295a53f0ad200cc366695205f0e2860a2e1bb9de6ec62687eff2d4fc", "import ruamel.yaml.clib"},
             {"multidict", "multidict 多值字典", "pynova-pack-multidict.zip", "29875", "c2ed6ac491d5d667414a8341d50a57c77bfbdd7bf86d86422bd24f6c236f7db4", "import multidict"},
-            {"yarl", "yarl URL 处理", "pynova-pack-yarl.zip", "109786", "a35e65c5922de111cea984c2999bd25309213c40482f0411bc80879adfee147d", "import yarl"},
-            {"frozenlist", "frozenlist 冻结列表", "pynova-pack-frozenlist.zip", "13409", "4fc0b1ffbb09139c133dc3405da9b1352ac6b821eacc484c2abc93bd219fb18d", "import frozenlist"},
-            {"cymem", "cymem 内存池", "pynova-pack-cymem.zip", "37165", "63b703b27f7618a08cea0fe0a5052714816a6bc6c18745e38515b17e0aa18a93", "import cymem"},
-            {"preshed", "preshed 哈希表", "pynova-pack-preshed.zip", "174847", "b53d2da79d746ac25542203ef9abc5f79cd046b3e4722d29adbfcdfba63a913b", "import preshed"},
-            {"murmurhash", "murmurhash 哈希", "pynova-pack-murmurhash.zip", "23957", "ae31e77eb512e0abf7f69bfccdfcf269d37393ad8255511fb042441b30386e17", "import murmurhash"},
-            {"srsly", "srsly 序列化工具", "pynova-pack-srsly.zip", "491865", "c2a6a34cf8dd3998d77b650155f5e9bfe2444ab0e9e7b2af70189b5ab1ee5397", "import srsly"},
-            {"astropy", "astropy 天文计算", "pynova-pack-astropy.zip", "13658542", "d76e4145c384b807f8b6a2914160975d25b81ae9043a4d971cb7c3759161a64f", "import astropy"},
-            {"contourpy", "contourpy 等高线", "pynova-pack-contourpy.zip", "5057778", "499224b93f21acfee4ce19cc1ce9dfc935ee4aac8605420eda8f330d714f7f37", "import contourpy"},
-            {"kiwisolver", "kiwisolver 约束求解", "pynova-pack-kiwisolver.zip", "70355", "b2b337562b8cbd972400ec574a28e7dc541127401c29949a454b43c37f007e84", "import kiwisolver"},
+            {"yarl", "yarl URL 处理", "pynova-pack-yarl.zip", "150627", "715f9eb2ba1e4452f334f6e263cdf83b971aa44f9f666aaf4f1101aaac442aa7", "import yarl"},
+            {"frozenlist", "frozenlist 不可变列表", "pynova-pack-frozenlist.zip", "13409", "4fc0b1ffbb09139c133dc3405da9b1352ac6b821eacc484c2abc93bd219fb18d", "import frozenlist"},
+            {"cymem", "cymem 内存管理", "pynova-pack-cymem.zip", "451541", "3b8b8be8d69b54fab52ea5cccf4c9dfc1c52a79f45eae30b6dcc4f4e08703b5c", "import cymem"},
+            {"preshed", "preshed 哈希表（spaCy 依赖）", "pynova-pack-preshed.zip", "620403", "f100030617f5f001480493274c847f717985d867742bed2d10b266bf3f5ec3d6", "import preshed"},
+            {"murmurhash", "murmurhash 哈希计算", "pynova-pack-murmurhash.zip", "437870", "51d7244fd62d1e5d87a96b47b27aac2cf501f8590cb5ec09b3e9dfa566f364a2", "import murmurhash"},
+            {"srsly", "srsly 序列化与文件工具", "pynova-pack-srsly.zip", "1091151", "4ca5182f96b82f0ece33e823d1f7fb9d1079e042f039de6bdd4903984638f3aa", "import srsly"},
+            {"astropy", "astropy 天文计算（需先装 scipy 栈）", "pynova-pack-astropy.zip", "9165475", "d10f79700cdab98f8ec5ebe2a0f9b8a9cadac14b3ad7f153b4c4c9c8d9987d90", "import astropy"},
+            {"contourpy", "contourpy 等高线", "pynova-pack-contourpy.zip", "267363", "990cb3f55ae799d6f493ff8229e709d70d453fcc5425a1bcff7779098c701e93", "import contourpy"},
+            {"kiwisolver", "kiwisolver 约束求解", "pynova-pack-kiwisolver.zip", "697551", "587be8cfd85c2f941141aaab7cf1758aaec5f5ffdd407bf810f6c2e5774f3a81", "import kiwisolver"},
             {"lameenc", "lameenc MP3 编码", "pynova-pack-lameenc.zip", "463316", "5b51d824c5ad3ad6032beaf0afe0ce06c77561efb3a54f14889ff11720b7266d", "import lameenc"},
             {"lru-dict", "lru-dict LRU 缓存", "pynova-pack-lru-dict.zip", "10204", "5e2f0a51de3e20c6555fb06ca3349001b15cc7f585f3c504edfbfb43e6f3f190", "import lru"},
-            {"miniaudio", "miniaudio 音频", "pynova-pack-miniaudio.zip", "572414", "039c342d610cba4c9faa7523f8fe8a8afca25467e045aefa844f19a5149d8c7e", "import miniaudio"},
-            {"pycocotools", "pycocotools COCO 数据集", "pynova-pack-pycocotools.zip", "6094060", "e5468698d7662d84dd7a8b8139eb99f197ec335c336ee51927cfbcf9521579af", "import pycocotools"},
-            {"pycurl", "pycurl HTTP 客户端", "pynova-pack-pycurl.zip", "520488", "03ef3969fb514e892af67037093a7e2736471751dc1568e94664edbaae983bb9", "import pycurl"},
-            {"pyerfa", "pyerfa 天文历算", "pynova-pack-pyerfa.zip", "5154369", "0a47f7071b36785c3df5cc4097033080e9e4054c61ce203846a455f37b8acd45", "import erfa"},
-            {"soxr", "soxr 音频重采样", "pynova-pack-soxr.zip", "5214275", "7000437fc1101db68a1f910b51dfbaaab1de4521c20223b57523d6c254967436", "import soxr"},
-            {"typed-ast", "typed-ast 类型 AST", "pynova-pack-typed-ast.zip", "185745", "a9a157ffa0e5307125ea51f9be3cac67e711fa6fcd91dce495cea8bd938ee4ca", "import typed_ast"},
-            {"aubio", "aubio 音频分析", "pynova-pack-aubio.zip", "4962689", "464ec3c5a6d059b9247040057a8f614bd2e4162e8ea4209a3ce105d839b8885b", "import aubio"},
-            {"jpegio", "jpegio JPEG 读写", "pynova-pack-jpegio.zip", "5094831", "d86df0727908dab92f1888c1a92187d6e932b2bf5a18535ff0d26ef6789a0216", "import jpegio"},
+            {"miniaudio", "miniaudio 音频播放与录制", "pynova-pack-miniaudio.zip", "580323", "0995a87bf06099c51bd499757901f6744cceba88948c8ac8bd98341820be550a", "import miniaudio"},
+            {"pycocotools", "pycocotools COCO 数据集（mask 与 scipy 栈不兼容）", "pynova-pack-pycocotools.zip", "5788699", "21a44f850584cd284e6f750d60a93f2d8947157510c162773b7162309f55c186", "import pycocotools"},
+            {"pycurl", "pycurl HTTP 客户端", "pynova-pack-pycurl.zip", "587781", "6c97e533e1f15f2494d39327d8033b473f3e3f90770e2544539c591009ec5d48", "import pycurl"},
+            {"pyerfa", "pyerfa 天文历算", "pynova-pack-pyerfa.zip", "319928", "8ebc0b528efff21bee2a4c74ddf28fc36f984a88702237a2739a953c5cde1efd", "import erfa"},
+            {"soxr", "soxr 音频重采样", "pynova-pack-soxr.zip", "185628", "12194c95d9eec2958a4eeb629984722077f2f9e8bd9b9aa64629a24dffd6eb0f", "import soxr"},
+            {"typed-ast", "typed-ast AST 语法树解析", "pynova-pack-typed-ast.zip", "185745", "a9a157ffa0e5307125ea51f9be3cac67e711fa6fcd91dce495cea8bd938ee4ca", "import typed_ast"},
+            {"aubio", "aubio 音频分析（与 scipy 栈不兼容，装栈后导入会被拦截）", "pynova-pack-aubio.zip", "4962689", "464ec3c5a6d059b9247040057a8f614bd2e4162e8ea4209a3ce105d839b8885b", "import aubio"},
+            {"jpegio", "jpegio JPEG 读写（与 scipy 栈不兼容）", "pynova-pack-jpegio.zip", "5094831", "d86df0727908dab92f1888c1a92187d6e932b2bf5a18535ff0d26ef6789a0216", "import jpegio"},
+            {"scipy", "scipy 科学计算栈（含 numpy2/matplotlib）", "pynova-pack-scipy.zip", "67865048", "81d8e54f5346bad2a683a20528faf2050a34c126fbd867dfd98ec7661524caba", "import scipy"},
+            {"scikit-learn", "scikit-learn 机器学习（需先装 scipy 栈）", "pynova-pack-scikit-learn.zip", "10292269", "69bf57efb7ba0360807b5c32a37157705bffc3aa9b47d3bef3b7028a795baa45", "import sklearn"},
+            {"msgpack", "msgpack 序列化", "pynova-pack-msgpack.zip", "111533", "961429129c4d8a2793250b4458a1145b37ab1f5ad4137274f02e2389062b1a6f", "import msgpack"},
+            {"orjson", "orjson JSON 解析", "pynova-pack-orjson.zip", "300408", "f4d52fe3fee4eb201dec8f9725039823964838332033091760c8aaca49c4d9ae", "import orjson"},
+            {"duckdb", "duckdb 分析数据库", "pynova-pack-duckdb.zip", "20728227", "28217af9f123fc6e67dcc98445069869061a786f8c544298eacddfc31b938579", "import duckdb"},
+            {"pyarrow", "pyarrow Arrow 列式数据（需先装 scipy 栈）", "pynova-pack-pyarrow.zip", "21162329", "6a8ab967312b60dd8889148785478b0b32a7598bda96e493e0c123fbc7e4f37c", "import pyarrow"},
+            {"polars", "polars 数据帧处理", "pynova-pack-polars.zip", "44864181", "fba725bde3dc768124f4358ed51c682f3473844058c9b62e6527c9929aff891b", "import polars"},
+            {"pandas3", "pandas 3 数据分析（需先装 scipy 栈）", "pynova-pack-pandas3.zip", "11683514", "906a5d07a12c4ea932049140636e23d705c9504c172b277f1d1b2ec783a92e35", "import pandas"},
+            {"opencv", "OpenCV 计算机视觉（自编译，与 scipy 栈不兼容，装栈后导入会被拦截）", "pynova-pack-opencv.zip", "11578757", "d0c3ffdac1462754435c14bb1cb4a8860890c8f8555f35367112b71fdd80e4e8", "import cv2"},
+            {"igraph", "igraph 图计算", "pynova-pack-igraph.zip", "2193540", "cd101b40f7179ecc063a1c4fb099b343551609a7068bbfd6022ab311dd75cf2c", "import igraph"},
+            {"pycryptodomex", "pycryptodomex 加密(Cryptodome)", "pynova-pack-pycryptodomex.zip", "1623346", "8cc6b3bcebef3ba7c1cd17416b8eb8557242f3b8f75f0044a913dc955047dcde", "import Cryptodome"},
+            {"depthai", "depthai OAK 深度相机", "pynova-pack-depthai.zip", "11062110", "faca65133888a47bc39e3f00a06f8e2d0edc881c58b102681319c0f6027ec21b", "import depthai"},
+            {"soundfile", "soundfile 音频读写", "pynova-pack-soundfile.zip", "1727727", "68dac8da194a6827a4b18377b1360ce1e89693809034bc8c5399924d7e8ba0ee", "import soundfile"},
+            {"twisted", "twisted 异步网络", "pynova-pack-twisted.zip", "3696577", "ee842c276427abf534645dc40b0b4cb0ce1cd3971cc947e5f3b93b56532cbae9", "import twisted"},
+            {"msgspec", "msgspec 序列化", "pynova-pack-msgspec.zip", "195973", "ab652a7c3389f33c19b9d8a17e04cd96d13f128713f909cff4b9dd04f0e113aa", "import msgspec"},
+            {"rapidfuzz", "rapidfuzz 模糊匹配", "pynova-pack-rapidfuzz.zip", "1813649", "738af706a65897f491a61fc812db47bfe3b71034741de29ed112aa6ed17ed0fb", "import rapidfuzz"},
+            {"ujson", "ujson JSON 解析", "pynova-pack-ujson.zip", "475475", "5ada0cde6173c38f55cee5cfdf708a85d5629258d98c805049ebe47b38072f7c", "import ujson"},
+            {"xxhash", "xxhash 哈希计算", "pynova-pack-xxhash.zip", "38742", "7fa923f9f6a8bdda9a2742047ddc07709a071b893354ae6b1da527e35bf68cd5", "import xxhash"},
+            {"cbor2", "cbor2 CBOR 序列化", "pynova-pack-cbor2.zip", "405352", "fb14650cf67d6b1733a7eefae62ca36dcdbab641f26aa7f7d6af10c09b43da80", "import cbor2"},
+            {"ormsgpack", "ormsgpack MessagePack 序列化", "pynova-pack-ormsgpack.zip", "268109", "3629dba99c38327fe6bbe8aa496c79aa81d020d05181ec920098254dfe1df411", "import ormsgpack"},
+            {"tiktoken", "tiktoken 分词计数", "pynova-pack-tiktoken.zip", "1236067", "63253d853e9f932825514c899485a47bf4aee0a5b8f4eb82db8c53869f4807d8", "import tiktoken"},
+            {"safetensors", "safetensors 模型权重", "pynova-pack-safetensors.zip", "421435", "5301e85c7e7bda52bd21c421776b285ffa8f75c340846f6a5394b06d1c1f0455", "import safetensors"},
+            {"pendulum", "pendulum 日期时间", "pynova-pack-pendulum.zip", "338139", "823b5b77df69d4e380f4be8e83704a26e0ecd67e06a63391bb4edce3b0d254ce", "import pendulum"},
+            {"rpds-py", "rpds-py 持久数据结构", "pynova-pack-rpds-py.zip", "312766", "9e4bbf69ca2899fa175df916426510eaf7e2e8e116eaf8378ecbbd8d1be80bf8", "import rpds"},
+            {"jiter", "jiter JSON 解析", "pynova-pack-jiter.zip", "273177", "fc79f4de0cdf3d6299dc637f5bad20df77d5d9299451b071ccd9cfab728ce5b0", "import jiter"},
+            {"uuid-utils", "uuid-utils UUID 生成", "pynova-pack-uuid-utils.zip", "278463", "615fc65bcd1bc5927de83853d922aa552a5dfaf6e11ca28b46a4eb18a293051b", "import uuid_utils"},
+            {"ifaddr", "ifaddr 网卡信息", "pynova-pack-ifaddr.zip", "12405", "1a2c7729047f65f8226bf450ad73eb99a7e7c5cc0bddfcabc6988c41ccbf4f7b", "import ifaddr"},
+            {"pycares", "pycares 异步 DNS", "pynova-pack-pycares.zip", "403809", "a1f59ff14610d4363018b4d09cc37a21d2b2996245c4050c6c3f9ee86979c61b", "import pycares"},
+            {"pyclipper", "pyclipper 多边形裁剪", "pynova-pack-pyclipper.zip", "545486", "85b744eb11b171afcd6a7d5a37c0f7137121a538f7fbd873c0237f534de05e4a", "import pyclipper"},
+            {"pyxirr", "pyxirr 内部收益率", "pynova-pack-pyxirr.zip", "469764", "486f4ee1163157df34781d8adc35508161f0958232195fd74472d43c3c0b20fa", "import pyxirr"},
+            {"shapely", "shapely 几何计算", "pynova-pack-shapely.zip", "3655842", "e5b0036bcbe4fe4e97be736ac076e9e672d292707767ee1c8851162ed109b7dd", "import shapely"},
+            {"sqlalchemy", "sqlalchemy 数据库 ORM 框架", "pynova-pack-sqlalchemy.zip", "2416537", "21a3852fc62be7a532844102c1bd52b0fa900099ea74ffffd6961ef71592071f", "import sqlalchemy"},
+            {"pydantic-core", "pydantic-core 校验核心", "pynova-pack-pydantic-core.zip", "2052449", "dfaca762d2f366b24db6b67d951d75548f861ca153dba387bdfa5ffd033d2b08", "import pydantic_core"},
+            {"tokenizers", "tokenizers 分词器", "pynova-pack-tokenizers.zip", "4224091", "783d5d5bd5ab2e0ae6b7390ecad498e447b21330b92dbf2191de179286f74083", "import tokenizers"},
+            {"pymupdf", "PyMuPDF PDF 处理", "pynova-pack-pymupdf.zip", "43201004", "58aa408140658e3c7c4d06f991ffc29ee1f3ae9b3bcec53165856fdde9919b3f", "import pymupdf"},
+            {"onnxruntime", "onnxruntime ONNX 模型推理", "pynova-pack-onnxruntime.zip", "10880844", "3d03a6641dca6736bbc3e912ec91981739022d0b19f4aa242c2ce9379f420150", "import onnxruntime"},
+            {"xgboost", "xgboost 梯度提升（需先装 scipy 栈）", "pynova-pack-xgboost.zip", "3203106", "864c20da27eaf7afc1be6af77e8d4d44d3cc8f1f2d10882725a996a07aab82ab", "import xgboost"},
+            {"pyzmq", "pyzmq ZeroMQ 消息队列", "pynova-pack-pyzmq.zip", "1058228", "a61b26221b88fcf126be7ecbee916cb2b7907a3b4571f51887e426005dae8512", "import zmq"},
+            {"websockets", "websockets WebSocket 通信", "pynova-pack-websockets.zip", "215871", "66c6fb30185eca9ca1d68cea5710912e304ff2eacd1ce45133faaba290a9d488", "import websockets"},
+            {"protobuf", "protobuf 序列化", "pynova-pack-protobuf.zip", "354245", "7e6122e2911e40596670f32486b2b55a6060dffcc59e1ed37c056c545f5ad98b", "import google.protobuf"},
+            {"apsw", "apsw SQLite 绑定", "pynova-pack-apsw.zip", "2047747", "7912d7ff7face55df7372d978a972f81727b19b8e8c32dd81f03c861ee046ec7", "import apsw"},
+            {"pymongo", "pymongo MongoDB 客户端", "pynova-pack-pymongo.zip", "1177811", "19579e27578db48249ace28b4137a33d0dedb1624cb5737f2db88f279aa7eb6c", "import pymongo"},
+            {"selectolax", "selectolax HTML 解析", "pynova-pack-selectolax.zip", "1437991", "544caedc7c991255d2bf1dadbb4f15f2d12ddd7318dc3f2a402f8f43936fda93", "import selectolax"},
+            {"curl-cffi", "curl-cffi HTTP 客户端", "pynova-pack-curl-cffi.zip", "3533041", "ca915af72057057b33a6017cc0c5c22ff5b473a84e619bf67d6d5a42738b0b98", "import curl_cffi"},
+            {"fiona", "fiona GIS 矢量数据", "pynova-pack-fiona.zip", "12650900", "e3120a45ee8b2af98304b5e15df21e880c0ca90d52028e249e860cb183298140", "import fiona"},
+            {"pyogrio", "pyogrio GIS 读写（需先装 scipy 栈）", "pynova-pack-pyogrio.zip", "12308413", "775a6ece536e8352e032d56a495ec0bce1d741d3ccc49d12e5d77f20c98f07a6", "import pyogrio"},
+            {"rasterio", "rasterio GIS 栅格（需先装 scipy 栈）", "pynova-pack-rasterio.zip", "16367332", "7657c4c945d721e6a724593d88379887a3fc3925b40cef402a8bbd4ea7cf1b82", "import rasterio"},
+            {"gdal", "GDAL 地理数据", "pynova-pack-gdal.zip", "13044358", "bf202a3cbf07071a226c0b11264cdd488c53c6d1bb7ca745f7b925d16589428d", "import osgeo"},
+            {"jq", "jq JSON 查询", "pynova-pack-jq.zip", "397684", "ced613eab1666ac3939235736caa39783a099960086e610860b07bf91bfc6899", "import jq"},
+            {"psycopg2", "psycopg2 PostgreSQL 客户端", "pynova-pack-psycopg2.zip", "277703", "db4440bf009b7239ee972ab441a4f217dc35222e6408deddb2c154e8ef18aa02", "import psycopg2"},
+            {"pysodium", "pysodium 加密", "pynova-pack-pysodium.zip", "358674", "1ed09c26a96c828dd84c2a0fa87b813d6f9ba270cf0267c8541a76048dfff80a", "import pysodium"},
+            {"thrift", "thrift RPC 框架", "pynova-pack-thrift.zip", "525221", "47f18dd3bdc6dcbe9c200db511990c4c8b19f32076341b9cb15f153403437c47", "import thrift"},
+            {"time-machine", "time-machine 时间模拟", "pynova-pack-time-machine.zip", "29107", "bc97b2b47b52f474096caa2eca756d13940a4f64fd19e6f9ca959ae91d77654d", "import time_machine"},
+            {"zeroconf", "zeroconf 局域网发现", "pynova-pack-zeroconf.zip", "1135111", "2a185de487c0cebce3a8dfc164efedde356681ca9442327cc41f849057250681", "import zeroconf"},
+            {"python-magic", "python-magic 文件类型", "pynova-pack-python-magic.zip", "1130845", "23f7c64d566c59f7ed4f7e636dbb8ff8dae3606e6927d79f1f6fd304cc8e5c32", "import magic"},
+            {"pymssql", "pymssql SQL Server 客户端", "pynova-pack-pymssql.zip", "2429466", "aeda7bffa19c841d69fc9f42d89bede039640ed02c8f74dfec786ce71305ea2e", "import pymssql"},
+            {"primp", "primp HTTP 客户端", "pynova-pack-primp.zip", "6047535", "95c3b02281a7f667c4da3a8f611ec58fe581229fdd62dff0b834de9f85226ca7", "import primp"},
+            {"coolprop", "CoolProp 热物性（需先装 scipy 栈）", "pynova-pack-coolprop.zip", "6070250", "79bf2ffc0459e4332e3a1158f116d3c1cac6b45ec9f6b0cf3b3298018ace3660", "import CoolProp"},
+            {"biopython", "biopython 生物信息（需先装 scipy 栈）", "pynova-pack-biopython.zip", "3087068", "6a1a808dc15d9ed9c64d8bb1ec649c697d367883f5181f686e4b957bcf63dd79", "import Bio"},
+            {"faiss-cpu", "faiss-cpu 向量检索（需先装 scipy 栈）", "pynova-pack-faiss-cpu.zip", "6254935", "62ad60f860e64ba04d35c787514990ab4d260564c4abd455b47eaaeeb9eaada9", "import faiss"},
+            {"ncnn", "ncnn 神经网络推理（需先装 scipy 栈）", "pynova-pack-ncnn.zip", "3570805", "0ea36d4887a5eb1053ff29c52c50b9378ba051f1cb73069d9239e441a77bf70a", "import ncnn"},
+            {"sherpa-onnx", "sherpa-onnx 语音识别", "pynova-pack-sherpa-onnx.zip", "10703229", "090f7960f5d2db106766b7ced2b012eeb69db3d42890f9c171862e2b07e737ac", "import sherpa_onnx"},
+            {"tflite-runtime", "tflite-runtime TFLite 推理（需先装 scipy 栈）", "pynova-pack-tflite-runtime.zip", "2690086", "8a6dd083b72ee29178f3e5265aa9d32293a57434e9b6bbf80f7ac199f688c714", "import tflite_runtime"},
+            {"av", "PyAV 音视频", "pynova-pack-av.zip", "12122087", "be4669baab5091969eb4260627ff7aeab2c6bb0911dd012a723902810d3737ad", "import av"},
+            {"oracledb", "oracledb Oracle 数据库", "pynova-pack-oracledb.zip", "3650956", "483da547f746cfc3e0732609c91dd014d04a3737826b8a94c193e3720a2abda4", "import oracledb"},
+            {"spacy", "spaCy 自然语言处理（需先装 scipy 栈）", "pynova-pack-spacy.zip", "14398053", "2d3cd4f111413db5f70a6964e7240aefadae2727f8552c1bc3ed9f693602fc80", "import spacy"},
+            {"surrealdb-embedded", "surrealdb-embedded 数据库", "pynova-pack-surrealdb-embedded.zip", "13466437", "40777092a7f748047eed41f21be4c1f551b61ce328258dfb4e9a8a6545d65f43", "import surrealdb_embedded"},
+            {"llama-cpp-python", "llama-cpp-python 本地大模型（需先装 scipy 栈）", "pynova-pack-llama-cpp-python.zip", "3018018", "cefe99e00afe9c631a98b1e447f55f2a7bb983782523b3b49ed21a360de9149d", "import llama_cpp"},
+            {"blis", "blis 线性代数运算", "pynova-pack-blis.zip", "1600521", "d6d13a82528ca2b9dd90fb0ff2d8df25791df79084dd8a7f158ec930fca580fd", "import blis"},
+            {"thinc", "thinc 神经网络层（需先装 blis/pydantic/srsly 包）", "pynova-pack-thinc.zip", "1494070", "3559b03db21d63fdf7669332a3d9b9707f84fd9a06035b4dc84a5e7f857d457d", "import thinc"},
+            {"cffi", "cffi C 接口", "pynova-pack-cffi.zip", "260434", "8709b3cb75d50739b6aefb99041f1edec50e151cc0e46afa0395ba025d680f49", "import cffi"},
+            {"opaque", "opaque OPAQUE 密码协议（需先装 pysodium 包）", "pynova-pack-opaque.zip", "453799", "508f8982e843109970319bc36a294d2105caca5f3b4fee79ed7f12c50f5c9349", "import opaque"},
+            {"jieba", "jieba 中文分词", "pynova-pack-jieba.zip", "19310638", "344e4fa721268cdbbaa79adb9c91c3a28b08b65d0bd7bb73472690e6f77e0b4f", "import jieba"},
+            {"networkx", "networkx 图算法", "pynova-pack-networkx.zip", "2142205", "919e71e8ee745fa26f13e438c8534c7946dbc7ac793375f8770b9fca0f873d24", "import networkx"},
+            {"sympy", "sympy 符号计算", "pynova-pack-sympy.zip", "6835529", "895654ac89e417aec270c931a99065b1e7799e88f233bad4ca3797b074624df4", "import sympy"},
+            {"beautifulsoup4", "beautifulsoup4 HTML 解析", "pynova-pack-beautifulsoup4.zip", "221461", "0697c2be6846dc1f2da871394c954d7883fb3b5606066b4746517b336935355f", "import bs4"},
+            {"openpyxl", "openpyxl Excel 读写", "pynova-pack-openpyxl.zip", "268947", "d2056b0e7e0f9467ecaf7a00c74dd1d9af742d02a2a751d0120a8e129341b98a", "import openpyxl"},
+            {"xlsxwriter", "xlsxwriter Excel 写入", "pynova-pack-xlsxwriter.zip", "194569", "2e66bfaa78d77319209546d379e132b59592c7bace4a52d31e4f153d691f5eaf", "import xlsxwriter"},
+            {"python-docx", "python-docx Word 读写（需先装 lxml 包）", "pynova-pack-python-docx.zip", "298536", "7bfb73128714f79ff2d3332d77dba0c6796687ab7d4bcf3efcb4b3f2b8c9509a", "import docx"},
+            {"python-pptx", "python-pptx PPT 读写（需先装 lxml 包）", "pynova-pack-python-pptx.zip", "518337", "0f610ff8a8f399c023f7990b72f7fe31e7ba74992809c327b9e104e69eb47612", "import pptx"},
+            {"reportlab", "reportlab PDF 生成", "pynova-pack-reportlab.zip", "2017595", "53fb57b84514c3861ebb13318c29d5d9f278cf88369000394334aa790b67cd5f", "import reportlab"},
+            {"qrcode", "qrcode 二维码生成", "pynova-pack-qrcode.zip", "68622", "03ad3ddcdcde0c60ecfba73cb3009cdfb1dbc7f2fdd7a83b8ddd58e07064b2c2", "import qrcode"},
+            {"pyotp", "pyotp 一次性密码", "pynova-pack-pyotp.zip", "17374", "dc2437616dcf62899b7bf50894a2adf1c5b172e03bd10dec4f51fb9587edfcb5", "import pyotp"},
+            {"faker", "faker 假数据生成", "pynova-pack-faker.zip", "2081735", "ae13fae23eb6dc172a9ddb261ce5b97d6b37333bcdaeeba6602f8954ad1aeb0b", "import faker"},
+            {"httpx", "httpx HTTP 客户端", "pynova-pack-httpx.zip", "369835", "11698db3b65eefea3a7a3cbd14a238e484f5a01775bf1e6b2ad2650042f1c341", "import httpx"},
+            {"pydantic", "pydantic 数据校验（需先装 pydantic-core 包）", "pynova-pack-pydantic.zip", "567877", "573d8cc7e269ae27e1c13c2b8d324d1ee1db8f5a1f21dd70cb22c5337172412f", "import pydantic"},
+            {"fastapi", "fastapi Web 框架（需先装 pydantic 包）", "pynova-pack-fastapi.zip", "526743", "df6a7a665d1841b0476e3b31f186151259e1c90ed4e7d1ec2693a010cf55dbcf", "import fastapi"},
+            {"django", "django Web 框架", "pynova-pack-django.zip", "8520687", "320a193dfd9266f7c6a0f40721e282b97ca226c36e5085e30997484e0c239f6d", "import django"},
+            {"plotly", "plotly 交互图表", "pynova-pack-plotly.zip", "10211764", "cce1e2b444f3c1d09096773b3e1a36e9f39199ce75b6e51f7cd0562ebec7ffcc", "import plotly"},
+            {"pypdf", "pypdf PDF 读写", "pynova-pack-pypdf.zip", "441183", "d39d7224f8132ea6f37a4b159895841921e30b9d6464f4bae34458a55a4ebd23", "import pypdf"},
+            {"tabulate", "tabulate 表格格式化", "pynova-pack-tabulate.zip", "39814", "932d9627d82ea8837ee115829f7f599f98b0f3cad3d4158235f7f59df8e0c4a7", "import tabulate"},
+            {"rich", "rich 终端美化", "pynova-pack-rich.zip", "1670895", "30a2af25d1413a6fb443d06c713df8306e2f5bf1b82ec3c455c01c30cd6f6d36", "import rich"},
+            {"loguru", "loguru 日志", "pynova-pack-loguru.zip", "69409", "f6eb29200c313578f3a3ad8b44b02b7c7746d416587b873c9a64772dc05f9a3e", "import loguru"},
+            {"redis", "redis 客户端", "pynova-pack-redis.zip", "752147", "a7cc7a4cb00008e7e8aca87f8c2849f71c21525dab99d4ecabf99110f0646db8", "import redis"},
+            {"paho-mqtt", "paho-mqtt MQTT 客户端", "pynova-pack-paho-mqtt.zip", "77202", "fc61ffd76bada41c14afad49e11979a6443016711c24a0d7d7b7f566bc30d599", "import paho.mqtt.client"},
+            {"paramiko", "paramiko SSH 客户端（需先装 cryptography/cffi 包）", "pynova-pack-paramiko.zip", "372559", "95c52d753867be5d52324cb8135660a61fc436813b51a032804a091b9a7d5eb4", "import paramiko"},
+            {"scapy", "scapy 网络包处理", "pynova-pack-scapy.zip", "2762122", "cc93c348b3952bd4ce72e971de5cac9f0df217728b89e5201f37a66829afc47e", "import scapy"},
+            {"seaborn", "seaborn 统计绘图（需先装 scipy 栈和 pandas 3）", "pynova-pack-seaborn.zip", "294914", "949a940f2cdc450f9437ccacaf514be5aed471776142f76f4716cb09293d148f", "import seaborn"},
+            {"nltk", "nltk 自然语言工具（需先装 regex 包）", "pynova-pack-nltk.zip", "2077046", "091d6a599cc6884ac0a1802bdf13d439bf7f02f1c4d7a25a2cc09f8c15660007", "import nltk"},
+            {"uvicorn", "uvicorn ASGI 服务器", "pynova-pack-uvicorn.zip", "127096", "7f6b78f81a4ec2dd4bdf080a6ece7fcee2878d0c84b3fb1ee9d3977c14bf1efe", "import uvicorn"},
+            {"aiofiles", "aiofiles 异步文件", "pynova-pack-aiofiles.zip", "14668", "fb59362ce92aa87566c6b952fd545e66a253cd656bc163fe9a497a118f9f3312", "import aiofiles"},
+            {"pydantic-settings", "pydantic-settings 配置（需先装 pydantic 包）", "pynova-pack-pydantic-settings.zip", "108299", "ee46e76e2a01714a344226310b70f914e55a61d0d8fc6656bbe120706cc796b7", "import pydantic_settings"},
+            {"pyjwt", "PyJWT JWT 令牌", "pynova-pack-pyjwt.zip", "33860", "2c44e627076255afb7aad25bf1db7073b2a1fa477f1b1c35a8a002b53d8fbab0", "import jwt"},
+            {"flask-cors", "flask-cors 跨域", "pynova-pack-flask-cors.zip", "16692", "3e3b072cb85f7f829be6862daef2a1e2780d5c048fa720ea8236f7eba917245d", "import flask_cors"},
+            {"pymysql", "PyMySQL MySQL 客户端", "pynova-pack-pymysql.zip", "46892", "c24c0c8ec9003f16076d0d49a809957b151957b7afc7591954d01f13a3c129f0", "import pymysql"},
+            {"boto3", "boto3 AWS 云服务 SDK", "pynova-pack-boto3.zip", "17961678", "a9cf6a88eec0bdea3acef575fa491e610423d669365b150a1c1292df6c371520", "import boto3"},
+            {"openai", "openai API 客户端（需先装 pydantic/httpx/jiter 包）", "pynova-pack-openai.zip", "3009560", "08607b82678fb322f36c6271ab86adcaa30fc544e80ee07d9ded2f00a820cc2e", "import openai"},
+            {"imageio", "imageio 图像读写", "pynova-pack-imageio.zip", "328689", "df41d3c8166148a528f4063ad12acc35224c61f3297eb8af9b2f94979a61b4cf", "import imageio"},
+            {"mutagen", "mutagen 音频标签", "pynova-pack-mutagen.zip", "195706", "d98daa7b56a84beed22cd92acbda7535c4521436f486556408b47630c4d329c7", "import mutagen"},
+            {"py7zr", "py7zr 7z 压缩（需先装 pycryptodome/cffi 包）", "pynova-pack-py7zr.zip", "74655", "f1b7ff372fb317ccd6ef119a5a963443399729487a40bc22bf33fb5ede226125", "import py7zr"},
+            {"feedparser", "feedparser RSS 解析", "pynova-pack-feedparser.zip", "92298", "daff5d627ca0f874393aceab0399fb95c6c1a1abefa926603bed3f9554661795", "import feedparser"},
+            {"xmltodict", "xmltodict XML 转字典", "pynova-pack-xmltodict.zip", "14959", "a03e9ce548bd263cc1652a703141441d3589f5e67f3e0c2d2603781645efd042", "import xmltodict"},
+            {"pdfplumber", "pdfplumber PDF 文本提取", "pynova-pack-pdfplumber.zip", "6652275", "819e985e41dcc67c567b2ee5862e0d73c83c14cea7a2084e49b4baab8fd483c9", "import pdfplumber"},
+            {"xlrd", "xlrd Excel 读取", "pynova-pack-xlrd.zip", "96555", "361564b7a7cfba4182640690b77b62dfc0007f22804d5b74cca53ec3f6f1ddf9", "import xlrd"},
+            {"optuna", "optuna 超参优化（需先装 scipy 栈和 sqlalchemy 包）", "pynova-pack-optuna.zip", "806947", "8b336318146b72a5be92f7ce0bcc04bfb702d32b5e9c42df7b7f0301edaf2f16", "import optuna"},
+            {"apscheduler", "APScheduler 定时任务", "pynova-pack-apscheduler.zip", "83727", "37e60d89288adfcad2152e05b8a9d8de6225280837ee71bdc29bbd6377e0c34e", "import apscheduler"},
+            {"arrow", "arrow 日期时间", "pynova-pack-arrow.zip", "68797", "8805f8ae26dd16d05957cc3da9dda87664e1f07a5c5967e5f6dcda8e20e70e72", "import arrow"},
+            {"celery", "celery 任务队列", "pynova-pack-celery.zip", "1708056", "d2806b5d4f0e452b4d1abecf9edfc8f30fe92322bb1cb641f1ff3065cfe2b9f6", "import celery"},
+            {"dask", "dask 并行计算（需先装 pyyaml/tokenizers 包）", "pynova-pack-dask.zip", "1603856", "106ef0804521123e29e5a7a309168918861ddc0c87c79988aabad1111e13ab76", "import dask"},
+            {"imbalanced-learn", "imbalanced-learn 不平衡学习（需先装 scipy 栈和 scikit-learn 包）", "pynova-pack-imbalanced-learn.zip", "262012", "49561b3878d0abd32fe727701af4fa6117cdbc0528ac38701c79e5edb44d4b96", "import imblearn"},
+            {"sacremoses", "sacremoses 分词工具（需先装 regex 包）", "pynova-pack-sacremoses.zip", "867756", "5dc1f285b43f5bc7b231648f2cf91e888e045b14d59d7019ce6d014d183c4055", "import sacremoses"},
+            {"deep-translator", "deep-translator 翻译（需先装 beautifulsoup4 包）", "pynova-pack-deep-translator.zip", "42285", "f170cac6868165956d619a8966f5f19d8d8ed520e9455a1323c9a883864c5a8b", "import deep_translator"},
+            {"peewee", "peewee 轻量 ORM 框架", "pynova-pack-peewee.zip", "194532", "8de699642a9f543dd0291754e06dc149b89c4a4d2e9347fe39b77a0170fb3dbf", "import peewee"},
+            {"tortoise-orm", "tortoise-orm 异步 ORM", "pynova-pack-tortoise-orm.zip", "364127", "72f1d4935ca7fb513eb77bdac6eebf2bb2f8dd7ddcd3b3ae409e017b6b91bc70", "import tortoise"},
+            {"elasticsearch", "elasticsearch 客户端", "pynova-pack-elasticsearch.zip", "1284720", "21b1ba29edbd2d03e1c01f948f4b4c28c00289e43b5d41b33f02b3ac1169b82f", "import elasticsearch"},
+            {"neo4j", "neo4j 图数据库客户端", "pynova-pack-neo4j.zip", "390684", "1c3f8016847bad732a0d9709a7d924c6fb67a48ab010b311713661f8ec3a59cf", "import neo4j"},
+            {"fpdf2", "fpdf2 PDF 生成", "pynova-pack-fpdf2.zip", "360586", "727df06d5fa7f5091f7384530904a5427b59f075bef932b4d54abb8307cdcbdb", "import fpdf"},
+            {"typer", "typer CLI 框架（需先装 rich/pydantic 包）", "pynova-pack-typer.zip", "139252", "5f05efde0b35418be157ba76a87cbd820e3569d97bfd940a191ae73e7793f82e", "import typer"},
+            {"textual", "textual 终端 UI（需先装 rich 包）", "pynova-pack-textual.zip", "834109", "bb9f68954dddcebb882478ab36d0488309bdb054d99c111290f072336eb52b3b", "import textual"},
+            {"sentry-sdk", "sentry-sdk 错误监控", "pynova-pack-sentry-sdk.zip", "482897", "dd780bb2d1dfd79ac4900c3d35d2b34d4e8db1254392eb1d1f0cc2962503370a", "import sentry_sdk"},
+            {"geopandas", "geopandas 地理数据（需先装 scipy 栈/pandas3/shapely/pyproj/pyogrio 包）", "pynova-pack-geopandas.zip", "368890", "7cb2b1a3488dffe7052e0ee781b37d97e3daff8950e67dc190ab9696793a76e8", "import geopandas"},
+            {"yfinance", "yfinance 股票数据（需先装 scipy 栈/pandas3/beautifulsoup4/curl-cffi/lxml/peewee/protobuf/websockets 包）", "pynova-pack-yfinance.zip", "165699", "2b9dfab409f98e57a2e05de2632f7bc3facc0f2cd38154930e8f466cdb5b2628", "import yfinance"},
+            {"altair", "altair 声明式图表", "pynova-pack-altair.zip", "934807", "94405cb6fded4a79bf809c2653cd6d35b6785a5d8414f3a03f8af2ca1872f3a1", "import altair"},
+            {"flask", "flask Web 框架", "pynova-pack-flask.zip", "356750", "813a88d6c594f3f6cc56ac0e7bbaf8cbd3d0b203f124a5baab7a252473433a11", "import flask"},
+            {"starlette", "starlette ASGI 框架", "pynova-pack-starlette.zip", "216100", "379bb4ddb6cec6aae36c81f67e97cb9a7637c956bedbfe3fdcb02948019212bf", "import starlette"},
+            {"jsonschema", "jsonschema JSON 校验（需先装 rpds-py 包）", "pynova-pack-jsonschema.zip", "203315", "842c68d88c54946c5f32d98c88143ff092bf95148093c759b38bd848f8ddcbc7", "import jsonschema"},
+            {"marshmallow", "marshmallow 对象序列化校验", "pynova-pack-marshmallow.zip", "53724", "73f66495a19d1c7e4cb9508ed1f1b55c3c233e682ec14dc0d081f14f2b7f2fb2", "import marshmallow"},
+            {"attrs", "attrs 类定义", "pynova-pack-attrs.zip", "67548", "0b20d7d7a97d784eb75ddad80d915e39aefee7781ddfc91528020589830c5fe3", "import attr"},
+            {"cachetools", "cachetools 缓存", "pynova-pack-cachetools.zip", "19843", "a6ca8e85394995cac0a4f90407dd2bb35dcdd6868390b22900174732f8d6f75f", "import cachetools"},
+            {"sortedcontainers", "sortedcontainers 有序容器", "pynova-pack-sortedcontainers.zip", "29575", "280a78c667de70a0b4dae344801d7ee9e578169b0545c9fef808c9ed3d3b630b", "import sortedcontainers"},
+            {"diskcache", "diskcache 磁盘缓存", "pynova-pack-diskcache.zip", "45631", "4cd865830d780de2afbbec5f4a7db83dd6ca2e1bccac9340116b0a986a027575", "import diskcache"},
+            {"joblib", "joblib 并行/缓存", "pynova-pack-joblib.zip", "328492", "a4335c07e84945142add9ca129ef4bae2b3bccbdfdb4e121da3b7b3d0b267367", "import joblib"},
+            {"dill", "dill 序列化", "pynova-pack-dill.zip", "120019", "f1b005b8a4025dece4d156be925f0e4adaf0772479bd085669ae8de3ec92cbe9", "import dill"},
+            {"fire", "fire CLI 生成", "pynova-pack-fire.zip", "127543", "33feb8ed52c0f7d419bb1c882f3d06970ab97493e4ecc3c58699d6bb7bc70721", "import fire"},
+            {"python-socketio", "python-socketio 实时通信", "pynova-pack-python-socketio.zip", "256154", "7e61e9d9b548affbb77b6a723af8c420d27bf83d0856e627107705ae141cd6ea", "import socketio"},
+            {"waitress", "waitress WSGI 服务器", "pynova-pack-waitress.zip", "56232", "1c0b0f4f4325237333063f6f8b2d5ae113d28f496d5152a824227d9258f67d0e", "import waitress"},
+            {"bottle", "bottle 微框架", "pynova-pack-bottle.zip", "104846", "2718cb8ee023ec37f3a76315a9c313bb518729e4d85c235d6887f464916cd269", "import bottle"},
+            {"falcon", "falcon Web 框架", "pynova-pack-falcon.zip", "338472", "6ceec597b6d2122e10b9555b807765b35a8699aba24b89f55dc7eabb112d6385", "import falcon"},
+            {"pygal", "pygal SVG 图表", "pynova-pack-pygal.zip", "189834", "44276489a98a0eab14a02ad1ecd4e03a303733a5ee00709e4a7831b768d7dfc2", "import pygal"},
+            {"pyecharts", "pyecharts 图表", "pynova-pack-pyecharts.zip", "608997", "132af850a3bf750123511ec94d1269bd2c937ac0b673a7429d328f9423d39eb3", "import pyecharts"},
+            {"base58", "base58 编码", "pynova-pack-base58.zip", "5919", "db829ca23b8cade21915cd1434286b833656895de8f8f4fe23e2622f3a254bea", "import base58"},
+            {"mnemonic", "mnemonic 助记词", "pynova-pack-mnemonic.zip", "92701", "d99ae315e9328aa79aea4536381b67daaa824ff6fb292572da6da75d90f5c0ce", "import mnemonic"},
+            {"ecdsa", "ecdsa 椭圆曲线签名", "pynova-pack-ecdsa.zip", "151608", "5e05131033ef9b37f8d8ab928da4df65e7b5663f397c5766ff9bc25f84e508b7", "import ecdsa"},
+            {"shortuuid", "shortuuid 短 UUID", "pynova-pack-shortuuid.zip", "10529", "59948b1dd8ebefe95962e2bf4f8565a8dae288eec6c7a82827fdc4be59cf7a5d", "import shortuuid"},
+            {"nanoid", "nanoid ID 生成", "pynova-pack-nanoid.zip", "5844", "5433e694cb9957508ccc32ceea98c3e80ab5daed59bd9f1909d8697ea7a7cb69", "import nanoid"},
+            {"hashids", "hashids ID 编码", "pynova-pack-hashids.zip", "6556", "e284ed3e8960a85854653fac79dea7b95db2cc7ddaf8017c8095baeadb4b658b", "import hashids"},
+            {"pandera", "pandera 数据校验（需先装 scipy 栈/pandas3/pydantic 包）", "pynova-pack-pandera.zip", "695062", "228651620caa41cee752671a0a5e7c7570509cc5ac82db7de79e851a19991938", "import pandera"},
+            {"anthropic", "anthropic Claude API 客户端（需先装 pydantic/jiter 包）", "pynova-pack-anthropic.zip", "3695417", "09678c804f216b18e8ad8763ecca8892d2a93437be2dcf8c34f33953b7a847cb", "import anthropic"},
+            {"groq", "groq 大模型 API 客户端（需先装 httpx/pydantic 包）", "pynova-pack-groq.zip", "308764", "dc034c0b392a180ef5080b9544d26bbcaca3ff88441161a37906a55887bea410", "import groq"},
+            {"huggingface-hub", "huggingface-hub 模型仓库（需先装 pyyaml 包）", "pynova-pack-huggingface-hub.zip", "961981", "fb7ef270f0bb5c51454b5b6a763748a988a92d25b4aaa3f0f8cdb7decd9261e8", "import huggingface_hub"},
+            {"structlog", "structlog 结构化日志", "pynova-pack-structlog.zip", "73764", "d1f4c8283ad93bc30830edd12dc850e932ea0d6fe1d92464c7fda0db7bcd7140", "import structlog"},
+            {"prometheus-client", "prometheus-client 指标", "pynova-pack-prometheus-client.zip", "68529", "20c34e66d81c8611f9bf2494cff479e25fe282b433338a0d8749558d8ec362f3", "import prometheus_client"},
+            {"opentelemetry-api", "opentelemetry-api 可观测", "pynova-pack-opentelemetry-api.zip", "66146", "2317b72d311f808d8c46c3c44ed058cb328781b1cba9fa38ae4fe860595c8b9b", "import opentelemetry"},
+            {"prompt-toolkit", "prompt-toolkit 终端交互", "pynova-pack-prompt-toolkit.zip", "721916", "5e13ee9b77ed044065551c03f24f752054754fe61ca1c1f664787726de892401", "import prompt_toolkit"},
+            {"questionary", "questionary 交互提问（需先装 prompt-toolkit 包）", "pynova-pack-questionary.zip", "36753", "19a23473f2922dca789698d8618883f4e92893f46895134b43c42c707ea4adab", "import questionary"},
+            {"colorama", "colorama 终端颜色", "pynova-pack-colorama.zip", "25335", "32f85a9c0979d1c7cb8ca47560c7d41b5bf55177ede81324193c922d50fa3629", "import colorama"},
+            {"tqdm", "tqdm 进度条", "pynova-pack-tqdm.zip", "80326", "b318ad3d72aa3e7b28e1fd83b80bc2eae7a0b3e3493e28f3e81471c1f18a04a5", "import tqdm"},
+            {"cattrs", "cattrs 结构转换（需先装 attrs 包）", "pynova-pack-cattrs.zip", "74843", "f017ad7f3b504044873e729b9f78cb3f2fcc2f17e0854f7a4b2238c82a048e94", "import cattrs"},
+            {"dacite", "dacite dict 转 dataclass", "pynova-pack-dacite.zip", "16973", "5041c869e0df6d3c6016cc5eb2bc339f600fb36cd1dc51e7b4a71540decad41e", "import dacite"},
+            {"cerberus", "cerberus 数据校验", "pynova-pack-cerberus.zip", "30567", "9bbbea3c2ba05a1a0cbb0ec42add77ae42f2d19a5dc564f20eb249182f6f8972", "import cerberus"},
+            {"voluptuous", "voluptuous 数据校验", "pynova-pack-voluptuous.zip", "31931", "004cfd5137f139cd8dc8046aff5b66e3c0f85dc22a22cfa806e9d7364d2b5e01", "import voluptuous"},
+            {"jsonpath-ng", "jsonpath-ng JSONPath 查询", "pynova-pack-jsonpath-ng.zip", "85212", "b6bad9bd29089a21b56b610e7704639afe2f1a0114792cdb4665c16f026d2baa", "import jsonpath_ng"},
+            {"jmespath", "jmespath JSON 查询", "pynova-pack-jmespath.zip", "20419", "26941b0b99ebbc8ad5f02a0ad4cd3c3c2bb68cf5a89286185c7beccc574f2dd0", "import jmespath"},
+            {"python-slugify", "python-slugify URL 别名生成", "pynova-pack-python-slugify.zip", "95690", "dfd70c2be52c9d0f50681302f05bc8d23ae8d4e014808f9f2b25f54bbbf2f7a3", "import slugify"},
+            {"unidecode", "unidecode 转 ASCII", "pynova-pack-unidecode.zip", "235837", "b534d7b3b574f20608ff6fd70a86f737a7ca75f227e832301219f45a7b254508", "import unidecode"},
+            {"textblob", "textblob 文本处理（需先装 nltk/joblib/tqdm 包）", "pynova-pack-textblob.zip", "650571", "5792b3e9e507e06747cdd3c17186642c828800d46db7aa84df8fd5307b85a787", "import textblob"},
+            {"vaderSentiment", "vaderSentiment 英文情感分析", "pynova-pack-vaderSentiment.zip", "125950", "37de35caa9fe94fbd763659501c39932bbbb6608217ebcf56ca575e8c0be8c44", "import vaderSentiment"},
+            {"whoosh", "whoosh 全文搜索引擎", "pynova-pack-whoosh.zip", "468790", "4241fa2ca9bd04c72efca25e75bf1c40860e74e9fcd1ea9920487fb9ba506fd4", "import whoosh"},
+            {"black", "black 代码格式化", "pynova-pack-black.zip", "333981", "a38cb240ad1f6e6a13129809e1f5d3ea8588a556c28bf6bd7a8942b80836d30d", "import black"},
+            {"isort", "isort import 排序", "pynova-pack-isort.zip", "110144", "3d03303a2d93efc0177caf6e9057f2397175bd9fccb5b3dae00d51b0c074b654", "import isort"},
+            {"invoke", "invoke 任务执行", "pynova-pack-invoke.zip", "160958", "7e66dc251c169ac4a5ddcfbe366749a541e047e968efec6be91587fefd81a068", "import invoke"},
+            {"fabric", "fabric SSH 自动化（需先装 paramiko/invoke/bcrypt/cffi/pynacl 包）", "pynova-pack-fabric.zip", "175482", "3a71511d806f513c37af0d46c63d370ffaae3013a6d774694ed0fd063548f6a3", "import fabric"},
+            {"minio", "minio 对象存储（需先装 argon2-cffi/pycryptodome/cffi 包）", "pynova-pack-minio.zip", "93751", "5f2d512a3dbbe8d8cf5231b50f19794c1cdc0c07c1a97ab8e37d4d437d4203c1", "import minio"},
+            {"passlib", "passlib 密码哈希", "pynova-pack-passlib.zip", "307305", "aedafb95bc36dfb782c01c301c2bcc1a5061e64de7c15dd74fa5e4af5e8e38b9", "import passlib"},
+            {"authlib", "authlib OAuth 认证（需先装 cryptography/cffi 包）", "pynova-pack-authlib.zip", "244473", "4f339fd84ba8f3a885d26504bb45d9d3eca09bae57f44592caaedb1ec44d4f0c", "import authlib"},
+            {"stripe", "stripe 支付 API", "pynova-pack-stripe.zip", "2923605", "52f7ac1933bf271f33926ad7f8c6a13339f80859c9980a79da3b987a0f58be66", "import stripe"},
+            {"twilio", "twilio 短信 API（需先装 aiohttp/pyjwt/attrs 包）", "pynova-pack-twilio.zip", "2551869", "e4d8b4113d6a7dc5876869ea8c036fc4462075bbe6ea289b010b8bf0572212f0", "import twilio"},
+            {"notion-client", "notion-client Notion API 客户端（需先装 httpx 包）", "pynova-pack-notion-client.zip", "23092", "e44fc403ff71dfeaf0cc89cf46e2bb250f8a280a42686386a6c3ff3b4df30363", "import notion_client"},
+            {"tenacity", "tenacity 重试", "pynova-pack-tenacity.zip", "32310", "cac5e6de6243af4cfa9532b4e549eaf9e560fedd5fad8d1b0380eb1752f36eed", "import tenacity"},
+            {"schedule", "schedule 定时任务", "pynova-pack-schedule.zip", "12220", "ae0b5fc77e76fa2cac044c71d7264c698356b49b553b13dce0f95bab01dc9ec0", "import schedule"},
+            {"pypinyin", "pypinyin 汉字拼音", "pynova-pack-pypinyin.zip", "855311", "30f968d0f4eac12a00d77a4960a8e14bec132cd45923046f275851318db111ad", "import pypinyin"},
+            {"zhconv", "zhconv 繁简转换", "pynova-pack-zhconv.zip", "189491", "c38eacb4c9f2d4cbb27a579fc46bba2b16c439a1dc77b766a849309ac55b5e95", "import zhconv"},
+            {"cn2an", "cn2an 中文数字转换", "pynova-pack-cn2an.zip", "365164", "77ab1146caf221f5a74e7dbf9f4fd2b6f00be208456294e9bcdfa2d3ee12993a", "import cn2an"},
+            {"ccxt", "ccxt 交易所接口（需先装 aiohttp/cryptography/cffi/pycares 包）", "pynova-pack-ccxt.zip", "5802536", "2ad43963e46fd045815899787598671bbdb59fe474d0654bb53844dfcc089d71", "import ccxt"},
+            {"tushare", "tushare 股票数据（需先装 scipy 栈/pandas3/beautifulsoup4/lxml 包）", "pynova-pack-tushare.zip", "319307", "e15576bbefc05e39c84484b6e8b2fd917355623841ea18b2c6964f5efa7c75bf", "import tushare"},
+            {"baostock", "baostock 股票数据（需先装 scipy 栈/pandas3 包）", "pynova-pack-baostock.zip", "52424", "00064a4e26343e0ad1ccbe15dc1e1ba807d997c7b98d873b244ea631d068b247", "import baostock"},
+            {"sqlmodel", "sqlmodel 数据库 ORM 框架（需先装 sqlalchemy/pydantic 包）", "pynova-pack-sqlmodel.zip", "32789", "635b742fed06774a680bbb177a8af31ec3061e90a0e40d6640f8c75ecfe94b6a", "import sqlmodel"},
+            {"alembic", "alembic 数据库迁移（需先装 sqlalchemy 包）", "pynova-pack-alembic.zip", "351936", "9346400f030a5616ac22afb7826586768fd2869dc87a6cfc230484b61f2e2926", "import alembic"},
+            {"motor", "motor MongoDB 异步客户端（需先装 pymongo 包）", "pynova-pack-motor.zip", "74996", "1ee055c9cb73f0517088952f16b120e6eb4d17f826b7a110d9ada9efc5951fca", "import motor"},
+            {"aiomysql", "aiomysql MySQL 异步客户端（需先装 pymysql 包）", "pynova-pack-aiomysql.zip", "71834", "1345382a510d25000d3dffe8789a3834fddf62e55713e87d2583634243c4c40f", "import aiomysql"},
+            {"quart", "quart 异步 Web 框架（需先装 aiofiles 包）", "pynova-pack-quart.zip", "323175", "2662e23504bd7efa75e74e0ba0b0903216fb15b225f4ca3b327f56088fd08cde", "import quart"},
+            {"bokeh", "bokeh 交互图表（需先装 scipy 栈/tornado/pyyaml 包）", "pynova-pack-bokeh.zip", "7337355", "b41e5537ddc66e0e78bf37a29ce63cd0c0c4f5b536755d76779cb705d951a598", "import bokeh"},
+            {"dash", "dash 数据可视化应用（需先装 plotly/pydantic 包）", "pynova-pack-dash.zip", "9444941", "713233c1f457deed99eec41d692a876ac731abb58bc99c5e0ec6acceb868adda", "import dash"},
+            {"docxtpl", "docxtpl Word 模板（需先装 python-docx/lxml 包）", "pynova-pack-docxtpl.zip", "17881", "87c98da5469d9f08c5750d65208e80f1d0d7d680e03cb7ca985fe993e4d7ab01", "import docxtpl"},
+            {"pyxlsb", "pyxlsb Excel 二进制读取", "pynova-pack-pyxlsb.zip", "23849", "51cf2d4440a87625cee955f8fc2b5c1930b919a059efa7304c580598c92559ac", "import pyxlsb"},
+            {"aiogram", "aiogram Telegram 机器人（需先装 aiohttp/pydantic/aiofiles 包）", "pynova-pack-aiogram.zip", "1139754", "acedc09b250a61978c516df043f5b3cf78da3d7c7644b70e2cb1b1f4d3ff62eb", "import aiogram"},
+            {"python-telegram-bot", "python-telegram-bot Telegram 机器人（需先装 httpx 包）", "pynova-pack-python-telegram-bot.zip", "769397", "eb8b399c6ce6ecb1f6ea3bd293c831df7dad9ea9f8776eae91e12657fd2536db", "import telegram"},
+            {"scrapy", "scrapy 爬虫框架（需先装 twisted/lxml/cryptography/cffi/zope-interface 包）", "pynova-pack-scrapy.zip", "1245649", "2f9976afee69dff52333164580ce6efb6aa0d8f1c9337d50a727fc69ed062f08", "import scrapy"},
+            {"pyairtable", "pyairtable Airtable API 客户端（需先装 pydantic 包）", "pynova-pack-pyairtable.zip", "111184", "b8cf310a883e97da2812d7acb908d5c1f81479cdd046b8614ad410a790957fd2", "import pyairtable"},
+            {"google-auth", "google-auth Google 认证（需先装 cryptography/cffi 包）", "pynova-pack-google-auth.zip", "549463", "3e2268d27373d9a2d1246457c1618a8cbbf6187a23aa4d8bc0c72f83dc35cdad", "import google.auth"},
+            {"oauthlib", "oauthlib OAuth 认证库", "pynova-pack-oauthlib.zip", "161934", "2c7e4ebf97e152e237e14c3fe486792f5746625213e24fce182b52b820d3d343", "import oauthlib"},
+            {"requests-oauthlib", "requests-oauthlib OAuth 请求库（需先装 oauthlib 包）", "pynova-pack-requests-oauthlib.zip", "24179", "2f1605077939dd0ceb582da5e2ea9835c1fc6ede4596ed9590de2add878cf46c", "import requests_oauthlib"},
+            {"msal", "msal 微软认证（需先装 cryptography/cffi/pyjwt 包）", "pynova-pack-msal.zip", "137626", "950207b7290914a06df9727a804cb8b6c54d88788fad7da6a5146f6a8840bb5f", "import msal"},
+            {"qiniu", "qiniu 七牛云存储", "pynova-pack-qiniu.zip", "116339", "67f408f8338da098a47bc558d3967c14d24a58d03862df6e716a2db59104d66c", "import qiniu"},
+            {"sendgrid", "sendgrid 邮件 API（需先装 ecdsa/flask 包）", "pynova-pack-sendgrid.zip", "110452", "280d0ea962ac3746e032741810f9088d36c9b1efed8991cbf5ceab645ce44f51", "import sendgrid"},
+            {"resend", "resend 邮件 API", "pynova-pack-resend.zip", "131823", "9013e3ad78ec7069b9cedbcc8578f9e0e9c7d8c2af47039190a9588589cc07dc", "import resend"},
+            {"plivo", "plivo 短信 API（需先装 lxml/pyjwt 包）", "pynova-pack-plivo.zip", "104401", "4680d7ed70f9ee614af7b6adb20f2edb809994f2b58a8d64d634cbb564a0d9f2", "import plivo"},
+            {"pusher", "pusher 实时推送（需先装 cryptography/cffi/pynacl/pysodium 包）", "pynova-pack-pusher.zip", "307652", "cf2a8dee7de1632fa33503e1c18754af75755484ff1bc2ab80dd834a7ac6d5f8", "import pusher"},
+            {"firebase-admin", "firebase-admin Firebase 服务端 SDK（需先装 google-auth/grpcio/protobuf/msgpack/pyjwt/opentelemetry-api/httpx/cryptography/cffi/google-crc32c 包）", "pynova-pack-firebase-admin.zip", "2052349", "0273e8caea2bb9c06c0f2a625210e138d2e3de08d16609c365439458cd5ad9cf", "import firebase_admin"},
+            {"supabase", "supabase Supabase 数据库客户端（需先装 pydantic/pyjwt/websockets/multidict/yarl/cryptography/httpx 包）", "pynova-pack-supabase.zip", "401394", "06bc25d610a6364e6ada034d48973fdcc630987ccc13f921751686f101697192", "import supabase"},
+            {"arxiv", "arxiv 论文 API（需先装 lxml 包）", "pynova-pack-arxiv.zip", "13369", "bd75e742faf211669e4866a17763ccf4e6a5de42608bb16e6f398ec426f04c66", "import arxiv"},
+            {"semanticscholar", "semanticscholar 学术 API（需先装 httpx 包）", "pynova-pack-semanticscholar.zip", "60577", "2658885be2ee5fd8f7b6b589fe6a50e1939ace6850605f2699c4c8192193527c", "import semanticscholar"},
+            {"habanero", "habanero Crossref 学术 API（需先装 tqdm 包）", "pynova-pack-habanero.zip", "411211", "e0777cd9f534f2956e0152e5f7ddb0d8f782cac763130792bf84ffdacd3223d7", "import habanero"},
+            {"pyalex", "pyalex OpenAlex 学术 API", "pynova-pack-pyalex.zip", "15761", "cf69bab20d39b731b1ea7b130aa94a48ad25fcba6d67e264dd4b4cc930b79b80", "import pyalex"},
+            {"ase", "ase 原子模拟（需先装 scipy 栈/contourpy/kiwisolver 包）", "pynova-pack-ase.zip", "3205205", "15d071252d5924ad09c37925a5b998f6fa2bfb18fdac1156206eb772d8c058dc", "import ase"},
+            {"azure-identity", "azure-identity Azure 认证（需先装 msal/cryptography/cffi/pyjwt 包）", "pynova-pack-azure-identity.zip", "445545", "d0aa717a2d6cb1680f08431bd993ad1d9c6a485b9af832b22b1a65c6205e1a67", "import azure.identity"},
+            {"google-api-python-client", "google-api-python-client Google API 客户端（需先装 google-auth/httplib2/protobuf/opentelemetry-api/cryptography/cffi 包）", "pynova-pack-google-api-python-client.zip", "18248875", "8978dda5a21c10f1c72e768850097d65d4ecd1680794421cde2228ed92dabacc", "import googleapiclient"},
+            {"google-auth-oauthlib", "google-auth-oauthlib Google OAuth 认证（需先装 google-auth/oauthlib/requests-oauthlib/cryptography/cffi 包）", "pynova-pack-google-auth-oauthlib.zip", "287655", "3e14eb5671d8529a56c82278f26b9ef0cc57d2c52b0fad2d50d67e191b34b03e", "import google_auth_oauthlib"},
+            {"httplib2", "httplib2 HTTP 客户端", "pynova-pack-httplib2.zip", "217070", "5e4ca5d6d606298e43a7f574f52914ef32b0602629baf3dc426b6071a26deb92", "import httplib2"},
+            {"rsa", "rsa RSA 加密", "pynova-pack-rsa.zip", "119481", "9b2ba1917949e8cb94ac2efbd4debdc53673d91f833ed08904df3bcc13e61880", "import rsa"},
+            {"toolz", "toolz 函数工具", "pynova-pack-toolz.zip", "60789", "54d18b5b3dbab023c5455d3d95b4a06572c05607de1682eeaae0dd486514894d", "import toolz"},
+            {"funcy", "funcy 函数工具", "pynova-pack-funcy.zip", "29313", "0ae17d4eff4cd0ca7f78229cf40abdc3e4ee3d46b20c8dd78bb26bb3d749fb19", "import funcy"},
+            {"boltons", "boltons 工具集", "pynova-pack-boltons.zip", "199536", "7d98031581b56c499105c3e763862b63273d99e7ce8c74d3afc2fc7e594fd4d2", "import boltons"},
+            {"more-itertools", "more-itertools 迭代工具", "pynova-pack-more-itertools.zip", "74405", "66e62b48bc3759cffda39bad31d11cec1a542adde3e273220e6197714e073199", "import more_itertools"},
+            {"pyrsistent", "pyrsistent 不可变数据", "pynova-pack-pyrsistent.zip", "58106", "68bb356d944f54c587591de6f5e20de789d6e51dcbf8dbce61c748edeff4cadc", "import pyrsistent"},
+            {"frozendict", "frozendict 不可变字典", "pynova-pack-frozendict.zip", "18055", "7531d9b633ad2234296b0346598bde2eac2c823bff268d76b5eacb474773aa39", "import frozendict"},
+            {"h2", "h2 HTTP/2 协议实现", "pynova-pack-h2.zip", "111867", "9e8438ae06d171c66b57e2cfb9c2cd012c351ff0d7268448cda8e00bbd92a394", "import h2"},
+            {"autobahn", "autobahn WebSocket 通信（需先装 cryptography/cffi 包）", "pynova-pack-autobahn.zip", "772930", "5587496025463b1c9421e36d8f008b0f17ffa5c3bc0375c5b3da161e009a3d9b", "import autobahn"},
+            {"asgiref", "asgiref ASGI 工具", "pynova-pack-asgiref.zip", "28769", "e1d2a267ac106fbeac70f1cf3335787ad44208d9745ea4ab75be71bbf460e5f3", "import asgiref"},
+            {"gunicorn", "gunicorn WSGI 服务器", "pynova-pack-gunicorn.zip", "263696", "f3a938ff78d3be1a9bef62c2f1d55ee178dcadcebf4009bedde2a716cc88dac1", "import gunicorn"},
+            {"hypercorn", "hypercorn ASGI 服务器（需先装 h2 包）", "pynova-pack-hypercorn.zip", "94947", "9adb2db14bf00db525c5f75337281f04dfb29c8239a9f3ea7441343bebac4173", "import hypercorn"},
+            {"pyramid", "pyramid Web 框架（需先装 zope-interface 包）", "pynova-pack-pyramid.zip", "459291", "f63527838d0896ae538f5ad7678db11358e3dca39ce798f030994012b35f8e9e", "import pyramid"},
+            {"flask-restful", "flask-restful Flask REST 接口（需先装 flask 包）", "pynova-pack-flask-restful.zip", "79110", "17d00f9d16ad6d0874a40d15bbc3659fe7f99279d0f1eff7bc495a79da737ce8", "import flask_restful"},
+            {"webargs", "webargs 参数解析（需先装 marshmallow 包）", "pynova-pack-webargs.zip", "32500", "02bec6f7d3fb682226fea72de849dd49570820885f910f268da38e4d06348563", "import webargs"},
+            {"markdown", "markdown Markdown 转换", "pynova-pack-markdown.zip", "119551", "d3aaadd8dc96eb0e4063403f07f79140ce8dcc2defe577f27b4a6e3be9439eff", "import markdown"},
+            {"mistune", "mistune Markdown 解析", "pynova-pack-mistune.zip", "70398", "7f3cfcc82ece6c4e41f221978a73d115bb372838cb5012fff7852f14efc1f35c", "import mistune"},
+            {"bleach", "bleach HTML 清理", "pynova-pack-bleach.zip", "173832", "435856ecf024e5d8062c24bfc0355bbe8ed5e1bd08896a98b154f97888ae8f8e", "import bleach"},
+            {"html2text", "html2text HTML 转文本", "pynova-pack-html2text.zip", "34656", "8f26b082d74cd2c2e18cf62a4f8287157302312c199ebfd80c1271d800636f00", "import html2text"},
+            {"icalendar", "icalendar 日历文件", "pynova-pack-icalendar.zip", "542336", "641ac15ec485c57bb24571e8eed248438f287d3b8f61cbd12bbadafbc2a5a65d", "import icalendar"},
+            {"phonenumbers", "phonenumbers 电话号码", "pynova-pack-phonenumbers.zip", "2596396", "53d2f27205955935217ee0be4950c6b25fee1b2d82c700388fa046182e989031", "import phonenumbers"},
+            {"email-validator", "email-validator 邮箱校验", "pynova-pack-email-validator.zip", "394686", "1f82c59da4f5c28e486790acd43bca5e49d4c0a6a1273c02bf10c69ecdaadc37", "import email_validator"},
+            {"validators", "validators 数据校验", "pynova-pack-validators.zip", "46040", "106205dab9b58e140e651899dfe5ac0a0cdc50ca6d62e7da116a36a2e8628678", "import validators"},
+            {"humanize", "humanize 人性化文本格式", "pynova-pack-humanize.zip", "133715", "5f2d66c96b80c67ffca2c2b433cd8faa5341835b187890a72ad4851683904fe1", "import humanize"},
+            {"num2words", "num2words 数字转英文", "pynova-pack-num2words.zip", "62641", "9cf951450124a4bb4d87d95e0547f800c9c8702822f7701561001429caaf2f99", "import num2words"},
+            {"python-dotenv", "python-dotenv 环境变量", "pynova-pack-python-dotenv.zip", "23266", "133bbbc0dcd04278901b5317d6b6e745ba4bc79863ace74f65303ecce7164287", "import dotenv"},
+            {"ruamel-yaml", "ruamel.yaml YAML 往返", "pynova-pack-ruamel-yaml.zip", "118102", "26a8ac1ed145c13dc07f1f367905ea4c451ceea5edfe6c7d3a3d3ae066e47dee", "import ruamel.yaml"},
+            {"docker", "docker Docker 客户端", "pynova-pack-docker.zip", "148775", "b3ee1181067b3a3c7828f7e202c997d66c67c45bbb69785b3946886b3a5a47a1", "import docker"},
+            {"kubernetes", "kubernetes K8s 客户端（需先装 aiohttp/pydantic/pyyaml 包）", "pynova-pack-kubernetes.zip", "7807812", "3e2f9a48d75cc43cb0006fcb4b9dd2f11e654739fa6b17d99d3ec179d53888a6", "import kubernetes"},
+            {"cherrypy", "CherryPy Web 框架（需先装 typer/rich/pydantic 包）", "pynova-pack-cherrypy.zip", "622662", "fe23b4882f8ca2f842300d7dec1cde50ebe1dabb4525bc6312bbffaa92260f38", "import cherrypy"},
+            {"graphene", "graphene GraphQL 框架", "pynova-pack-graphene.zip", "411736", "cb6e3377db79d8cc31610e1e1a4626fdd4f8df66fe9dd9291b28de11dbdef9ea", "import graphene"},
+            {"wtforms", "WTForms 表单校验", "pynova-pack-wtforms.zip", "172021", "68a3ead4dc1136853d2ad1a1c95a43da27df5c67a62d356afc3b41b13ebcabb8", "import wtforms"},
+            {"fakeredis", "fakeredis Redis 模拟（需先装 redis/sortedcontainers 包）", "pynova-pack-fakeredis.zip", "211330", "6a5dc0ada35aa012ec2bbddbb6958239f325c50dfa3acc24eef0dcf91da23756", "import fakeredis"},
+            {"mongomock", "mongomock MongoDB 模拟", "pynova-pack-mongomock.zip", "68613", "f8d8bffdf60f337f45bb2d7417ba799fb38c2b9a3d66f569bb9204cf9faf85f7", "import mongomock"},
+            {"pytest", "pytest 测试框架", "pynova-pack-pytest.zip", "1696491", "b0b78d4dbcc7af8c19f2db72c80e162bfa35345fd4df9a50b3e9e53ab0d97287", "import pytest"},
+            {"hypothesis", "hypothesis 属性测试（需先装 sortedcontainers 包）", "pynova-pack-hypothesis.zip", "544762", "bbedb2bac971bd8ad7ed48c4bcff9abd93b25c18c5d8e709428a8135c97c6b96", "import hypothesis"},
+            {"freezegun", "freezegun 时间冻结", "pynova-pack-freezegun.zip", "19266", "2e9b63eff0b7b151143936bf9bc21b2899c2747b8ca9b6ad864f81ae2ab3fcc1", "import freezegun"},
+            {"responses", "responses HTTP 模拟（需先装 pyyaml 包）", "pynova-pack-responses.zip", "36289", "7bec1f449f049a4dcb38112bae612328afa8212870f0e9563633bdd0a659a429", "import responses"},
+            {"feedgen", "feedgen RSS 生成（需先装 lxml 包）", "pynova-pack-feedgen.zip", "38573", "895f865fa4d1cb4cc804e6d652b7f19f3ee21a214b9da62aa8c28e933d64cae9", "import feedgen"},
+            {"inflect", "inflect 英文词形变化", "pynova-pack-inflect.zip", "161815", "dc8c718146886483bfe5bbb0a8cbc278e9d6e6dabc826f9b3e928f8a362b1e23", "import inflect"},
+            {"parse", "parse 字符串模板解析", "pynova-pack-parse.zip", "21919", "f1df06ba7c65c7c4d9005a5fee3e7171f0bce3e35db3208eab04fd6b2182f0d8", "import parse"},
+            {"toml", "toml TOML 读写", "pynova-pack-toml.zip", "16588", "3b55622c009b3472a6010cf4e45ea71d54a7dae5ba8da74e0c57ae8fb8223419", "import toml"},
+            {"configobj", "configobj 配置文件读写", "pynova-pack-configobj.zip", "35615", "e9713a2756244e5db7cd78799bcba002ee5b1c71e07e1e33f469b1ab288b4867", "import configobj"},
+            {"semver", "semver 语义化版本", "pynova-pack-semver.zip", "20355", "b16e3b56bba26e784dc7781c3772c1a8c089f21aef34e91ac47658a439ad704a", "import semver"},
+            {"distro", "distro Linux 发行版识别", "pynova-pack-distro.zip", "20277", "a349a573b48c6b71a63c6211e3a242f0a5adbb6a9de6d8a94d94ea8250349b38", "import distro"},
+            {"pathspec", "pathspec gitignore 路径匹配", "pynova-pack-pathspec.zip", "57328", "26dc6e2dec9a3ea0b842d136b79201420750f635e718e23de1424bc5d65280c9", "import pathspec"},
+            {"deepdiff", "deepdiff 数据差异对比", "pynova-pack-deepdiff.zip", "213782", "93062aecd52b0beca3739fe99d1b2a44b68c0d04f9e4ceb963b4a18f44416d5a", "import deepdiff"},
+            {"mergedeep", "mergedeep 字典深度合并", "pynova-pack-mergedeep.zip", "6354", "d199f41716ea5372ce340e51159c501470978619190484ab01f3e3d3555e41e1", "import mergedeep"},
+            {"prettytable", "prettytable 表格打印", "pynova-pack-prettytable.zip", "367182", "f586b702ba4b4f6a8b4fa840e4197a756f7a51a643a4711536750f14c396305f", "import prettytable"},
     };
 
     public File packMetaFile() {
@@ -2434,7 +3108,16 @@ public final class PipCore {
     private synchronized void savePackMeta(JSONObject meta) {
         try {
             File f = packMetaFile();
-            Io.write(f, meta.toString());
+            // Atomic like saveMeta: a crash mid-write used to
+            // corrupt the manifest, orphaning every pack file
+            // it tracked (un-uninstallable residue).
+            File tmp = new File(f.getParentFile(),
+                    f.getName() + ".tmp");
+            Io.write(tmp, meta.toString());
+            if (!tmp.renameTo(f)) {
+                Io.write(f, meta.toString());
+                tmp.delete();
+            }
             packMetaCache = meta;
             packMetaStamp = f.lastModified() * 31L + f.length();
             packMetaPath = f.getAbsolutePath();
@@ -2446,11 +3129,41 @@ public final class PipCore {
         return loadPackMeta().has(id);
     }
 
-    /** Installed version from listInstalled, or "" when absent. */
+    /** Real installed version, or "" when absent. Never a
+     *  sentinel: builtins report their embedded version (a
+     *  disabled builtin reports "" so a dependency on it falls
+     *  through to a real pip install), GitHub-pack packages
+     *  report the version in their site-packages dist-info
+     *  (listInstalled shadows that row with "库包"), and a
+     *  user-installed overlay wins over the builtin. */
     public String installedVersion(String name) {
         String key = normalize(name);
+        JSONObject meta = loadMeta().optJSONObject(key);
+        if (meta != null && !meta.optString("version", "").isEmpty()) {
+            return meta.optString("version", "");
+        }
+        if (BUILTIN.contains(key)) {
+            return isBuiltinDisabled(key) ? "" : builtinVersion(key);
+        }
+        File[] dists = prefs.sitePackagesDir().listFiles(
+                (d, n) -> n.endsWith(".dist-info"));
+        if (dists != null) {
+            for (File dist : dists) {
+                String base = dist.getName().substring(
+                        0, dist.getName().length() - ".dist-info".length());
+                int dash = base.lastIndexOf('-');
+                if (dash <= 0) continue;
+                if (normalize(base.substring(0, dash)).equals(key)) {
+                    return base.substring(dash + 1);
+                }
+            }
+        }
         for (String[] row : listInstalled()) {
-            if (normalize(row[0]).equals(key)) return row[1];
+            if (normalize(row[0]).equals(key)
+                    && !row[1].isEmpty()
+                    && Character.isDigit(row[1].charAt(0))) {
+                return row[1];
+            }
         }
         return "";
     }
@@ -2507,9 +3220,239 @@ public final class PipCore {
 
     private static String sha256Hex(byte[] data) throws Exception {
         byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
-        StringBuilder sb = new StringBuilder();
-        for (byte b : digest) sb.append(String.format(Locale.US, "%02x", b));
-        return sb.toString();
+        char[] out = new char[digest.length * 2];
+        for (int i = 0; i < digest.length; i++) {
+            out[i * 2] = HEX_DIGITS_300[(digest[i] >> 4) & 0xf];
+            out[i * 2 + 1] = HEX_DIGITS_300[digest[i] & 0xf];
+        }
+        return new String(out);
+    }
+
+    /** Packs built against the builtin numpy 1.26.2. The scipy
+     *  stack pack shadows it with numpy 2.x, under which these
+     *  fail or hang on import (verified per pack, see
+     *  packs/packs.json abi notes; runner.py also intercepts
+     *  aubio/jpegio/pycocotools.mask/cv2 at import time). They
+     *  and the scipy stack are mutually exclusive: block at
+     *  install time, before any download, instead of letting
+     *  the user install into a broken combination. pandas has
+     *  a numpy-2 build (pandas3 pack) for stack users. */
+    private static final java.util.Set<String>
+            INCOMPATIBLE_WITH_SCIPY_STACK = new java.util.HashSet<>(
+                    Arrays.asList("pandas", "aubio", "jpegio",
+                            "pycocotools", "opencv"));
+
+    /** Packs built against the scipy stack (its numpy 2 and
+     *  bundled libs): without the stack installed they download
+     *  fine but fail on import under the builtin numpy 1.26.2.
+     *  Same set the display names mark "需先装 scipy 栈" —
+     *  keep the two in sync when packs are added. Blocked at
+     *  install time, before any download; uninstalling the
+     *  stack is likewise blocked while any of these remain. */
+    private static final java.util.Set<String>
+            REQUIRES_SCIPY_STACK = new java.util.HashSet<>(
+                    Arrays.asList("astropy", "scikit-learn",
+                            "pyarrow", "pandas3", "xgboost",
+                            "pyogrio", "rasterio", "coolprop",
+                            "biopython", "faiss-cpu", "ncnn",
+                            "tflite-runtime", "spacy",
+                            "llama-cpp-python", "seaborn", "optuna",
+                            "tushare", "baostock", "bokeh"));
+
+    /** True when this pack needs the scipy stack installed
+     *  first (see REQUIRES_SCIPY_STACK). */
+    public static boolean requiresScipyStack(String id) {
+        return REQUIRES_SCIPY_STACK.contains(id);
+    }
+
+    /** Non-scipy pack dependencies, matching the "需先装…包"
+     *  notes in the display names above: these packs ship only
+     *  their own files, so without the listed packs installed
+     *  first they download fine but fail on import. Blocked at
+     *  install time before any download, and uninstalling a
+     *  dependency is blocked while a dependent remains — the
+     *  same two-layer gate as the scipy stack. seaborn also
+     *  needs pandas3 on top of the stack. Keep in sync with
+     *  the display names when packs are added. */
+    private static final java.util.Map<String, String[]>
+            PACK_DEPENDENCIES = new java.util.HashMap<>();
+    static {
+        PACK_DEPENDENCIES.put("seaborn",
+                new String[]{"pandas3"});
+        PACK_DEPENDENCIES.put("thinc",
+                new String[]{"blis", "pydantic", "srsly"});
+        PACK_DEPENDENCIES.put("opaque",
+                new String[]{"pysodium"});
+        PACK_DEPENDENCIES.put("python-docx",
+                new String[]{"lxml"});
+        PACK_DEPENDENCIES.put("python-pptx",
+                new String[]{"lxml"});
+        PACK_DEPENDENCIES.put("pydantic",
+                new String[]{"pydantic-core"});
+        PACK_DEPENDENCIES.put("fastapi",
+                new String[]{"pydantic"});
+        PACK_DEPENDENCIES.put("paramiko",
+                new String[]{"cryptography", "cffi"});
+        PACK_DEPENDENCIES.put("nltk",
+                new String[]{"regex"});
+        PACK_DEPENDENCIES.put("pydantic-settings",
+                new String[]{"pydantic"});
+        PACK_DEPENDENCIES.put("openai",
+                new String[]{"pydantic", "httpx", "jiter"});
+        PACK_DEPENDENCIES.put("py7zr",
+                new String[]{"pycryptodome", "cffi"});
+        PACK_DEPENDENCIES.put("optuna",
+                new String[]{"sqlalchemy"});
+        PACK_DEPENDENCIES.put("ccxt",
+                new String[]{"aiohttp", "cryptography", "cffi", "pycares"});
+        PACK_DEPENDENCIES.put("tushare",
+                new String[]{"pandas3", "beautifulsoup4", "lxml"});
+        PACK_DEPENDENCIES.put("baostock",
+                new String[]{"pandas3"});
+        PACK_DEPENDENCIES.put("sqlmodel",
+                new String[]{"sqlalchemy", "pydantic"});
+        PACK_DEPENDENCIES.put("alembic",
+                new String[]{"sqlalchemy"});
+        PACK_DEPENDENCIES.put("motor",
+                new String[]{"pymongo"});
+        PACK_DEPENDENCIES.put("aiomysql",
+                new String[]{"pymysql"});
+        PACK_DEPENDENCIES.put("quart",
+                new String[]{"aiofiles"});
+        PACK_DEPENDENCIES.put("bokeh",
+                new String[]{"tornado", "pyyaml"});
+        PACK_DEPENDENCIES.put("dash",
+                new String[]{"plotly", "pydantic"});
+        PACK_DEPENDENCIES.put("docxtpl",
+                new String[]{"python-docx", "lxml"});
+        PACK_DEPENDENCIES.put("aiogram",
+                new String[]{"aiohttp", "pydantic", "aiofiles"});
+        PACK_DEPENDENCIES.put("python-telegram-bot",
+                new String[]{"httpx"});
+        PACK_DEPENDENCIES.put("scrapy",
+                new String[]{"twisted", "lxml", "cryptography", "cffi", "zope-interface"});
+        PACK_DEPENDENCIES.put("kubernetes",
+                new String[]{"aiohttp", "pydantic", "pyyaml"});
+        PACK_DEPENDENCIES.put("cherrypy",
+                new String[]{"typer", "rich", "pydantic"});
+        PACK_DEPENDENCIES.put("fakeredis",
+                new String[]{"redis", "sortedcontainers"});
+        PACK_DEPENDENCIES.put("hypothesis",
+                new String[]{"sortedcontainers"});
+        PACK_DEPENDENCIES.put("responses",
+                new String[]{"pyyaml"});
+        PACK_DEPENDENCIES.put("kubernetes",
+                new String[]{"aiohttp", "pydantic", "pyyaml"});
+        PACK_DEPENDENCIES.put("cherrypy",
+                new String[]{"typer", "rich", "pydantic"});
+        PACK_DEPENDENCIES.put("fakeredis",
+                new String[]{"redis", "sortedcontainers"});
+        PACK_DEPENDENCIES.put("hypothesis",
+                new String[]{"sortedcontainers"});
+        PACK_DEPENDENCIES.put("responses",
+                new String[]{"pyyaml"});
+    }
+
+    /** Display name of a pack id, or the id itself. */
+    public static String packDisplayName(String id) {
+        for (String[] pack : GITHUB_PACKS) {
+            if (pack[0].equals(id)) return pack[1];
+        }
+        return id;
+    }
+
+    /** Dependency pack ids of {@code id} that are not installed
+     *  yet (empty when it may install now, dependency-wise). */
+    public List<String> missingPackDependencies(String id) {
+        List<String> missing = new ArrayList<>();
+        String[] deps = PACK_DEPENDENCIES.get(id);
+        if (deps != null) {
+            for (String dep : deps) {
+                if (!isPackInstalled(dep)) missing.add(dep);
+            }
+        }
+        return missing;
+    }
+
+    /** Same answer against an already-computed installed
+     *  pack id set (306 hot-path batch 9): the pack row
+     *  builder holds installedPackIds() for the whole
+     *  render, yet each shown row re-ran isPackInstalled()
+     *  (synchronized loadPackMeta + File alloc) per
+     *  dependency. Every dependency id is a GITHUB_PACKS
+     *  id, so set membership is exactly meta.has(dep). */
+    public List<String> missingPackDependencies(String id,
+            java.util.Set<String> installedIds306) {
+        List<String> missing = new ArrayList<>();
+        String[] deps = PACK_DEPENDENCIES.get(id);
+        if (deps != null) {
+            for (String dep : deps) {
+                if (!installedIds306.contains(dep)) {
+                    missing.add(dep);
+                }
+            }
+        }
+        return missing;
+    }
+
+    /** "" when this pack may install now, else the user-facing
+     *  reason it is blocked (missing scipy-stack dependency,
+     *  or mutual exclusion with the scipy stack, checked in
+     *  both directions). */
+    public String packInstallBlockReason(String[] pack) {
+        String id = pack[0];
+        if (REQUIRES_SCIPY_STACK.contains(id)
+                && !isPackInstalled("scipy")) {
+            return pack[1] + " 依赖 scipy 科学计算栈"
+                    + "（含 numpy 2/matplotlib），还没装栈时"
+                    + "装上也导入不了（内置 numpy 1.26.2 与它"
+                    + "不匹配）。请先在「方案」里下载安装"
+                    + "「scipy 科学计算栈」库包，再装它。";
+        }
+        if (INCOMPATIBLE_WITH_SCIPY_STACK.contains(id)
+                && isPackInstalled("scipy")) {
+            String alt = id.equals("pandas")
+                    ? "要用 pandas 请改装「pandas 3 数据分析」库包"
+                            + "（专为 scipy 栈的 numpy 2 编译）；"
+                    : "";
+            return "已安装 scipy 科学计算栈（numpy 2），不能再装 "
+                    + pack[1] + "：它按内置 numpy 1.26.2 编译，"
+                    + "在 numpy 2 下导入会报错甚至卡死。" + alt
+                    + "或者先在「方案」里卸载 scipy 库包"
+                    + "（恢复内置 numpy 1.26.2）再装它。";
+        }
+        List<String> missingDeps = missingPackDependencies(id);
+        if (!missingDeps.isEmpty()) {
+            List<String> names = new ArrayList<>();
+            for (String dep : missingDeps) {
+                names.add("「" + packDisplayName(dep) + "」");
+            }
+            return pack[1] + " 依赖 " + String.join("、", names)
+                    + " 库包，还没装时装上也导入不了。"
+                    + "请先在「方案」里下载安装这些库包，再装它。";
+        }
+        if (id.equals("scipy")) {
+            List<String> conflicts = new ArrayList<>();
+            for (String[] other : GITHUB_PACKS) {
+                if (INCOMPATIBLE_WITH_SCIPY_STACK.contains(other[0])
+                        && isPackInstalled(other[0])) {
+                    conflicts.add(other[1]);
+                }
+            }
+            if (!conflicts.isEmpty()) {
+                return "不能安装 scipy 科学计算栈（numpy 2）："
+                        + "已安装的 " + String.join("、", conflicts)
+                        + " 按内置 numpy 1.26.2 编译，装上栈后"
+                        + "导入会报错甚至卡死。请先在「方案」里"
+                        + "卸载它们再装 scipy 栈"
+                        + (conflicts.toString().contains("pandas")
+                                ? "（pandas 可改装「pandas 3 数据分析」"
+                                        + "库包，与 scipy 栈兼容）"
+                                : "")
+                        + "。";
+            }
+        }
+        return "";
     }
 
     /** Blocking; call off the UI thread. */
@@ -2523,6 +3466,13 @@ public final class PipCore {
     }
 
     private void installGithubPackLocked(String[] pack, Progress progress) throws Exception {
+        // Mutual-exclusion gate before any download: never let
+        // a numpy-1 pack land on top of the scipy (numpy 2)
+        // stack, or the stack land on top of one.
+        String blockReason = packInstallBlockReason(pack);
+        if (!blockReason.isEmpty()) {
+            throw new IllegalStateException(blockReason);
+        }
         String id = pack[0];
         String url = PACK_BASE_URL + pack[2];
         if (progress != null) progress.onProgress("正在从 GitHub 下载 " + pack[1] + " …");
@@ -2609,6 +3559,13 @@ public final class PipCore {
         String stagingPath = staging.getCanonicalPath();
         List<String> files = new ArrayList<>();
         List<String> packages = new ArrayList<>();
+        List<String> distributions = new ArrayList<>();
+        // Previous record of this same pack: its file list is
+        // what pruneStaleInstallFiles diffs against, so capture
+        // it before the new record overwrites it below.
+        JSONObject oldEntry = loadPackMeta().optJSONObject(id);
+        JSONArray oldFiles = oldEntry == null
+                ? null : oldEntry.optJSONArray("files");
         try {
             ExtractBudget budget = new ExtractBudget();
             java.util.Set<String> seenFiles = new java.util.HashSet<>();
@@ -2621,6 +3578,27 @@ public final class PipCore {
                     budget.onEntry(name);
                     if (entry.isDirectory()
                             || name.equals("pynova-pack-manifest.json")) {
+                        drainEntry(zip, budget);
+                        continue;
+                    }
+                    // Build-time junk some packs carry (headers,
+                    // cmake/pkgconfig) is never loaded at runtime.
+                    // Worse: the numpy-1 packs (aubio/jpegio/
+                    // pycocotools) bundle an old libopenblas/
+                    // libgfortran that would overwrite the scipy
+                    // stack's newer copies when installed after it
+                    // (_aubio.so itself only needs libm/libpython).
+                    // Never let them clobber an existing copy.
+                    if (name.startsWith("chaquopy/include/")
+                            || name.startsWith("chaquopy/lib/cmake/")
+                            || name.startsWith("chaquopy/lib/pkgconfig/")
+                            || ((name.equals("chaquopy/lib/libopenblas.so")
+                                    || name.equals(
+                                            "chaquopy/lib/libgfortran.so.3"))
+                                && (id.equals("aubio") || id.equals("jpegio")
+                                    || id.equals("pycocotools"))
+                                && new File(prefs.sitePackagesDir(), name)
+                                        .isFile())) {
                         drainEntry(zip, budget);
                         continue;
                     }
@@ -2649,6 +3627,7 @@ public final class PipCore {
                     if (name.endsWith(".dist-info/METADATA")) {
                         String dist = name.substring(
                                 0, name.indexOf(".dist-info/"));
+                        distributions.add(dist);
                         int dash = dist.lastIndexOf('-');
                         if (dash > 0) packages.add(dist.substring(0, dash));
                     }
@@ -2658,17 +3637,81 @@ public final class PipCore {
         } finally {
             deleteRecursively(staging);
         }
+        // Upgrade/reinstall: remove what the previous version
+        // shipped that this one no longer does (stale native
+        // .so residue broke the new pure-Python modules).
+        int pruned = pruneStaleInstallFiles(files, oldFiles,
+                sharedFiles(null, id));
+        if (pruned > 0 && progress != null) {
+            progress.onProgress("已清理旧版本残留 " + pruned + " 个文件");
+        }
         JSONObject meta = loadPackMeta();
+        // Alternative-version packs of one library (pandas vs
+        // pandas3: same main distribution, different version)
+        // cannot both own site-packages. Keeping both records
+        // left a hybrid on uninstall of the live one: shared
+        // paths kept the new version's content while its unique
+        // files (pandas/_libs/_cyutility.so) were deleted, so
+        // import pandas died on the missing module. Installing
+        // one supersedes the other: drop the sibling record,
+        // transfer its non-main-distribution files (pandas'
+        // bundled pytz/six) to this record so uninstalling
+        // this pack still cleans them, and delete any main-
+        // distribution residue the prune above missed.
+        String superseded = supersedeSiblingPacks(meta, id, files,
+                packages, distributions);
+        if (!superseded.isEmpty() && progress != null) {
+            progress.onProgress("已替换旧版库包 " + superseded
+                    + "（同一库只能装一个版本）");
+        }
         JSONObject record = new JSONObject();
         record.put("files", new JSONArray(files));
         record.put("packages", new JSONArray(packages));
+        record.put("distributions", new JSONArray(distributions));
         record.put("sha256", pack[4]);
+        record.put("installedAt", System.currentTimeMillis());
         meta.put(id, record);
         savePackMeta(meta);
     }
 
+    /** "" when this pack may uninstall now, else the
+     *  user-facing reason: the scipy stack cannot go while
+     *  packs that depend on it are still installed (they
+     *  would be left broken under the builtin numpy). */
+    public String packUninstallBlockReason(String id) {
+        List<String> dependents = new ArrayList<>();
+        for (String[] other : GITHUB_PACKS) {
+            if (!isPackInstalled(other[0])) continue;
+            boolean depends = id.equals("scipy")
+                    && REQUIRES_SCIPY_STACK.contains(other[0]);
+            String[] deps = PACK_DEPENDENCIES.get(other[0]);
+            if (!depends && deps != null) {
+                for (String dep : deps) {
+                    if (dep.equals(id)) { depends = true; break; }
+                }
+            }
+            if (depends) dependents.add(other[1]);
+        }
+        if (dependents.isEmpty()) return "";
+        if (id.equals("scipy")) {
+            return "不能卸载 scipy 科学计算栈：已安装的 "
+                    + String.join("、", dependents)
+                    + " 依赖它（numpy 2），卸掉栈后它们导入"
+                    + "会报错。请先在「方案」里卸载这些库包，"
+                    + "再卸载 scipy 栈。";
+        }
+        return "不能卸载「" + packDisplayName(id) + "」：已安装的 "
+                + String.join("、", dependents)
+                + " 依赖它，卸掉后它们导入会报错。"
+                + "请先在「方案」里卸载这些库包，再卸载它。";
+    }
+
     /** Removes pack files not shared with other installed packs. */
     public boolean uninstallGithubPack(String id) {
+        String blockReason = packUninstallBlockReason(id);
+        if (!blockReason.isEmpty()) {
+            throw new IllegalStateException(blockReason);
+        }
         MUTATION_LOCK.lock();
         try {
             return uninstallGithubPackLocked(id);
@@ -2677,34 +3720,356 @@ public final class PipCore {
         }
     }
 
-    private boolean uninstallGithubPackLocked(String id) {
-        JSONObject meta = loadPackMeta();
-        JSONObject entry = meta.optJSONObject(id);
-        if (entry == null) return false;
-        Set<String> shared = sharedFiles(null, id);
-        File root = prefs.sitePackagesDir();
-        JSONArray files = entry.optJSONArray("files");
-        List<File> parents = new ArrayList<>();
-        if (files != null) {
-            for (int i = 0; i < files.length(); i++) {
-                String name = files.optString(i, "");
-                if (shared.contains(name)) continue;
-                File f = new File(root, name);
-                if (!insideSitePackages(f)) continue;
-                File parent = f.getParentFile();
-                f.delete();
-                if (parent != null) parents.add(parent);
+    /** Main distribution a pack exists to provide: the shipped
+     *  package matching the pack id (pandas -> pandas,
+     *  pandas3 -> pandas, scikit-learn -> scikit-learn), or ""
+     *  when the pack ships no such package. Two packs with the
+     *  same main distribution are alternative versions of one
+     *  library; only one can own site-packages at a time. */
+    private static String packMainDistribution(String packId,
+            JSONArray packages) {
+        if (packages == null) return "";
+        String exact = normalize(packId);
+        // Trailing [0-9]+ strip without regex compile (302);
+        // "\\d" without UNICODE_CHARACTER_CLASS is [0-9].
+        int stripEnd302 = packId.length();
+        while (stripEnd302 > 0) {
+            char c302 = packId.charAt(stripEnd302 - 1);
+            if (c302 < '0' || c302 > '9') break;
+            stripEnd302--;
+        }
+        String stripped = normalize(stripEnd302 == packId.length()
+                ? packId : packId.substring(0, stripEnd302));
+        boolean hasExact = false;
+        boolean hasStripped = false;
+        for (int i = 0; i < packages.length(); i++) {
+            String pkg = normalize(packages.optString(i, ""));
+            if (pkg.equals(exact)) hasExact = true;
+            if (pkg.equals(stripped)) hasStripped = true;
+        }
+        if (hasExact) return exact;
+        return hasStripped ? stripped : "";
+    }
+
+    /** True when a site-packages relative path belongs to the
+     *  main distribution itself (its package dir, single-file
+     *  module, wheel .libs dir or dist-info), as opposed to a
+     *  bundled dependency (pandas' pytz/six). */
+    private static boolean belongsToMainDistribution(String path,
+            String main) {
+        if (main.isEmpty() || path.isEmpty()) return false;
+        int slash = path.indexOf('/');
+        String top = slash > 0 ? path.substring(0, slash) : path;
+        String topLower = top.toLowerCase(Locale.US);
+        // normalize(top) ran up to three times per file in
+        // the supersede sweep (302 hot-path batch 5).
+        String topNorm302 = normalize(top);
+        if (topNorm302.equals(main)) return true;
+        if (topLower.equals(main + ".libs")) return true;
+        if (topLower.endsWith(".dist-info")
+                && topNorm302.startsWith(main + "-")) return true;
+        if (slash < 0 && (topLower.equals(main + ".py")
+                || (topLower.startsWith(main + ".")
+                        && topLower.endsWith(".so")))) return true;
+        return false;
+    }
+
+    /** Install-time half of the alternative-version rule (see
+     *  installGithubPackLocked): remove sibling pack records
+     *  sharing this pack's main distribution, transferring
+     *  their dependency files/packages to the new record and
+     *  deleting main-distribution residue not shipped now.
+     *  Returns the superseded pack ids, comma-joined. */
+    private String supersedeSiblingPacks(JSONObject meta, String id,
+            List<String> files, List<String> packages,
+            List<String> distributions) {
+        JSONArray pkgs = new JSONArray(packages);
+        String main = packMainDistribution(id, pkgs);
+        if (main.isEmpty()) return "";
+        Set<String> keep = new HashSet<>(files);
+        List<String> superseded = new ArrayList<>();
+        Iterator<String> keys = meta.keys();
+        List<String> otherIds = new ArrayList<>();
+        while (keys.hasNext()) otherIds.add(keys.next());
+        for (String otherId : otherIds) {
+            if (otherId.equals(id)) continue;
+            JSONObject other = meta.optJSONObject(otherId);
+            if (other == null) continue;
+            String otherMain = packMainDistribution(otherId,
+                    other.optJSONArray("packages"));
+            if (!main.equals(otherMain)) continue;
+            superseded.add(otherId);
+            // Files a third pack/package still references must
+            // survive; everything else of the sibling either
+            // transfers (dependencies) or is residue (main
+            // distribution files this install does not ship).
+            Set<String> shared = sharedFilesExcludingPacks(
+                    new HashSet<>(java.util.Arrays.asList(
+                            id, otherId)));
+            File root = prefs.sitePackagesDir();
+            List<File> parents = new ArrayList<>();
+            JSONArray otherFiles = other.optJSONArray("files");
+            if (otherFiles != null) {
+                for (int i = 0; i < otherFiles.length(); i++) {
+                    String name = otherFiles.optString(i, "");
+                    if (name.isEmpty() || keep.contains(name)) {
+                        continue;
+                    }
+                    if (!belongsToMainDistribution(name, main)) {
+                        files.add(name);
+                        keep.add(name);
+                        continue;
+                    }
+                    if (shared.contains(name)) continue;
+                    File f = new File(root, name);
+                    if (!insideSitePackages(f)) continue;
+                    File parent = f.getParentFile();
+                    if (f.delete()) deletePycacheFor(f);
+                    if (parent != null) parents.add(parent);
+                }
+            }
+            cleanupEmptyParents(parents, root);
+            JSONArray otherPkgs = other.optJSONArray("packages");
+            if (otherPkgs != null) {
+                for (int i = 0; i < otherPkgs.length(); i++) {
+                    String pkg = otherPkgs.optString(i, "");
+                    if (!pkg.isEmpty()
+                            && !normalize(pkg).equals(main)
+                            && !packages.contains(pkg)) {
+                        packages.add(pkg);
+                    }
+                }
+            }
+            JSONArray otherDists =
+                    other.optJSONArray("distributions");
+            if (otherDists != null) {
+                for (int i = 0; i < otherDists.length(); i++) {
+                    String dist = otherDists.optString(i, "");
+                    int dash = dist.lastIndexOf('-');
+                    String pkg = dash > 0
+                            ? dist.substring(0, dash) : dist;
+                    if (!dist.isEmpty()
+                            && !normalize(pkg).equals(main)
+                            && !distributions.contains(dist)) {
+                        distributions.add(dist);
+                    }
+                }
+            }
+            meta.remove(otherId);
+        }
+        return String.join(", ", superseded);
+    }
+
+    /** sharedFiles variant excluding several pack records at
+     *  once (alternative-version union uninstall/supersede). */
+    private Set<String> sharedFilesExcludingPacks(
+            Set<String> excludePackIds) {
+        Set<String> shared = new HashSet<>();
+        JSONObject meta = loadMeta();
+        Iterator<String> keys = meta.keys();
+        while (keys.hasNext()) {
+            JSONObject o = meta.optJSONObject(keys.next());
+            JSONArray f = o == null ? null : o.optJSONArray("files");
+            if (f != null) {
+                for (int i = 0; i < f.length(); i++) {
+                    shared.add(f.optString(i, ""));
+                }
             }
         }
-        parents.sort((a, b) -> b.getPath().length() - a.getPath().length());
+        JSONObject packMeta = loadPackMeta();
+        Iterator<String> packKeys = packMeta.keys();
+        while (packKeys.hasNext()) {
+            String other = packKeys.next();
+            if (excludePackIds.contains(other)) continue;
+            JSONObject o = packMeta.optJSONObject(other);
+            JSONArray f = o == null ? null : o.optJSONArray("files");
+            if (f != null) {
+                for (int i = 0; i < f.length(); i++) {
+                    shared.add(f.optString(i, ""));
+                }
+            }
+        }
+        return shared;
+    }
+
+    private void cleanupEmptyParents(List<File> parents, File root) {
+        parents.sort((a, b) -> b.getPath().length()
+                - a.getPath().length());
         for (File dir : parents) {
             File d = dir;
-            while (d != null && !d.equals(root) && insideSitePackages(d)) {
+            while (d != null && !d.equals(root)
+                    && insideSitePackages(d)) {
                 if (!d.delete()) break;
                 d = d.getParentFile();
             }
         }
+    }
+
+    /** True when this record's main-distribution dist-info is
+     *  the one actually on disk (the live version). */
+    private boolean packMainDistOnDisk(JSONObject entry,
+            String main, File root) {
+        JSONArray dists = entry.optJSONArray("distributions");
+        if (dists == null) return false;
+        for (int i = 0; i < dists.length(); i++) {
+            String dist = dists.optString(i, "");
+            int dash = dist.lastIndexOf('-');
+            String pkg = dash > 0 ? dist.substring(0, dash) : dist;
+            if (normalize(pkg).equals(main)
+                    && new File(root, dist + ".dist-info")
+                            .isDirectory()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean uninstallGithubPackLocked(String id) {
+        JSONObject meta = loadPackMeta();
+        JSONObject entry = meta.optJSONObject(id);
+        if (entry == null) return false;
+        File root = prefs.sitePackagesDir();
+        // Alternative-version sibling still on record (installs
+        // from before the supersede rule, e.g. pandas +
+        // pandas3 both listed): the on-disk files are the live
+        // version's, so uninstalling the live pack must remove
+        // the union of both records or the sibling's shared
+        // paths remain as a broken hybrid missing the live
+        // pack's unique files (pandas/_libs/_cyutility.so).
+        // Uninstalling the stale sibling alone only drops its
+        // record and unshared files; the live pack keeps
+        // working.
+        String main = packMainDistribution(id,
+                entry.optJSONArray("packages"));
+        List<String> siblingIds = new ArrayList<>();
+        if (!main.isEmpty()) {
+            Iterator<String> keys = meta.keys();
+            while (keys.hasNext()) {
+                String otherId = keys.next();
+                if (otherId.equals(id)) continue;
+                JSONObject other = meta.optJSONObject(otherId);
+                if (other != null && main.equals(
+                        packMainDistribution(otherId,
+                                other.optJSONArray("packages")))) {
+                    siblingIds.add(otherId);
+                }
+            }
+        }
+        boolean union = false;
+        if (!siblingIds.isEmpty()) {
+            boolean thisLive = packMainDistOnDisk(entry, main, root);
+            boolean siblingLive = false;
+            for (String siblingId : siblingIds) {
+                JSONObject other = meta.optJSONObject(siblingId);
+                if (other != null && packMainDistOnDisk(
+                        other, main, root)) {
+                    siblingLive = true;
+                }
+            }
+            union = thisLive || !siblingLive;
+        }
+        Set<String> exclude = new HashSet<>();
+        exclude.add(id);
+        if (union) exclude.addAll(siblingIds);
+        Set<String> shared = sharedFilesExcludingPacks(exclude);
+        List<JSONObject> records = new ArrayList<>();
+        records.add(entry);
+        if (union) {
+            for (String siblingId : siblingIds) {
+                JSONObject other = meta.optJSONObject(siblingId);
+                if (other != null) records.add(other);
+            }
+        }
+        List<File> parents = new ArrayList<>();
+        Set<String> pkgNames = new HashSet<>();
+        for (JSONObject record : records) {
+            JSONArray files = record.optJSONArray("files");
+            if (files != null) {
+                for (int i = 0; i < files.length(); i++) {
+                    String name = files.optString(i, "");
+                    if (shared.contains(name)) continue;
+                    File f = new File(root, name);
+                    if (!insideSitePackages(f)) continue;
+                    File parent = f.getParentFile();
+                    f.delete();
+                    // __pycache__ residue kept package dirs (and
+                    // stale .pyc) behind on pack uninstall.
+                    deletePycacheFor(f);
+                    if (parent != null) parents.add(parent);
+                }
+            }
+            JSONArray pkgs = record.optJSONArray("packages");
+            if (pkgs != null) {
+                for (int i = 0; i < pkgs.length(); i++) {
+                    pkgNames.add(normalize(pkgs.optString(i, "")));
+                }
+            }
+        }
+        cleanupEmptyParents(parents, root);
+        // Sweep residue from older versions of this pack's
+        // distributions (pre-cleanup installs): an old dist-info
+        // not claimed by any other pack/package, plus the files
+        // its RECORD lists that nobody else references.
+        if (!pkgNames.isEmpty()) {
+            File[] children = root.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    String n = child.getName();
+                    if (!child.isDirectory()
+                            || !endsWithDistInfo300(n)) {
+                        continue;
+                    }
+                    String base = n.substring(
+                            0, n.length() - ".dist-info".length());
+                    int dash = base.lastIndexOf('-');
+                    String pkg = dash > 0
+                            ? base.substring(0, dash) : base;
+                    if (!pkgNames.contains(normalize(pkg))) {
+                        continue;
+                    }
+                    boolean referenced = false;
+                    for (String s : shared) {
+                        if (s.startsWith(n + "/")) {
+                            referenced = true;
+                            break;
+                        }
+                    }
+                    if (referenced) continue;
+                    File recordFile = new File(child, "RECORD");
+                    if (recordFile.isFile()) {
+                        try {
+                            for (String line : Io.read(recordFile)
+                                    .split("\n")) {
+                                String path =
+                                        recordFirstField(line);
+                                if (path.isEmpty()
+                                        || path.startsWith("..")
+                                        || path.startsWith("/")
+                                        || shared.contains(path)) {
+                                    continue;
+                                }
+                                File f = new File(root, path);
+                                if (insideSitePackages(f)) {
+                                    f.delete();
+                                    deletePycacheFor(f);
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    deleteRecursively(child);
+                }
+            }
+        }
+        // Final sweep: package dirs left holding only
+        // __pycache__ (imported before uninstall) would
+        // otherwise stay as residue.
+        cleanupEmptyParents(parents, root);
         meta.remove(id);
+        if (union) {
+            for (String siblingId : siblingIds) {
+                meta.remove(siblingId);
+            }
+        }
         savePackMeta(meta);
         return true;
     }
@@ -2740,10 +4105,17 @@ public final class PipCore {
         // pip_list/self-check must not claim they are missing.
         java.util.List<String> builtins = new ArrayList<>(BUILTIN);
         builtins.sort(String.CASE_INSENSITIVE_ORDER);
+        // Disabled set once (306): isBuiltinDisabled(b) per
+        // builtin re-ran the synchronized check plus a fresh
+        // File/getAbsolutePath for the same answer. The set
+        // holds normalized names and every BUILTIN id is
+        // already normalized, so contains(b) is the same
+        // test isBuiltinDisabled(b) made.
+        java.util.Set<String> disabled306 = disabledBuiltins();
         for (String b : builtins) {
             if (seen.add(normalize(b))) {
                 out.add(new String[]{b,
-                        isBuiltinDisabled(b) ? "已禁用" : "内置"});
+                        disabled306.contains(b) ? "已禁用" : "内置"});
             }
         }
         // Merge what meta alone misses: GitHub packs and every
@@ -2760,9 +4132,23 @@ public final class PipCore {
         File[] dists = prefs.sitePackagesDir().listFiles(
                 (d, n) -> n.endsWith(".dist-info"));
         if (dists != null) {
-            java.util.Arrays.sort(dists, (a, b) ->
-                    a.getName().compareToIgnoreCase(b.getName()));
-            for (File dist : dists) {
+            // Decorate once (306): the comparator called
+            // getName() -- a substring allocation -- on both
+            // files per comparison. Sorting indices by the
+            // captured names is the same stable order,
+            // ties included, so the seen-dedup winner for
+            // a duplicated name is unchanged.
+            String[] distNames306 = new String[dists.length];
+            Integer[] distOrder306 = new Integer[dists.length];
+            for (int i306 = 0; i306 < dists.length; i306++) {
+                distNames306[i306] = dists[i306].getName();
+                distOrder306[i306] = i306;
+            }
+            java.util.Arrays.sort(distOrder306, (a306, b306) ->
+                    distNames306[a306].compareToIgnoreCase(
+                            distNames306[b306]));
+            for (int distIdx306 : distOrder306) {
+                File dist = dists[distIdx306];
                 String base = dist.getName().substring(
                         0, dist.getName().length() - ".dist-info".length());
                 int dash = base.lastIndexOf('-');

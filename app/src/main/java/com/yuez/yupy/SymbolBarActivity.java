@@ -20,6 +20,7 @@ public class SymbolBarActivity extends Activity {
     private Prefs prefs;
     private LinearLayout list;
     private JSONArray keys;
+    private boolean lastCompact296b;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -27,6 +28,10 @@ public class SymbolBarActivity extends Activity {
         Ui.applyTheme(this);
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
+        // Tablet/landscape: rows stretched full width with
+        // the delete action a screen away from its title.
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 760, 880));
         LinearLayout bar = Ui.topBar(this, "底栏快捷键",
                 "短按/长按功能 · 拖动排序", true);
         android.widget.ImageView addBtn = Ui.iconBtn(this,
@@ -40,13 +45,46 @@ public class SymbolBarActivity extends Activity {
         scroll.setFillViewport(true);
         list = Ui.col(this);
         list.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
-                Ui.dp(this, 16), Ui.dp(this, 56));
+                Ui.dp(this, 16), Ui.dp(this,
+                        Ui.isCompactHeight(this) ? 24 : 56));
         scroll.addView(list);
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
         Ui.safeBottom(root);
         keys = prefs.shortcutKeys();
+        lastCompact296b = Ui.isCompactHeight(this);
         render();
+    }
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Row heights are baked at render (296b landscape
+        // audit): rotating to phone landscape kept 56dp
+        // rows + 56dp bottom padding on a ~360dp-tall
+        // screen, and back kept the trim. The list holds
+        // no input state (editing is a dialog), so rebuild
+        // only on a real compact-tier flip, keeping scroll.
+        boolean compactNow296b = Ui.isCompactHeight(this);
+        if (compactNow296b == lastCompact296b || list == null) {
+            return;
+        }
+        lastCompact296b = compactNow296b;
+        final android.widget.ScrollView scroll296b =
+                list.getParent() instanceof
+                        android.widget.ScrollView
+                        ? (android.widget.ScrollView)
+                                list.getParent() : null;
+        final int scrollY296b = scroll296b == null ? 0
+                : scroll296b.getScrollY();
+        list.post(() -> {
+            render();
+            if (scroll296b != null) {
+                scroll296b.post(() ->
+                        scroll296b.scrollTo(0, scrollY296b));
+            }
+        });
     }
 
     @Override protected void onResume() {
@@ -63,6 +101,9 @@ public class SymbolBarActivity extends Activity {
     }
 
     private void render() {
+        list.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 16), Ui.dp(this,
+                        Ui.isCompactHeight(this) ? 24 : 56));
         list.removeAllViews();
         TextView note = Ui.text(this,
                 "点一行编辑标题、短按与长按功能；按住 ≡ 拖动排序。\n"
@@ -87,13 +128,19 @@ public class SymbolBarActivity extends Activity {
             render();
             Ui.notice(this, "已恢复默认快捷键");
         });
-        list.addView(reset);
+        // Tablet: reset stretched the full 880dp cap; centre
+        // at 560dp (vc294). Key rows stay one column: drag
+        // reorder is vertical, pairing would break it.
+        list.addView(Ui.capped(this, reset, 560));
     }
 
     private View keyRow(int idx, JSONObject k) {
         LinearLayout row = Ui.row(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(Ui.dp(this, 56));
+        // Compact-height trim (296b): 48dp still clears the
+        // touch floor; drag math reads the real row height.
+        int rowH296b = Ui.isCompactHeight(this) ? 48 : 56;
+        row.setMinimumHeight(Ui.dp(this, rowH296b));
         row.setTag(idx);
         android.widget.ImageView handle =
                 new android.widget.ImageView(this);
@@ -102,11 +149,17 @@ public class SymbolBarActivity extends Activity {
         handle.setContentDescription("拖动排序");
         int hp = Ui.dp(this, 10);
         handle.setPadding(hp, hp, hp, hp);
-        row.addView(handle, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 56)));
+        row.addView(handle, Ui.lp(Ui.dp(this, 44),
+                Ui.dp(this, rowH296b)));
         LinearLayout texts = Ui.col(this);
         TextView title = Ui.text(this, k.optString("title", ""), 15,
                 Ui.TEXT, true);
         title.setSingleLine(true);
+        // Landscape15: sub below ellipsized but the title
+        // hard-clipped mid-glyph in a narrow split pane;
+        // full title stays in the content description.
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setContentDescription(k.optString("title", ""));
         texts.addView(title);
         TextView sub = Ui.text(this,
                 "短按 " + describe(k.optString("st", ""), k.optString("sv", ""))
@@ -115,12 +168,17 @@ public class SymbolBarActivity extends Activity {
                 12, Ui.MUTED, false);
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Landscape19: insert-template text ellipsized with
+        // the full value only inside the edit dialog.
+        sub.setContentDescription(sub.getText());
+        row.setContentDescription(k.optString("title", "")
+                + "，" + sub.getText());
         texts.addView(sub);
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView del = Ui.text(this, "删除", 13, Ui.RED, true);
         del.setGravity(Gravity.CENTER);
         del.setMinWidth(Ui.dp(this, 52));
-        del.setMinHeight(Ui.dp(this, 56));
+        del.setMinHeight(Ui.dp(this, rowH296b));
         del.setClickable(true);
         Ui.addRipple(del, 0);
         del.setOnClickListener(v -> {
@@ -226,6 +284,8 @@ public class SymbolBarActivity extends Activity {
         e.setBackground(Ui.bgStroke(Ui.BG, Ui.BORDER, 12, this));
         e.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
                 Ui.dp(this, 12), Ui.dp(this, 10));
+        // Landscape21: hand-rolled field under the 44dp floor.
+        e.setMinHeight(Ui.dp(this, 44));
         LinearLayout.LayoutParams p = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -264,6 +324,9 @@ public class SymbolBarActivity extends Activity {
                     ? View.VISIBLE : View.GONE);
             pick.setText(Prefs.shortcutActionLabel(valueHolder[0])
                     + "  ›");
+            pick.setContentDescription(
+                    Prefs.shortcutActionLabel(valueHolder[0]));
+            type.setContentDescription(type.getText());
         };
         type.setOnClickListener(v -> {
             // Preserve the insert text before switching away.
@@ -313,10 +376,24 @@ public class SymbolBarActivity extends Activity {
     private void pickAction(String[] valueHolder, Runnable refresh) {
         LinearLayout body = Ui.col(this);
         final android.app.Dialog[] holder = new android.app.Dialog[1];
+        // Tablet/landscape: the action list was one long
+        // column in a 720dp dialog, scrolling in phone
+        // landscape while the right half sat empty. Pair
+        // rows when the window is wide (vc293); the dialog
+        // cap keeps each cell readable.
+        java.util.List<View> pickRows293 =
+                new java.util.ArrayList<>();
         for (String action : Prefs.SHORTCUT_ACTIONS) {
             TextView row = Ui.text(this,
                     Prefs.shortcutActionLabel(action), 15, Ui.TEXT, false);
             row.setMinHeight(Ui.dp(this, 48));
+            row.setMaxLines(2);
+            row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.setContentDescription(
+                    Prefs.shortcutActionLabel(action));
+            // Landscape21: ellipsized action names in paired
+            // cells had no full-text path.
+            Ui.bindLongPressFullText(this, row, "完整功能名");
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
             row.setClickable(true);
@@ -326,9 +403,13 @@ public class SymbolBarActivity extends Activity {
                 refresh.run();
                 if (holder[0] != null) holder[0].dismiss();
             });
-            body.addView(row);
-            body.addView(Ui.divider(this));
+            pickRows293.add(row);
         }
+        // Column count follows the dialog tier (296): at
+        // >=1080dp the dialog widens to 880dp and the action
+        // list triples instead of pairing into wide cells.
+        // Re-paired on rotation (297) instead of baked.
+        Ui.addRowsResponsive(body, pickRows293, 6, true);
         holder[0] = Ui.showDialog(this, "选择功能", null, body,
                 new String[]{"取消"}, null, new Ui.DialogButton[]{null});
     }
@@ -344,8 +425,54 @@ public class SymbolBarActivity extends Activity {
         String[] sv = {k.optString("sv", "")};
         String[] lt = {k.optString("lt", "none")};
         String[] lv = {k.optString("lv", "")};
-        body.addView(pressEditor("短按", st, sv));
-        body.addView(pressEditor("长按", lt, lv));
+        // Tablet/landscape: the custom dialog widens to
+        // 720dp, but short/long-press editors stayed stacked
+        // and the dialog scrolled in phone landscape. Put
+        // them side by side when the body is wide enough;
+        // re-evaluated on layout so rotating with the dialog
+        // open flips instead of squeezing (vc292 audit).
+        LinearLayout pressRow = Ui.row(this);
+        pressRow.setOrientation(LinearLayout.VERTICAL);
+        pressRow.setGravity(Gravity.TOP);
+        LinearLayout shortBox = pressEditor("短按", st, sv);
+        LinearLayout longBox = pressEditor("长按", lt, lv);
+        pressRow.addView(shortBox, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        pressRow.addView(longBox, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        pressRow.addOnLayoutChangeListener(
+                (pressV, pressL, pressT, pressR, pressB,
+                        pressOl, pressOt, pressOr, pressOb) -> {
+                    boolean pressWide = pressR - pressL
+                            >= Ui.dp(this, 560);
+                    int pressOrient = pressWide
+                            ? LinearLayout.HORIZONTAL
+                            : LinearLayout.VERTICAL;
+                    if (pressRow.getOrientation() == pressOrient) {
+                        return;
+                    }
+                    pressRow.setOrientation(pressOrient);
+                    LinearLayout.LayoutParams shortLp = Ui.lp(
+                            pressWide ? 0
+                                    : ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            pressWide ? 1 : 0);
+                    LinearLayout.LayoutParams longLp = Ui.lp(
+                            pressWide ? 0
+                                    : ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            pressWide ? 1 : 0);
+                    if (pressWide) {
+                        longLp.setMarginStart(Ui.dp(this, 16));
+                    }
+                    shortBox.setLayoutParams(shortLp);
+                    longBox.setLayoutParams(longLp);
+                });
+        body.addView(pressRow);
         Ui.showDialog(this, idx >= 0 ? "编辑快捷键" : "添加快捷键", null,
                 body, new String[]{"取消", "保存"}, null,
                 new Ui.DialogButton[]{null, () -> {
