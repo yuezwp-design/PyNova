@@ -37,39 +37,46 @@ public final class LinkParse {
 
     /** Trim trailing punctuation / unbalanced closers off a bare URL. */
     static String trimUrl(String url) {
-        String u = url;
-        while (!u.isEmpty()) {
-            char last = u.charAt(u.length() - 1);
+        // End-index scan (289 hot-path): the old loop copied
+        // the URL with substring on every trimmed char and
+        // rescanned it for bracket counts each time.
+        int end = url.length();
+        while (end > 0) {
+            char last = url.charAt(end - 1);
             if (".,;:!?".indexOf(last) >= 0) {
-                u = u.substring(0, u.length() - 1);
+                end--;
                 continue;
             }
             if (last == ')' || last == ']' || last == '}') {
                 char open = last == ')' ? '(' : last == ']' ? '[' : '{';
                 int opens = 0;
                 int closes = 0;
-                for (int i = 0; i < u.length(); i++) {
-                    if (u.charAt(i) == open) opens++;
-                    else if (u.charAt(i) == last) closes++;
+                for (int i = 0; i < end; i++) {
+                    if (url.charAt(i) == open) opens++;
+                    else if (url.charAt(i) == last) closes++;
                 }
                 if (closes > opens) {
-                    u = u.substring(0, u.length() - 1);
+                    end--;
                     continue;
                 }
             }
             break;
         }
-        return u;
+        return end == url.length() ? url : url.substring(0, end);
     }
 
+    // regionMatches instead of toLowerCase copies (289
+    // hot-path): these run per candidate link in every
+    // Markdown paint and copied the whole URL each time.
     private static boolean looksLikeUrl(String u) {
-        String lower = u.toLowerCase(java.util.Locale.ROOT);
-        return lower.startsWith("http://") || lower.startsWith("https://")
-                || lower.startsWith("www.") || lower.startsWith("mailto:");
+        return u.regionMatches(true, 0, "http://", 0, 7)
+                || u.regionMatches(true, 0, "https://", 0, 8)
+                || u.regionMatches(true, 0, "www.", 0, 4)
+                || u.regionMatches(true, 0, "mailto:", 0, 7);
     }
 
     private static String normalize(String u) {
-        return u.toLowerCase(java.util.Locale.ROOT).startsWith("www.")
+        return u.regionMatches(true, 0, "www.", 0, 4)
                 ? "https://" + u : u;
     }
 
@@ -142,9 +149,27 @@ public final class LinkParse {
             while (end < s.length() && isUrlChar(s.charAt(end))) end++;
             String raw = trimUrl(s.substring(i, end));
             // Require something after the scheme / www.
-            String after = raw.toLowerCase(java.util.Locale.ROOT)
-                    .replaceFirst("^https?://", "").replaceFirst("^www\\.", "");
-            if (after.length() >= 3 && after.contains(".")) {
+            // Prefix length by regionMatches (289 hot-path):
+            // the old form lowercased the URL and ran two
+            // regex replaceFirst passes per bare link. The
+            // gate above already proved one prefix matches;
+            // non-ASCII URLs keep the old path because
+            // lowercasing can change their length.
+            int prefix = raw.regionMatches(true, 0, "https://", 0, 8)
+                    ? 8
+                    : raw.regionMatches(true, 0, "http://", 0, 7)
+                            ? 7 : 4;
+            boolean afterOk;
+            if (isAscii(raw)) {
+                afterOk = raw.length() - prefix >= 3
+                        && raw.indexOf('.', prefix) >= 0;
+            } else {
+                String after = raw.toLowerCase(java.util.Locale.ROOT)
+                        .replaceFirst("^https?://", "")
+                        .replaceFirst("^www\\.", "");
+                afterOk = after.length() >= 3 && after.contains(".");
+            }
+            if (afterOk) {
                 return new Link(i, i + raw.length(), raw, normalize(raw));
             }
         }
@@ -169,11 +194,27 @@ public final class LinkParse {
         return out;
     }
 
+    private static boolean isAscii(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 127) return false;
+        }
+        return true;
+    }
+
     /** Host part for source chips, e.g. docs.python.org. */
     public static String hostOf(String url) {
         if (url == null) return "";
-        String u = url.replaceFirst("(?i)^https?://", "")
-                .replaceFirst("(?i)^mailto:", "");
+        // Manual scheme strip (289 hot-path): two regex
+        // replaceFirst passes per source chip.
+        String u = url;
+        if (u.regionMatches(true, 0, "https://", 0, 8)) {
+            u = u.substring(8);
+        } else if (u.regionMatches(true, 0, "http://", 0, 7)) {
+            u = u.substring(7);
+        }
+        if (u.regionMatches(true, 0, "mailto:", 0, 7)) {
+            u = u.substring(7);
+        }
         int slash = u.indexOf('/');
         if (slash >= 0) u = u.substring(0, slash);
         int at = u.lastIndexOf('@');

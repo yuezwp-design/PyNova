@@ -335,7 +335,7 @@ public final class LearnData {
                 ex("第13章-计分板.py", "scores = []\nwhile True:\n    try:\n        name = input('玩家名（q结束）：')\n        if name == 'q':\n            break\n        score = int(input('得分：'))\n    except EOFError:\n        print('已退出')\n        break\n    except ValueError:\n        print('得分要是数字，已跳过')\n        continue\n    scores.append((name, score))\nscores.sort(key=lambda s: s[1], reverse=True)\nfor i, (name, score) in enumerate(scores, 1):\n    print(i, name, score)\n"),
             },
             "1. 给游戏加难度：回合越多敌机生成越快。\n2. 玩家能上下移动（w/s）。\n3. 把最高分保存到文件，下次打开能看到。",
-            "进阶：PyNova 可用 pynova_gui 真窗口做图形布局（见示例页 GUI 布局）；电脑端图形版可用 pygame，窗口、图片、音效、帧率控制。"),
+            "进阶：PyNova 可用 tkinter 兼容层（常用控件子集，见示例页 tkinter 窗口）或 pynova_gui 真窗口做图形布局；电脑端图形版可用 pygame，窗口、图片、音效、帧率控制。"),
     };
 
     // ---------- v1.5.0 扩充：标签 / 更多小节 / 常见坑 / 参考答案 / 更多示例 ----------

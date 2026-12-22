@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -38,6 +40,45 @@ public class LearnActivity extends Activity {
     private final List<View> anchors = new ArrayList<>();
     private final List<TextView> tabViews = new ArrayList<>();
     private int activeTab = 0;
+    // Search typing used to rebuild the whole chapter list (with
+    // entrance animation) on every keystroke (perf audit P2-8):
+    // debounce 120ms and refresh without animation instead.
+    private final Handler searchHandler =
+            new Handler(Looper.getMainLooper());
+    private final Runnable searchRefresh =
+            () -> refreshChapterList(false);
+    // Tag counts are static LearnData; counting them was
+    // O(tags x chapters x tags) on every list rebuild.
+    private static java.util.Map<String, Integer> tagCounts;
+    // Ordered tag set, same static data (302): showList
+    // rebuilt the LinkedHashSet from every chapter's tags
+    // on every list rebuild while only the counts were
+    // cached. Built together with tagCounts below.
+    private static List<String> allTags302;
+    // Lowercased search fields per chapter, built once:
+    // matches() used to toLowerCase title/sub/intro and
+    // every section heading of every chapter on each
+    // debounced search keystroke.
+    private static String[][] searchIndex;
+
+    private static String[] searchFields(int i) {
+        if (searchIndex == null) {
+            searchIndex = new String[LearnData.CHAPTERS.length][];
+            for (int c = 0; c < LearnData.CHAPTERS.length; c++) {
+                LearnData.Chapter ch = LearnData.CHAPTERS[c];
+                java.util.List<String> fields = new ArrayList<>();
+                fields.add(lower(ch.title));
+                fields.add(lower(ch.sub));
+                fields.add(lower(ch.intro));
+                for (String[] sec : ch.sections) fields.add(lower(sec[0]));
+                for (String[] sec : LearnData.EXTRA_SECTIONS[c]) {
+                    fields.add(lower(sec[0]));
+                }
+                searchIndex[c] = fields.toArray(new String[0]);
+            }
+        }
+        return searchIndex[i];
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -46,9 +87,23 @@ public class LearnActivity extends Activity {
         prefs = getSharedPreferences("yupy_learn", MODE_PRIVATE);
         root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
+        // Top/tab bars align with the capped reading column
+        // on tablet/landscape instead of starting at the
+        // screen edge far from the content. Very wide
+        // tablets widen to 960dp like Examples: the chapter
+        // list is two-column there and stayed cramped in a
+        // 760dp column on a 1280dp screen (289 audit).
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 760, 960));
         Ui.safeBottom(root);
         setContentView(root);
         showList();
+    }
+
+    @Override
+    protected void onDestroy() {
+        searchHandler.removeCallbacks(searchRefresh);
+        super.onDestroy();
     }
 
     private Set<String> doneSet() {
@@ -71,7 +126,14 @@ public class LearnActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         content.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 28));
-        scroll.addView(Ui.centered(this, content, 760));
+        // Chapter list is two-column and widens to 960dp on
+        // very wide tablets, but chapter prose at 960dp is
+        // one unreadable long line: reading stays at the
+        // 760dp measure, centred inside the wider root
+        // (vc292 landscape audit).
+        scroll.addView(Ui.centered(this, content,
+                () -> current >= 0 ? 760
+                        : Ui.capForWidth(this, 760, 960)));
         return scroll;
     }
 
@@ -100,6 +162,15 @@ public class LearnActivity extends Activity {
     private TextView tagCapsule(String tag) {
         TextView t = Ui.text(this, tag, 11, tagColor(tag), true);
         t.setGravity(Gravity.CENTER);
+        // Single-line ellipsise (landscape14): in a narrow
+        // split pane the capsule text wrapped into a tall
+        // narrow pill and pushed the row height up.
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Landscape22: a capsule squeezed by a narrow
+        // cell / large font ellipsised with no full text
+        // anywhere; carry it in the description.
+        t.setContentDescription(tag);
         t.setBackground(Ui.bg(tagSoft(tag), Ui.R_SELECT, this));
         t.setPadding(Ui.dp(this, 12), Ui.dp(this, 5), Ui.dp(this, 12), Ui.dp(this, 5));
         return t;
@@ -123,7 +194,11 @@ public class LearnActivity extends Activity {
         HorizontalScrollView hs = new HorizontalScrollView(this);
         Ui.hFade(hs);
         hs.setBackgroundColor(Ui.CARD);
+        // Centre tabs when they fit the wide cap
+        // (landscape14); narrow panes still scroll.
+        hs.setFillViewport(true);
         LinearLayout bar = Ui.row(this);
+        bar.setGravity(Gravity.CENTER);
         bar.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         for (int i = 0; i < labels.size(); i++) {
             final String value = values.get(i);
@@ -143,18 +218,41 @@ public class LearnActivity extends Activity {
     }
 
     private int firstUndone(Set<String> done) {
-        for (int i = 0; i < LearnData.CHAPTERS.length; i++) {
-            if (!done.contains(String.valueOf(i))) return i;
+        return firstUndone(doneFlags(done));
+    }
+
+    private int firstUndone(boolean[] done) {
+        for (int i = 0; i < done.length; i++) {
+            if (!done[i]) return i;
         }
         return -1;
+    }
+
+    // Done set as flags (295 hot-path): list rebuilds
+    // asked done.contains(String.valueOf(i)) per chapter
+    // in firstUndone, matches() and the row builder --
+    // a fresh String + hash lookup per chapter per
+    // debounced search keystroke. Parsing the stored
+    // indices once is exact (non-numeric / out-of-range
+    // entries never matched a chapter anyway).
+    private static boolean[] doneFlags(Set<String> done) {
+        boolean[] flags =
+                new boolean[LearnData.CHAPTERS.length];
+        for (String s : done) {
+            try {
+                int i = Integer.parseInt(s);
+                if (i >= 0 && i < flags.length) flags[i] = true;
+            } catch (NumberFormatException ignored) { }
+        }
+        return flags;
     }
 
     private static String lower(String s) {
         return s == null ? "" : s.toLowerCase(Locale.ROOT);
     }
 
-    private boolean matches(int i, Set<String> done, String q) {
-        boolean learned = done.contains(String.valueOf(i));
+    private boolean matches(int i, boolean[] done, String q) {
+        boolean learned = done[i];
         if ("未学".equals(filter) && learned) return false;
         if ("已学".equals(filter) && !learned) return false;
         if (!"全部".equals(filter) && !"未学".equals(filter) && !"已学".equals(filter)) {
@@ -163,14 +261,8 @@ public class LearnActivity extends Activity {
             if (!hit) return false;
         }
         if (q.isEmpty()) return true;
-        LearnData.Chapter ch = LearnData.CHAPTERS[i];
-        if (lower(ch.title).contains(q) || lower(ch.sub).contains(q)
-                || lower(ch.intro).contains(q)) return true;
-        for (String[] sec : ch.sections) {
-            if (lower(sec[0]).contains(q)) return true;
-        }
-        for (String[] sec : LearnData.EXTRA_SECTIONS[i]) {
-            if (lower(sec[0]).contains(q)) return true;
+        for (String field : searchFields(i)) {
+            if (field.contains(q)) return true;
         }
         return false;
     }
@@ -178,19 +270,27 @@ public class LearnActivity extends Activity {
     private void showList() {
         current = -1;
         root.removeAllViews();
-        int done = doneSet().size();
+        // One SP copy for the whole rebuild (295): the
+        // count and firstUndone() each copied the set.
+        Set<String> doneOnce = doneSet();
+        int done = doneOnce.size();
         int total = LearnData.CHAPTERS.length;
 
         LinearLayout bar = Ui.topBar(this, "学习",
                 "已学 " + done + "/" + total + " 章", true);
-        ImageView searchBtn = Ui.iconBtn(this, R.drawable.ic_search, "搜索章节");
+        // Landscape18: the toggle kept the search glyph and
+        // description while search was open, so closing it
+        // was undiscoverable.
+        ImageView searchBtn = Ui.iconBtn(this,
+                searchOpen ? R.drawable.ic_close : R.drawable.ic_search,
+                searchOpen ? "关闭搜索" : "搜索章节");
         searchBtn.setOnClickListener(v -> {
             searchOpen = !searchOpen;
             if (!searchOpen) query = "";
             showList();
         });
         bar.addView(searchBtn);
-        int next = firstUndone();
+        int next = firstUndone(doneOnce);
         if (next >= 0) {
             ImageView playBtn = Ui.iconBtn(this, R.drawable.ic_play, "继续学习");
             playBtn.setOnClickListener(v -> showChapter(next));
@@ -219,14 +319,18 @@ public class LearnActivity extends Activity {
             EditText input = Ui.input(this, "搜索章节、知识点，如：循环", query);
             input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
             searchRow.addView(input, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            if (!query.isEmpty()) {
-                ImageView clear = Ui.iconBtn(this, R.drawable.ic_close, "清空搜索");
-                clear.setOnClickListener(v -> {
-                    query = "";
-                    showList();
-                });
-                searchRow.addView(clear);
-            }
+            // Landscape18: clear was only built when a query
+            // already existed at page build, so typing the
+            // first character never revealed it. Always
+            // build it and toggle with the text.
+            ImageView clear = Ui.iconBtn(this, R.drawable.ic_close, "清空搜索");
+            clear.setVisibility(query.isEmpty()
+                    ? View.GONE : View.VISIBLE);
+            clear.setOnClickListener(v -> {
+                query = "";
+                showList();
+            });
+            searchRow.addView(clear);
             root.addView(searchRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             input.addTextChangedListener(new TextWatcher() {
@@ -234,9 +338,12 @@ public class LearnActivity extends Activity {
                 @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
                 @Override public void afterTextChanged(Editable s) {
                     String v = s.toString();
+                    clear.setVisibility(v.isEmpty()
+                            ? View.GONE : View.VISIBLE);
                     if (v.equals(query)) return;
                     query = v;
-                    refreshChapterList();
+                    searchHandler.removeCallbacks(searchRefresh);
+                    searchHandler.postDelayed(searchRefresh, 120);
                 }
             });
             input.post(() -> {
@@ -254,16 +361,21 @@ public class LearnActivity extends Activity {
         values.add("未学");
         labels.add("已学 " + done);
         values.add("已学");
-        Set<String> allTags = new LinkedHashSet<>();
-        for (String[] tags : LearnData.TAGS) {
-            for (String t : tags) allTags.add(t);
-        }
-        for (String tag : allTags) {
-            int count = 0;
+        if (tagCounts == null) {
+            tagCounts = new java.util.HashMap<>();
+            Set<String> ordered302 = new LinkedHashSet<>();
             for (String[] tags : LearnData.TAGS) {
-                for (String t : tags) if (t.equals(tag)) count++;
+                for (String t : tags) {
+                    ordered302.add(t);
+                    Integer c = tagCounts.get(t);
+                    tagCounts.put(t, c == null ? 1 : c + 1);
+                }
             }
-            labels.add(tag + " " + count);
+            allTags302 = new ArrayList<>(ordered302);
+        }
+        for (String tag : allTags302) {
+            Integer count = tagCounts.get(tag);
+            labels.add(tag + " " + (count == null ? 0 : count));
             values.add(tag);
         }
         root.addView(tabBar(labels, values, filter, value -> {
@@ -273,21 +385,58 @@ public class LearnActivity extends Activity {
         root.addView(Ui.divider(this));
 
         chapterListHost = Ui.col(this);
-        root.addView(scrollWith(chapterListHost),
+        lastLearnColumns293 = Ui.columnCount(this);
+        learnListScrollL22 = scrollWith(chapterListHost);
+        root.addView(learnListScrollL22,
                 Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         refreshChapterList();
     }
 
     private LinearLayout chapterListHost;
+    private int lastLearnColumns293;
+    // Landscape22: column-tier rebuilds lost the chapter
+    // list scroll position on split-screen drags.
+    private ScrollView learnListScrollL22;
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Rotation flips chapter-list column count in place;
+        // chapter reading page stays single-column capped.
+        // Only on a real tier flip: keyboard config events
+        // rebuilt the list and lost scroll, and crossing
+        // 1080dp kept two stretched columns (vc293).
+        int colsLearn293 = Ui.columnCount(this);
+        if (colsLearn293 != lastLearnColumns293) {
+            lastLearnColumns293 = colsLearn293;
+            if (chapterListHost != null && current < 0) {
+                int learnYL22 = learnListScrollL22 == null
+                        ? 0 : learnListScrollL22.getScrollY();
+                refreshChapterList(false);
+                if (learnListScrollL22 != null
+                        && learnYL22 > 0) {
+                    learnListScrollL22.post(() ->
+                            learnListScrollL22.scrollTo(
+                                    0, learnYL22));
+                }
+            }
+        }
+    }
 
     private void refreshChapterList() {
+        refreshChapterList(true);
+    }
+
+    private void refreshChapterList(boolean animate) {
         if (chapterListHost == null) return;
         LinearLayout list = chapterListHost;
         list.removeAllViews();
         Set<String> doneSet = doneSet();
+        boolean[] doneFlags = doneFlags(doneSet);
         int done = doneSet.size();
         int total = LearnData.CHAPTERS.length;
-        int next = firstUndone(doneSet);
+        int next = firstUndone(doneFlags);
 
         // Flat progress section with a hairline underneath.
         LinearLayout progress = Ui.col(this);
@@ -326,7 +475,9 @@ public class LearnActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             cp.topMargin = Ui.dp(this, 10);
             cont.setOnClickListener(v -> showChapter(next));
-            progress.addView(cont, cp);
+            // Tablet: continue button stretched the full
+            // 960dp list cap; centre it at 560dp (vc293).
+            progress.addView(Ui.capped(this, cont, 560), cp);
         }
         LinearLayout.LayoutParams pp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -335,11 +486,13 @@ public class LearnActivity extends Activity {
 
         int shown = 0;
         String q = lower(query.trim());
+        java.util.List<View> rows = new ArrayList<>();
         for (int i = 0; i < total; i++) {
-            if (!matches(i, doneSet, q)) continue;
+            if (!matches(i, doneFlags, q)) continue;
             shown++;
-            list.addView(chapterRow(i, doneSet.contains(String.valueOf(i))));
+            rows.add(chapterRow(i, doneFlags[i]));
         }
+        Ui.addRows(list, rows, Ui.columnCount(this));
         if (shown == 0) {
             list.addView(Ui.emptyState(this, R.drawable.ic_book,
                     query.trim().isEmpty() ? "没有这个标签的章节" : "没有搜到相关章节",
@@ -353,7 +506,7 @@ public class LearnActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         np.topMargin = Ui.dp(this, 8);
         list.addView(note, np);
-        Ui.enterChildren(list, 14);
+        if (animate) Ui.enterChildren(list, 14);
     }
 
     private View chapterRow(int idx, boolean done) {
@@ -364,6 +517,10 @@ public class LearnActivity extends Activity {
         row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         row.setClickable(true);
         Ui.pressable(row);
+        // Landscape18: title/sub ellipsise in a narrow
+        // two-column cell; the row description carries
+        // the full text for accessibility.
+        row.setContentDescription(ch.title + "，" + ch.sub);
         row.setOnClickListener(v -> showChapter(idx));
 
         TextView num = Ui.text(this, done ? "✓" : String.valueOf(idx + 1), 14,
@@ -377,7 +534,10 @@ public class LearnActivity extends Activity {
 
         LinearLayout texts = Ui.col(this);
         TextView t = Ui.text(this, ch.title, 15, Ui.TEXT, true);
-        t.setSingleLine(true);
+        // Landscape20: single-line title ellipsised in a
+        // narrow cell with no full-text path but opening
+        // the chapter; two lines like Snippets/Pip rows.
+        t.setMaxLines(2);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(t);
         int sections = ch.sections.length + LearnData.EXTRA_SECTIONS[idx].length;
@@ -403,6 +563,20 @@ public class LearnActivity extends Activity {
         chev.setPadding(cp, cp, cp, cp);
         row.addView(chev, Ui.lp(Ui.dp(this, 26), Ui.dp(this, 26)));
 
+        // Landscape22: title/sub ellipsise at two lines in
+        // a narrow two-column cell and the only way to
+        // read them was opening the chapter; long-press a
+        // really-truncated row for the full text, like
+        // Ui.listRow (tap still opens the chapter).
+        row.setLongClickable(true);
+        row.setOnLongClickListener(v -> {
+            if (!Ui.isTruncated(t) && !Ui.isTruncated(sub)) {
+                return false;
+            }
+            Ui.showInfoDialog(this, ch.title,
+                    ch.title + "\n" + sub.getText());
+            return true;
+        });
         return row;
     }
 
@@ -417,7 +591,9 @@ public class LearnActivity extends Activity {
         box.setBackground(Ui.bg(Ui.TRACK, 10, this));
         box.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
+        // Landscape16: long code lines were cut at the box
+        // edge with scrollbar hidden and no scroll hint.
+        Ui.hFade(hs);
         TextView tv = Ui.rawText(this, code, 13, Ui.TEXT, false);
         tv.setTypeface(Ui.typeface(this, true, false));
         tv.setLineSpacing(0, 1.4f);
@@ -432,7 +608,7 @@ public class LearnActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         rp.topMargin = Ui.dp(this, 10);
         run.setOnClickListener(v -> openInEditor(fileName, code));
-        box.addView(run, rp);
+        box.addView(Ui.capped(this, run, 560), rp);
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = Ui.dp(this, 8);
@@ -550,7 +726,9 @@ public class LearnActivity extends Activity {
         HorizontalScrollView hs = new HorizontalScrollView(this);
         Ui.hFade(hs);
         hs.setBackgroundColor(Ui.CARD);
+        hs.setFillViewport(true);
         LinearLayout tabRow = Ui.row(this);
+        tabRow.setGravity(Gravity.CENTER);
         tabRow.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         tabViews.clear();
         anchors.clear();
@@ -594,6 +772,19 @@ public class LearnActivity extends Activity {
             TextView h = Ui.text(this, n + ". " + sec[0], 15, Ui.TEXT, true);
             h.setMaxLines(2);
             h.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            Ui.bindLongPressFullText(this, h, "完整标题");
+            // Landscape22: dead tap on the 44dp heading;
+            // truncated heading opens in full on tap too.
+            h.setOnClickListener(v -> {
+                if (Ui.isTruncated(h)) {
+                    Ui.showInfoDialog(this, "完整标题",
+                            h.getText().toString());
+                }
+            });
+            // Landscape20: long-press target under 44dp
+            // when the heading fits on one line.
+            h.setMinHeight(Ui.dp(this, 44));
+            h.setGravity(Gravity.CENTER_VERTICAL);
             head.addView(h, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             if (sec.length > 3 && sec[3] != null && !sec[3].isEmpty()) {
                 head.addView(tagCapsule(sec[3]));
@@ -626,6 +817,17 @@ public class LearnActivity extends Activity {
             TextView h = Ui.text(this, ex[0], 14, Ui.TEXT, true);
             h.setSingleLine(true);
             h.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            Ui.bindLongPressFullText(this, h, "完整标题");
+            // Landscape22: same dead tap as the section
+            // headings above.
+            h.setOnClickListener(v -> {
+                if (Ui.isTruncated(h)) {
+                    Ui.showInfoDialog(this, "完整标题",
+                            h.getText().toString());
+                }
+            });
+            h.setMinHeight(Ui.dp(this, 44));
+            h.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams hp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             hp.topMargin = Ui.dp(this, 12);
@@ -642,7 +844,7 @@ public class LearnActivity extends Activity {
         LinearLayout.LayoutParams abp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         abp.topMargin = Ui.dp(this, 10);
-        page.addView(answerBtn, abp);
+        page.addView(Ui.capped(this, answerBtn, 560), abp);
         View answerBlock = textBlock(LearnData.ANSWERS[idx], Ui.BLUE_SOFT, Ui.BORDER);
         LinearLayout.LayoutParams acp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -666,7 +868,7 @@ public class LearnActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         ap.topMargin = Ui.dp(this, 20);
         ai.setOnClickListener(v -> askAiChapter(idx, ch, sections));
-        page.addView(ai, ap);
+        page.addView(Ui.capped(this, ai, 560), ap);
 
         LinearLayout nav = Ui.row(this);
         LinearLayout.LayoutParams navP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -689,10 +891,19 @@ public class LearnActivity extends Activity {
             nav.addView(new View(this),
                     Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         }
-        page.addView(nav, navP);
+        // Tablet: 上一章/下一章 each stretched to half the
+        // 760dp reading column; centre the pair at 560dp
+        // like the other chapter buttons (296).
+        page.addView(Ui.capped(this, nav, 560), navP);
 
         chapterScroll = scrollWith(page);
-        chapterScroll.setOnScrollChangeListener((v, x, y, ox, oy) -> updateActiveTab(y));
+        // Threshold hoisted (295 hot-path): Ui.dp ran on
+        // every scroll frame of the chapter page. Density
+        // changes recreate the activity, so this is exact.
+        final int tabThresholdPx = Ui.dp(this, 40);
+        chapterScroll.setOnScrollChangeListener(
+                (v, x, y, ox, oy) ->
+                        updateActiveTab(y, tabThresholdPx));
         root.addView(chapterScroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
     }
 
@@ -706,11 +917,15 @@ public class LearnActivity extends Activity {
         });
     }
 
-    private void updateActiveTab(int scrollY) {
+    private void updateActiveTab(int scrollY, int thresholdPx) {
         if (anchors.isEmpty()) return;
+        // Anchors are in page order, so the first one below
+        // the limit ends the scan.
+        int limit = scrollY + thresholdPx;
         int currentTab = 0;
         for (int i = 0; i < anchors.size(); i++) {
-            if (anchors.get(i).getTop() <= scrollY + Ui.dp(this, 40)) currentTab = i;
+            if (anchors.get(i).getTop() > limit) break;
+            currentTab = i;
         }
         setActiveTab(currentTab);
     }

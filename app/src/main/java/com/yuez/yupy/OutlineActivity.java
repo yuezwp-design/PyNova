@@ -44,16 +44,85 @@ public class OutlineActivity extends Activity {
         String label;
         String sub = "";   // decorator / bases / return annotation
         String kind;       // root/category/import/var/class/def/entry/todo
+        // Kind flags resolved once at construction (288
+        // hot-path): drawOne/drawCurves re-ran "root".equals /
+        // "category".equals and a string switch in accent()
+        // for every visible node on every pan/zoom frame.
+        // kind never changes after construction (filterClone
+        // builds fresh nodes), so these cannot go stale.
+        final boolean rootNode;
+        final boolean category;
+        final boolean classNode;
+        // Accent slot: 0 blue-dark, 1 green, 2 yellow,
+        // 3 red, 4 blue, 5 muted, 6 text (see accent()).
+        final int accentSlot;
+        // Measured "第 N 行" width, filled by measure() where
+        // subPaint already sits at the draw size; drawOne
+        // used to measureText it per node per frame.
+        float lineTextW;
         int line;
         int indent;
         boolean collapsed;
         final List<Node> children = new ArrayList<>();
+        // Lowercased label/sub cached for search filtering:
+        // filterClone runs per debounced keystroke over the
+        // whole tree and used to toLowerCase both fields of
+        // every node each time. Keyed by the source strings
+        // because sub is assigned after construction.
+        private String lowerLabelFor;
+        private String lowerLabel;
+        private String lowerSubFor;
+        private String lowerSub;
+
+        boolean matchesQuery(String q) {
+            // Identity first (302): label/sub are the same
+            // String objects across searches, so the value
+            // compare re-scanned both fields per node per
+            // debounced keystroke for a cache hit.
+            if (label != lowerLabelFor
+                    && !label.equals(lowerLabelFor)) {
+                lowerLabelFor = label;
+                lowerLabel = label.toLowerCase(java.util.Locale.ROOT);
+            }
+            if (lowerLabel.contains(q)) return true;
+            String s = sub == null ? "" : sub;
+            if (s != lowerSubFor && !s.equals(lowerSubFor)) {
+                lowerSubFor = s;
+                lowerSub = s.toLowerCase(java.util.Locale.ROOT);
+            }
+            return lowerSub.contains(q);
+        }
         final List<String> labelLines = new ArrayList<>();
         final List<String> subLines = new ArrayList<>();
         float x, y, w, h;
+        // "第 N 行" cached (287): drawOne rebuilt and measured
+        // this string for every visible node on every pan/zoom
+        // frame. Keyed by line value like the lowercase cache.
+        private int lineTextFor = -1;
+        private String lineTextCache = "";
+
+        String lineText() {
+            if (line != lineTextFor) {
+                lineTextFor = line;
+                lineTextCache = line > 0 ? "第 " + line + " 行" : "";
+            }
+            return lineTextCache;
+        }
         Node(String label, String kind, int line, int indent) {
             this.label = label; this.kind = kind;
             this.line = line; this.indent = indent;
+            rootNode = "root".equals(kind);
+            category = "category".equals(kind);
+            classNode = "class".equals(kind);
+            switch (kind) {
+                case "class": accentSlot = 0; break;
+                case "import": accentSlot = 1; break;
+                case "var": accentSlot = 2; break;
+                case "entry": case "todo": accentSlot = 3; break;
+                case "call": accentSlot = 4; break;
+                case "category": accentSlot = 5; break;
+                default: accentSlot = 6; break;
+            }
         }
     }
 
@@ -64,10 +133,20 @@ public class OutlineActivity extends Activity {
     private int totalLines;
     private String filter = "全部";
     private String searchQuery = "";
+    private final Runnable searchApply = this::applyFilter;
+    private final android.os.Handler searchHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
     private String[] codeLines = new String[0];
     private LinearLayout previewBar;
+    private View previewDivider14;
     private TextView previewText;
     private Node previewNode;
+
+    @Override
+    protected void onDestroy() {
+        searchHandler.removeCallbacks(searchApply);
+        super.onDestroy();
+    }
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -81,11 +160,17 @@ public class OutlineActivity extends Activity {
         // page on open. Placeholder first, real page on ready.
         LinearLayout loading = Ui.col(this);
         loading.setBackgroundColor(Ui.BG);
+        // Align the loading top bar with the 1040dp chrome
+        // cap of the real page instead of spanning a tablet
+        // edge to edge, then jumping inward (vc292 audit).
+        Ui.applySidePad(loading,
+                () -> Ui.capForWidth(this, 1040, 1280));
         loading.addView(Ui.topBar(this, "代码大纲", name, true));
         TextView wait = Ui.text(this, "正在分析…", 14, Ui.MUTED, false);
         wait.setGravity(Gravity.CENTER);
         loading.addView(wait, Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        Ui.safeBottom(loading);
         setContentView(loading);
         new Thread(() -> {
             String code = "";
@@ -121,6 +206,17 @@ public class OutlineActivity extends Activity {
             map.relayout(true);
             map.fit(true);
         });
+        // Landscape20: with no expandable branch the
+        // toggle was a live-looking dead button.
+        boolean expandableL20 = false;
+        for (Node cL20 : categories)
+            for (Node nL20 : cL20.children)
+                if (!nL20.children.isEmpty())
+                    expandableL20 = true;
+        if (!expandableL20) {
+            toggle.setEnabled(false);
+            toggle.setAlpha(0.35f);
+        }
         bar.addView(toggle);
         page.addView(bar);
         page.addView(Ui.divider(this));
@@ -138,12 +234,35 @@ public class OutlineActivity extends Activity {
                     .append(c.children.size());
         TextView statsView = Ui.text(this, stats.toString(), 12, Ui.MUTED, false);
         statsView.setMaxLines(2);
+        // Landscape16: the comment above claimed ellipsising
+        // but no ellipsize was set, so a long stats line in a
+        // narrow split pane was hard-clipped with no way to
+        // read the rest. Ellipsize + long-press full text.
+        statsView.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        statsView.setContentDescription(stats.toString());
+        // Landscape18: the long-press full-text target was
+        // one ~18dp text line; give it the 44dp floor.
+        statsView.setMinHeight(Ui.dp(this, 44));
+        statsView.setGravity(Gravity.CENTER_VERTICAL);
+        Ui.bindLongPressFullText(this, statsView, "完整统计");
+        // Landscape22: tap was a dead zone on this 44dp
+        // line; a really-truncated stats line now also
+        // opens in full on tap, not only on long-press.
+        statsView.setOnClickListener(v -> {
+            if (Ui.isTruncated(statsView)) {
+                Ui.showInfoDialog(this, "完整统计",
+                        statsView.getText().toString());
+            }
+        });
         legendBox.addView(statsView);
         page.addView(legendBox);
 
         // Category filter chips (square slight-round, soft selected).
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
-        chipScroll.setHorizontalScrollBarEnabled(false);
+        // Landscape16: fading edge hints the chip row scrolls
+        // in a narrow pane (scrollbar stays hidden via hFade).
+        Ui.hFade(chipScroll);
         LinearLayout chipRow = Ui.row(this);
         chipRow.setPadding(Ui.dp(this, 14), Ui.dp(this, 2),
                 Ui.dp(this, 14), Ui.dp(this, 6));
@@ -165,10 +284,13 @@ public class OutlineActivity extends Activity {
             chipRow.addView(chip);
         }
         chipScroll.addView(chipRow);
-        page.addView(chipScroll);
         EditText search = new EditText(this);
         search.setHint("搜索节点（名称 / 说明）");
         search.setSingleLine(true);
+        // Landscape16: raw EditText had no 44dp touch floor
+        // (Ui.input sets one) and no a11y label.
+        search.setMinimumHeight(Ui.dp(this, 44));
+        search.setContentDescription("搜索节点");
         search.setTextSize(14);
         search.setTextColor(Ui.TEXT);
         search.setHintTextColor(Ui.FAINT);
@@ -185,11 +307,126 @@ public class OutlineActivity extends Activity {
             @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
             @Override public void afterTextChanged(android.text.Editable e) {
                 searchQuery = e.toString().trim();
-                applyFilter();
+                // Debounce: applyFilter clones the node tree and
+                // relayouts + refits the map; per keystroke that
+                // fought the typing on large outlines.
+                searchHandler.removeCallbacks(searchApply);
+                searchHandler.postDelayed(searchApply, 140);
             }
         });
-        page.addView(search, searchP);
+        // 287 landscape audit: top bar + stats + chips + search
+        // stacked ~180dp of chrome, leaving a phone-landscape
+        // map under half the screen; on tablet the search also
+        // stretched the full width. Wide screens put chips and
+        // a capped search on one row, compact-height screens
+        // drop the stats line (counts stay in the chips), and
+        // both re-evaluate on layout for in-place rotation /
+        // split-screen instead of baking at build time.
+        LinearLayout chrome = Ui.row(this);
+        boolean wide0 = getResources().getConfiguration()
+                .screenWidthDp >= 600;
+        chrome.setOrientation(wide0 ? LinearLayout.HORIZONTAL
+                : LinearLayout.VERTICAL);
+        chrome.addView(chipScroll, Ui.lp(
+                wide0 ? 0 : ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, wide0 ? 1 : 0));
+        if (wide0) {
+            searchP.width = Ui.dp(this,
+                    getResources().getConfiguration()
+                            .screenWidthDp >= 1080 ? 360 : 300);
+        }
+        chrome.addView(search, searchP);
+        page.addView(chrome);
         page.addView(Ui.divider(this));
+        page.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, orr, ob) -> {
+                    int wDp = (int) ((r - l)
+                            / getResources().getDisplayMetrics().density);
+                    boolean wide = wDp >= 600;
+                    // Chrome (bar/stats/chips/search/preview)
+                    // caps at 1040dp, widening to 1280dp at
+                    // >=1080dp like Console/Terminal (landscape14:
+                    // the fixed 1040 cap left the chrome inset
+                    // far from the map edges on ultrawide while
+                    // every other page widened); the mind map
+                    // itself stays full-bleed.
+                    int capDp14 = wDp >= 1080 ? 1280 : 1040;
+                    int side = Ui.dp(this,
+                            Math.max(0, (wDp - capDp14) / 2));
+                    if (bar.getPaddingLeft() != Ui.dp(this, 8) + side) {
+                        bar.setPadding(Ui.dp(this, 8) + side,
+                                Ui.dp(this, 2),
+                                Ui.dp(this, 16) + side, Ui.dp(this, 2));
+                        legendBox.setPadding(Ui.dp(this, 20) + side,
+                                Ui.dp(this, 8),
+                                Ui.dp(this, 20) + side, Ui.dp(this, 4));
+                        chrome.setPadding(side, 0, side, 0);
+                    }
+                    // previewBar is built after this listener is
+                    // registered, so gating its padding on the
+                    // bar-padding change above meant it never
+                    // got the side cap on a wide tablet (the
+                    // bar was already padded by then) and the
+                    // preview text stretched full width while
+                    // the chrome above it was capped (vc292).
+                    if (previewBar != null
+                            && previewBar.getPaddingLeft()
+                                    != Ui.dp(this, 16) + side) {
+                        previewBar.setPadding(
+                                Ui.dp(this, 16) + side,
+                                Ui.dp(this, 8),
+                                Ui.dp(this, 8) + side,
+                                Ui.dp(this, 8));
+                    }
+                    // Preview text: 3 lines plus buttons ate
+                    // a third of a phone-landscape map; two
+                    // lines in compact height (vc293).
+                    if (previewText != null) {
+                        int prevLines293 = Ui.isCompactHeight(this)
+                                ? 2 : 3;
+                        if (previewText.getMaxLines()
+                                != prevLines293) {
+                            previewText.setMaxLines(prevLines293);
+                        }
+                    }
+                    int statsVis = Ui.isCompactHeight(this)
+                            ? View.GONE : View.VISIBLE;
+                    if (legendBox.getVisibility() != statsVis)
+                        legendBox.setVisibility(statsVis);
+                    // Crossing the 1080dp tier while staying
+                    // wide kept the 300dp search (landscape14).
+                    if (wide && chrome.getOrientation()
+                            == LinearLayout.HORIZONTAL) {
+                        int wantSearch14 = Ui.dp(this,
+                                wDp >= 1080 ? 360 : 300);
+                        ViewGroup.LayoutParams curSearch14 =
+                                search.getLayoutParams();
+                        if (curSearch14 != null
+                                && curSearch14.width
+                                        != wantSearch14) {
+                            curSearch14.width = wantSearch14;
+                            search.setLayoutParams(curSearch14);
+                        }
+                    }
+                    int orient = wide ? LinearLayout.HORIZONTAL
+                            : LinearLayout.VERTICAL;
+                    if (chrome.getOrientation() != orient) {
+                        chrome.setOrientation(orient);
+                        LinearLayout.LayoutParams cp = Ui.lp(
+                                wide ? 0 : ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                wide ? 1 : 0);
+                        chipScroll.setLayoutParams(cp);
+                        LinearLayout.LayoutParams sp = Ui.lp(
+                                wide ? Ui.dp(this,
+                                        wDp >= 1080 ? 360 : 300)
+                                        : ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                        sp.setMargins(Ui.dp(this, 16), Ui.dp(this, 2),
+                                Ui.dp(this, 16), Ui.dp(this, 8));
+                        search.setLayoutParams(sp);
+                    }
+                });
 
         FrameLayout host = new FrameLayout(this);
         map = new MindMapView(this, root, node -> {
@@ -208,12 +445,40 @@ public class OutlineActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT));
         }
         page.addView(host, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        // Hairline above the preview bar (landscape14): the
+        // panel-coloured bar met the map with no boundary, so
+        // on wide screens it read as part of the canvas.
+        // Visibility rides with the bar (show/close below).
+        previewDivider14 = Ui.divider(this);
+        previewDivider14.setVisibility(View.GONE);
+        page.addView(previewDivider14);
         previewBar = Ui.row(this);
         previewBar.setBackgroundColor(Ui.panelColor());
         previewBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
                 Ui.dp(this, 8), Ui.dp(this, 8));
         previewText = Ui.text(this, "", 12, Ui.MUTED, false);
         previewText.setMaxLines(3);
+        // Landscape16: snippet was hard-clipped at 2-3 lines
+        // with no ellipsis; long-press reads the full text
+        // (bindLongPressFullText reads the current text, so
+        // showPreview updates need no extra wiring).
+        previewText.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        Ui.bindLongPressFullText(this, previewText, "完整预览");
+        // Landscape20: in compact height the preview is
+        // capped at 2 lines (~30dp), so its long-press
+        // full-text target sat under the 44dp floor.
+        previewText.setMinHeight(Ui.dp(this, 44));
+        previewText.setGravity(Gravity.CENTER_VERTICAL);
+        // Landscape22: same dead tap as the stats line --
+        // truncated preview opens in full on tap too
+        // (跳转/关闭 keep their own buttons beside it).
+        previewText.setOnClickListener(v -> {
+            if (Ui.isTruncated(previewText)) {
+                Ui.showInfoDialog(this, "完整预览",
+                        previewText.getText().toString());
+            }
+        });
         previewBar.addView(previewText,
                 Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView jump = Ui.textBtn(this, "跳转", "跳到该行");
@@ -227,8 +492,10 @@ public class OutlineActivity extends Activity {
         });
         previewBar.addView(jump);
         TextView closePreview = Ui.textBtn(this, "关闭", "关闭预览");
-        closePreview.setOnClickListener(v ->
-                previewBar.setVisibility(View.GONE));
+        closePreview.setOnClickListener(v -> {
+            previewBar.setVisibility(View.GONE);
+            previewDivider14.setVisibility(View.GONE);
+        });
         previewBar.addView(closePreview);
         previewBar.setVisibility(View.GONE);
         page.addView(previewBar);
@@ -252,33 +519,46 @@ public class OutlineActivity extends Activity {
         previewText.setText(node.label + " · 第 " + node.line + " 行"
                 + (snippet.isEmpty() ? "" : "\n" + snippet));
         previewBar.setVisibility(View.VISIBLE);
+        if (previewDivider14 != null)
+            previewDivider14.setVisibility(View.VISIBLE);
     }
 
     private Node filterClone(Node n, String q) {
+        boolean selfMatch = q.isEmpty() || n.matchesQuery(q);
+        // Lazy clone (302 hot-path batch 5): the old body
+        // allocated a Node (three ArrayLists) for every node
+        // in the tree per debounced search keystroke, then
+        // discarded the whole non-matching majority. Same
+        // traversal and match tests; a copy is built only
+        // for nodes that survive. q-empty keeps the old
+        // shape: self-matching nodes adopt original children.
+        java.util.List<Node> kept302 = null;
+        if (!q.isEmpty()) {
+            for (Node c : n.children) {
+                Node cc = filterClone(c, q);
+                if (cc != null) {
+                    if (kept302 == null) {
+                        kept302 = new ArrayList<>();
+                    }
+                    kept302.add(cc);
+                }
+            }
+        }
+        if (!selfMatch && kept302 == null) return null;
         Node copy = new Node(n.label, n.kind, n.line, n.indent);
         copy.sub = n.sub;
         copy.collapsed = n.collapsed;
-        boolean selfMatch = q.isEmpty()
-                || n.label.toLowerCase().contains(q)
-                || n.sub.toLowerCase().contains(q);
-        for (Node c : n.children) {
-            Node cc = filterClone(c, q);
-            if (cc != null) copy.children.add(cc);
+        if (q.isEmpty()) {
+            copy.children.addAll(n.children);
+        } else if (kept302 != null) {
+            copy.children.addAll(kept302);
         }
-        if (selfMatch || !copy.children.isEmpty()) {
-            if (selfMatch && !q.isEmpty() && n.children.isEmpty()) return copy;
-            if (selfMatch && q.isEmpty()) {
-                copy.children.clear();
-                copy.children.addAll(n.children);
-            }
-            return copy;
-        }
-        return null;
+        return copy;
     }
 
     private void applyFilter() {
         root.children.clear();
-        String q = searchQuery.toLowerCase();
+        String q = searchQuery.toLowerCase(java.util.Locale.ROOT);
         for (Node c : categories) {
             if (!"全部".equals(filter) && !c.label.equals(filter)) continue;
             if (q.isEmpty()) {
@@ -321,6 +601,38 @@ public class OutlineActivity extends Activity {
             "^(\\s*)([\\p{L}_][\\p{L}\\p{N}_]*)\\s*:\\s*([^=]+)$");
     private static final Pattern TODO = Pattern.compile(
             "(TODO|FIXME|XXX|HACK)\\b[:：]?\\s*(.*)");
+    // Precompiled once (300 hot-path batch 3): shorten()
+    // runs per node label and recompiled \\s+ each time;
+    // the bare-call test and assignment-target strip did
+    // the same per top-level line, and the call-relation
+    // scan compiled its pattern per buildTree.
+    private static final Pattern WS_P = Pattern.compile("\\s+");
+    private static final Pattern BARE_CALL_P = Pattern.compile(
+            "[\\p{L}_][\\w.]*(\\(.*\\))");
+    private static final Pattern CALL_P = Pattern.compile(
+            "([\\p{L}_][\\p{L}\\p{N}_]*)\\s*\\(");
+
+    /** trimmed starts with kw followed by regex whitespace
+     *  (306 hot-path batch 9): buildTree ran up to five
+     *  anchored regexes (CLS/FN/IMP/ANN_ONLY/ASSIGN), each
+     *  with a fresh Matcher, on every logical line of the
+     *  file. The patterns all require their keyword plus
+     *  \\s+ at the line head (or a ':' / '=' in the line),
+     *  so a line failing the gate cannot match and the
+     *  regex is skipped with the identical outcome.
+     *  trimmed has no leading/trailing chars <= ' ', and
+     *  regex \\s is [ \t\n\x0B\f\r]. */
+    private static boolean kwHead306(String trimmed,
+                                     String kw) {
+        if (!trimmed.startsWith(kw)
+                || trimmed.length() <= kw.length()) {
+            return false;
+        }
+        char c306 = trimmed.charAt(kw.length());
+        return c306 == ' ' || c306 == '\t' || c306 == '\n'
+                || c306 == '\u000B' || c306 == '\f'
+                || c306 == '\r';
+    }
 
     /** One logical line: physical lines joined while brackets are
      *  unbalanced or the line ends with a backslash. */
@@ -330,6 +642,20 @@ public class OutlineActivity extends Activity {
         Logical(int s, String m) { startLine = s; masked = m; }
     }
 
+    /** Index of the trailing backslash in
+     *  sb.toString().trim(), or -1 (302 hot-path batch 5):
+     *  logicalLines copied the whole line twice per line
+     *  (toString + trim) just for this test. Trim strips
+     *  chars <= ' ', so scan back over those; the backslash
+     *  found is also sb.lastIndexOf("\\") in that case,
+     *  since only trim chars follow it. */
+    private static int trailingBackslash302(StringBuilder sb) {
+        int e302 = sb.length();
+        while (e302 > 0 && sb.charAt(e302 - 1) <= ' ') e302--;
+        return e302 > 0 && sb.charAt(e302 - 1) == '\\'
+                ? e302 - 1 : -1;
+    }
+
     private static List<Logical> logicalLines(String[] masked) {
         List<Logical> out = new ArrayList<>();
         int i = 0;
@@ -337,12 +663,12 @@ public class OutlineActivity extends Activity {
             StringBuilder sb = new StringBuilder(masked[i]);
             int start = i;
             int depth = bracketDepth(masked[i]);
-            while ((depth > 0 || sb.toString().trim().endsWith("\\"))
+            while ((depth > 0 || trailingBackslash302(sb) >= 0)
                     && i + 1 < masked.length && i - start < 12) {
                 i++;
                 String t = masked[i].trim();
-                if (sb.toString().trim().endsWith("\\"))
-                    sb.setLength(sb.lastIndexOf("\\"));
+                int slash302 = trailingBackslash302(sb);
+                if (slash302 >= 0) sb.setLength(slash302);
                 sb.append(' ').append(t);
                 depth += bracketDepth(masked[i]);
             }
@@ -380,6 +706,16 @@ public class OutlineActivity extends Activity {
         codeLines = rawLines;
         totalLines = code.isEmpty() ? 0 : rawLines.length;
         List<Logical> lines = logicalLines(masked.split("\n", -1));
+        // Matchers reused via reset() (306): one allocation
+        // per pattern per buildTree instead of per line.
+        // Single-threaded parse; groups are read before the
+        // next reset of the same matcher.
+        Matcher cm306 = CLS.matcher("");
+        Matcher fm306 = FN.matcher("");
+        Matcher im306 = IMP.matcher("");
+        Matcher anm306 = ANN_ONLY.matcher("");
+        Matcher am306 = ASSIGN.matcher("");
+        Matcher bare306 = BARE_CALL_P.matcher("");
         List<Node> stack = new ArrayList<>();
         List<String> pendingDecos = new ArrayList<>();
         int decoIndent = -1;
@@ -394,10 +730,14 @@ public class OutlineActivity extends Activity {
                 pendingDecos.add(shorten(trimmed, 34));
                 continue;
             }
-            Matcher cm = CLS.matcher(line);
-            Matcher fm = FN.matcher(line);
-            boolean isClass = cm.find();
-            boolean isFn = !isClass && fm.find();
+            Matcher cm = cm306.reset(line);
+            Matcher fm = fm306.reset(line);
+            boolean isClass = kwHead306(trimmed, "class")
+                    && cm.find();
+            boolean isFn = !isClass
+                    && (kwHead306(trimmed, "def")
+                            || kwHead306(trimmed, "async"))
+                    && fm.find();
             if (isClass || isFn) {
                 Node node;
                 if (isClass) {
@@ -430,8 +770,10 @@ public class OutlineActivity extends Activity {
                 continue;
             }
             pendingDecos.clear();
-            Matcher im = IMP.matcher(trimmed);
-            if (im.find()) {
+            Matcher im = im306.reset(trimmed);
+            if ((kwHead306(trimmed, "from")
+                    || kwHead306(trimmed, "import"))
+                    && im.find()) {
                 String label;
                 if (im.group(1) != null)
                     label = "from " + im.group(1) + " import "
@@ -471,8 +813,9 @@ public class OutlineActivity extends Activity {
                 counts++;
                 continue;
             }
-            Matcher anm = ANN_ONLY.matcher(line);
-            if (anm.find() && !isKeyword(anm.group(2))) {
+            Matcher anm = anm306.reset(line);
+            if (line.indexOf(':') >= 0 && anm.find()
+                    && !isKeyword(anm.group(2))) {
                 while (!stack.isEmpty()
                         && stack.get(stack.size() - 1).indent >= indent)
                     stack.remove(stack.size() - 1);
@@ -489,15 +832,16 @@ public class OutlineActivity extends Activity {
             }
             // Assignments: top-level globals and class attributes.
             // Function locals are skipped (they would flood the map).
-            Matcher am = ASSIGN.matcher(line);
-            if (am.find() && !trimmed.startsWith("return")) {
+            Matcher am = am306.reset(line);
+            if (line.indexOf('=') >= 0 && am.find()
+                    && !trimmed.startsWith("return")) {
                 while (!stack.isEmpty()
                         && stack.get(stack.size() - 1).indent >= indent)
                     stack.remove(stack.size() - 1);
                 Node parent = stack.isEmpty() ? null : stack.get(stack.size() - 1);
                 boolean inClass = parent != null && "class".equals(parent.kind);
                 if (indent == 0 || inClass) {
-                    String targets = am.group(2).replaceAll("\\s+", "");
+                    String targets = WS_P.matcher(am.group(2)).replaceAll("");
                     String ann = am.group(3);
                     Node node = new Node(targets, "var", ll.startLine, indent);
                     if (ann != null && !ann.trim().isEmpty())
@@ -511,7 +855,7 @@ public class OutlineActivity extends Activity {
             if (indent == 0) {
                 stack.clear();
                 // Bare top-level call = script entry action.
-                if (trimmed.matches("[\\p{L}_][\\w.]*(\\(.*\\))")
+                if (bare306.reset(trimmed).matches()
                         && !trimmed.startsWith("print(")) {
                     entry.children.add(new Node("调用 · " + shorten(trimmed.replace('§', '…'), 40),
                             "entry", ll.startLine, 0));
@@ -520,11 +864,24 @@ public class OutlineActivity extends Activity {
             }
         }
         // TODO/FIXME from raw comments (masked text has none).
+        Matcher tm306 = TODO.matcher("");
         for (int i = 0; i < rawLines.length; i++) {
             String raw = rawLines[i];
             int hash = raw.indexOf('#');
             if (hash < 0) continue;
-            Matcher tm = TODO.matcher(raw.substring(hash + 1).trim());
+            // Keyword gate (306): most comment lines hold
+            // none of the four markers, yet each paid a
+            // substring+trim copy and a regex scan. The
+            // pattern cannot match without one present
+            // after the '#'.
+            if (raw.indexOf("TODO", hash) < 0
+                    && raw.indexOf("FIXME", hash) < 0
+                    && raw.indexOf("XXX", hash) < 0
+                    && raw.indexOf("HACK", hash) < 0) {
+                continue;
+            }
+            Matcher tm = tm306.reset(
+                    raw.substring(hash + 1).trim());
             if (tm.find()) {
                 String label = tm.group(1)
                         + (tm.group(2).trim().isEmpty() ? ""
@@ -540,13 +897,28 @@ public class OutlineActivity extends Activity {
         java.util.Set<String> definedNames = new java.util.HashSet<>();
         collectDefined(classes, definedNames);
         collectDefined(funcs, definedNames);
-        Pattern callPat = Pattern.compile(
-                "([\\p{L}_][\\p{L}\\p{N}_]*)\\s*\\(");
+        Pattern callPat = CALL_P;
+        Matcher cm2_306 = callPat.matcher("");
         for (Logical ll : lines) {
-            String t = ll.masked.trim();
-            if (t.startsWith("def ") || t.startsWith("async def")
-                    || t.startsWith("class ")) continue;
-            Matcher cm2 = callPat.matcher(ll.masked);
+            // No '(' or no defined names: CALL_P cannot
+            // produce a counted call on this line (306).
+            if (definedNames.isEmpty()
+                    || ll.masked.indexOf('(') < 0) {
+                continue;
+            }
+            // Leading-trim prefix test without copying every
+            // logical line (302): trim only strips <= ' '.
+            int lead302 = 0;
+            while (lead302 < ll.masked.length()
+                    && ll.masked.charAt(lead302) <= ' ') {
+                lead302++;
+            }
+            if (ll.masked.startsWith("def ", lead302)
+                    || ll.masked.startsWith("async def", lead302)
+                    || ll.masked.startsWith("class ", lead302)) {
+                continue;
+            }
+            Matcher cm2 = cm2_306.reset(ll.masked);
             while (cm2.find()) {
                 String nm = cm2.group(1);
                 if (!definedNames.contains(nm)) continue;
@@ -574,7 +946,8 @@ public class OutlineActivity extends Activity {
     private static void collectDefined(Node n, java.util.Set<String> out) {
         if ("class".equals(n.kind)) out.add(n.label);
         if ("def".equals(n.kind)) {
-            String label = n.label.replaceFirst("^async ", "");
+            String label = n.label.startsWith("async ")
+                    ? n.label.substring(6) : n.label;
             int paren = label.indexOf('(');
             out.add(paren > 0 ? label.substring(0, paren) : label);
         }
@@ -594,7 +967,24 @@ public class OutlineActivity extends Activity {
     }
 
     private static String shorten(String s, int max) {
-        String t = s.replaceAll("\\s+", " ").trim();
+        // WS collapse + trim is identity when s has no
+        // leading/trailing space, no whitespace run and no
+        // non-space \\s char (302): most labels qualify and
+        // paid a regex scan + copy per node.
+        boolean clean302 = !s.isEmpty()
+                && s.charAt(0) != ' '
+                && s.charAt(s.length() - 1) != ' ';
+        for (int i302 = 0; clean302 && i302 < s.length(); i302++) {
+            char c302 = s.charAt(i302);
+            if (c302 == '\t' || c302 == '\n' || c302 == '\u000B'
+                    || c302 == '\f' || c302 == '\r'
+                    || (c302 == ' ' && i302 + 1 < s.length()
+                            && s.charAt(i302 + 1) == ' ')) {
+                clean302 = false;
+            }
+        }
+        String t = clean302 ? s
+                : WS_P.matcher(s).replaceAll(" ").trim();
         return t.length() <= max ? t : t.substring(0, max) + "…";
     }
 
@@ -622,13 +1012,95 @@ public class OutlineActivity extends Activity {
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path curvePath = new Path();
+        // Reused node rects (287): drawOne allocated two RectF
+        // per visible node per pan/zoom frame.
+        private final android.graphics.RectF nodeRect =
+                new android.graphics.RectF();
+        private final android.graphics.RectF barRect =
+                new android.graphics.RectF();
         private final float density;
+        // Fold-knob sign widths at the fixed 13dp bold draw
+        // size (288): drawOne measured "+" / "−" per node
+        // with a knob on every pan/zoom frame.
+        private final float plusW;
+        private final float minusW;
         private float scale = 1f, tx, ty;
         private float contentW, contentH;
         private boolean fitted;
+        private boolean laidOut;
+        // Paint-state cache for drawOne (292 hot-path): every
+        // visible node re-set text size/typeface/colour on
+        // both paints per pan/zoom frame, and setTextSize /
+        // setTypeface invalidate the paint's font metrics.
+        // Traversal order repeats the same state for runs of
+        // sibling nodes. measure() also drives these paints,
+        // so relayout() resets the cache.
+        private boolean drawnValid;
+        private float drawnTextSize = -1f;
+        private boolean drawnBold;
+        private int drawnTextColor;
+        // Font metrics for the cached size/typeface (302):
+        // drawOne called ascent()+descent() twice per
+        // visible node per pan/zoom frame.
+        private float drawnAscent302;
+        private float drawnDescent302;
+        private boolean drawnSubSize;
+        private int drawnSubColor;
         private final GestureDetector gestures;
         private final ScaleGestureDetector scaler;
         private float animT = 1f;
+        // Vsync-driven fling/grow (297 hot-path): both used
+        // post(this) loops, which run as fast as the message
+        // queue drains -- several steps could land inside one
+        // frame (decay/step counted posts, not time), so the
+        // map jumped on 120Hz and after any jank. One reused
+        // postOnAnimation runnable each, stepped by elapsed
+        // time, cancelled on touch-down/detach.
+        private float flingVx;
+        private float flingVy;
+        private long flingLastNs;
+        private boolean flingActive;
+        private final Runnable flingTask = new Runnable() {
+            @Override public void run() {
+                if (!flingActive) return;
+                long now = System.nanoTime();
+                float dt = Math.min(0.05f,
+                        (now - flingLastNs) / 1_000_000_000f);
+                flingLastNs = now;
+                tx += flingVx * dt;
+                ty += flingVy * dt;
+                clampPan();
+                float decay = (float) Math.pow(0.92,
+                        dt * 60f);
+                flingVx *= decay;
+                flingVy *= decay;
+                invalidate();
+                if (Math.abs(flingVx) > 30
+                        || Math.abs(flingVy) > 30) {
+                    postOnAnimation(this);
+                } else {
+                    flingActive = false;
+                }
+            }
+        };
+        private long growStartMs;
+        private boolean growActive;
+        private final Runnable growTask = new Runnable() {
+            @Override public void run() {
+                if (!growActive) return;
+                float t = Math.min(1f, (System
+                        .currentTimeMillis() - growStartMs)
+                        / 240f);
+                animT = 1f - (1f - t) * (1f - t);
+                invalidate();
+                if (t < 1f) postOnAnimation(this);
+                else growActive = false;
+            }
+        };
+        private void cancelFling() {
+            flingActive = false;
+            removeCallbacks(flingTask);
+        }
         private final List<Float> colX = new ArrayList<>();
 
         MindMapView(Context c, Node root, OnNodeTap onTap) {
@@ -636,6 +1108,14 @@ public class OutlineActivity extends Activity {
             this.root = root;
             this.onTap = onTap;
             density = c.getResources().getDisplayMetrics().density;
+            textPaint.setTextSize(dp(13));
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            // Fixed draw size from birth: drawOne's lineTextW
+            // fallback measures with subPaint before any
+            // setSubPaint call on that node.
+            subPaint.setTextSize(dp(10.5f));
+            plusW = textPaint.measureText("+");
+            minusW = textPaint.measureText("−");
             setBackgroundColor(Ui.BG);
             setContentDescription("代码大纲思维导图，拖动平移，双指缩放，点节点跳转");
             stroke.setStyle(Paint.Style.STROKE);
@@ -660,6 +1140,20 @@ public class OutlineActivity extends Activity {
                             zoomTo(scale < 1.15f ? 1.6f : 1f, e.getX(), e.getY());
                             return true;
                         }
+                        // Landscape22: taps were handled on
+                        // ACTION_UP by hand, so the second
+                        // tap of a double-tap zoom ALSO fired
+                        // the node tap (preview opened /
+                        // branch folded while zooming).
+                        // Confirmed single tap waits out the
+                        // double-tap window instead.
+                        @Override public boolean
+                                onSingleTapConfirmed(
+                                        MotionEvent e) {
+                            performClick();
+                            handleTap(e.getX(), e.getY());
+                            return true;
+                        }
                     });
             scaler = new ScaleGestureDetector(c,
                     new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -679,12 +1173,19 @@ public class OutlineActivity extends Activity {
             if (getWidth() == 0 || contentW == 0) return;
             float cw = dp(contentW) * scale;
             float ch = dp(Math.max(contentH, 1)) * scale;
-            float margin = dp(80);
+            // Margin shrinks with tiny split panes
+            // (landscape14): a fixed 80dp exceeded a third
+            // of a 200dp-tall pane and inverted the clamp.
+            float margin = Math.min(dp(80),
+                    Math.min(getWidth(), getHeight()) / 3f);
             tx = Math.max(margin - cw, Math.min(getWidth() - margin, tx));
             ty = Math.max(margin - ch, Math.min(getHeight() - margin, ty));
         }
 
         void relayout(boolean animate) {
+            laidOut = true;
+            drawnValid = false;
+            drawnSubSize = false;
             measure(root);
             // Dynamic columns: each depth starts after the widest
             // node of the previous depth + gap. Fixed 165dp columns
@@ -701,16 +1202,11 @@ public class OutlineActivity extends Activity {
             if (animate) {
                 animT = 0f;
                 animate().cancel();
-                final long start = System.currentTimeMillis();
-                post(new Runnable() {
-                    @Override public void run() {
-                        float t = Math.min(1f,
-                                (System.currentTimeMillis() - start) / 240f);
-                        animT = 1f - (1f - t) * (1f - t);
-                        invalidate();
-                        if (t < 1f) post(this);
-                    }
-                });
+                growStartMs = System.currentTimeMillis();
+                if (!growActive) {
+                    growActive = true;
+                    postOnAnimation(growTask);
+                }
             }
             invalidate();
         }
@@ -744,16 +1240,18 @@ public class OutlineActivity extends Activity {
         }
 
         private void measure(Node n) {
-            boolean rootNode = "root".equals(n.kind);
-            boolean category = "category".equals(n.kind);
+            boolean rootNode = n.rootNode;
+            boolean category = n.category;
             textPaint.setTextSize(dp(rootNode ? 16 : category ? 14 : 13.5f));
-            textPaint.setTypeface(rootNode || category || "class".equals(n.kind)
+            textPaint.setTypeface(rootNode || category || n.classNode
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             subPaint.setTextSize(dp(10.5f));
             float knobW = (!n.children.isEmpty() && !rootNode) ? 30 : 0;
-            float lineW = n.line > 0
-                    ? subPaint.measureText("第 " + n.line + " 行") / density + 10
-                    : 0;
+            // Cache the px width for drawOne (288); subPaint
+            // is at the exact draw size here.
+            n.lineTextW = n.line > 0
+                    ? subPaint.measureText(n.lineText()) : 0;
+            float lineW = n.line > 0 ? n.lineTextW / density + 10 : 0;
             float maxText = 272;
             n.labelLines.clear();
             n.labelLines.addAll(wrap(n.label, textPaint, maxText));
@@ -799,7 +1297,12 @@ public class OutlineActivity extends Activity {
             float all = Math.min(sx, sy);
             if (all >= 0.55f) {
                 scale = Math.min(1.15f, all);
-                tx = dp(20);
+                // Centre a small map on a wide canvas
+                // (landscape14): scale caps at 1.15, so a
+                // 600dp map sat against the left edge of a
+                // 1280dp tablet with the right half empty.
+                tx = Math.max(dp(20),
+                        (getWidth() - dp(contentW) * scale) / 2);
                 ty = Math.max(dp(16), (getHeight() - dp(contentH) * scale) / 2);
             } else {
                 // Long map: start readable, centred on the root,
@@ -818,7 +1321,8 @@ public class OutlineActivity extends Activity {
             float sx = (getWidth() - dp(32)) / dp(contentW);
             float sy = (getHeight() - dp(32)) / dp(Math.max(contentH, 1));
             scale = Math.max(0.18f, Math.min(1.15f, Math.min(sx, sy)));
-            tx = dp(20);
+            tx = Math.max(dp(20),
+                    (getWidth() - dp(contentW) * scale) / 2);
             ty = Math.max(dp(16), (getHeight() - dp(contentH) * scale) / 2);
             fitted = true;
             invalidate();
@@ -834,28 +1338,60 @@ public class OutlineActivity extends Activity {
         }
 
         private void fling(float vx, float vy) {
-            final float[] v = {vx, vy};
-            post(new Runnable() {
-                @Override public void run() {
-                    tx += v[0] / 60f; ty += v[1] / 60f;
-                    clampPan();
-                    v[0] *= 0.92f; v[1] *= 0.92f;
-                    invalidate();
-                    if (Math.abs(v[0]) > 30 || Math.abs(v[1]) > 30) post(this);
-                }
-            });
+            // Velocity is px/sec (GestureDetector); the old
+            // post loop divided by 60 per post regardless of
+            // how many posts ran per frame.
+            flingVx = vx;
+            flingVy = vy;
+            flingLastNs = System.nanoTime();
+            if (!flingActive) {
+                flingActive = true;
+                postOnAnimation(flingTask);
+            }
         }
 
+        // Landscape22: node boxes are 38dp tall and the
+        // fit scale is 0.62 (0.18 for 适配 on a long map),
+        // so the real tap target was ~24dp -- ~7dp at
+        // fit-all. Expand each node's hit rect to a 44dp
+        // screen target and, where expanded rects
+        // overlap, take the node whose centre is nearest
+        // (normalised by its expanded half-size).
         private Node hit(Node n, float mx, float my) {
-            float left = dp(n.x), top = dp(n.y - n.h / 2);
-            if (mx >= left && mx <= left + dp(n.w)
-                    && my >= top && my <= top + dp(n.h)) return n;
-            if (!n.collapsed)
-                for (Node c : n.children) {
-                    Node hit = hit(c, mx, my);
-                    if (hit != null) return hit;
+            Node[] bestL22 = new Node[1];
+            float[] bestScoreL22 = {Float.MAX_VALUE};
+            hitScanL22(n, mx, my, bestL22, bestScoreL22);
+            return bestL22[0];
+        }
+
+        private void hitScanL22(Node n, float mx, float my,
+                Node[] bestL22, float[] bestScoreL22) {
+            float wPxL22 = dp(n.w), hPxL22 = dp(n.h);
+            float padXL22 = Math.max(0f,
+                    (dp(44) / scale - wPxL22) / 2f);
+            float padYL22 = Math.max(0f,
+                    (dp(44) / scale - hPxL22) / 2f);
+            float leftL22 = dp(n.x) - padXL22;
+            float topL22 = dp(n.y - n.h / 2) - padYL22;
+            if (mx >= leftL22
+                    && mx <= leftL22 + wPxL22 + padXL22 * 2f
+                    && my >= topL22
+                    && my <= topL22 + hPxL22 + padYL22 * 2f) {
+                float dxL22 = (mx - dp(n.x + n.w / 2f))
+                        / (wPxL22 / 2f + padXL22);
+                float dyL22 = (my - dp(n.y))
+                        / (hPxL22 / 2f + padYL22);
+                float scoreL22 = dxL22 * dxL22
+                        + dyL22 * dyL22;
+                if (scoreL22 < bestScoreL22[0]) {
+                    bestScoreL22[0] = scoreL22;
+                    bestL22[0] = n;
                 }
-            return null;
+            }
+            if (!n.collapsed)
+                for (Node c : n.children)
+                    hitScanL22(c, mx, my, bestL22,
+                            bestScoreL22);
         }
 
         private void handleTap(float sx, float sy) {
@@ -863,8 +1399,17 @@ public class OutlineActivity extends Activity {
             Node n = hit(root, mx, my);
             if (n == null) return;
             float knobX = dp(n.x + n.w) - dp(15);
-            if (!n.children.isEmpty() && mx >= knobX - dp(12)
-                    && !"root".equals(n.kind)) {
+            // Landscape22: the fold knob is an 18dp circle
+            // whose hit zone was 27 content-dp wide --
+            // ~17 screen-dp at the 0.62 fit scale. Widen
+            // toward a 44dp screen target, capped at the
+            // 30dp knob reserve so it cannot swallow the
+            // whole node body on narrow nodes.
+            float knobHalfL22 = Math.min(dp(30),
+                    Math.max(dp(12), dp(22) / scale));
+            if (!n.children.isEmpty()
+                    && mx >= knobX - knobHalfL22
+                    && !n.rootNode) {
                 n.collapsed = !n.collapsed;
                 relayout(true);
                 return;
@@ -876,46 +1421,97 @@ public class OutlineActivity extends Activity {
             }
         }
 
-        private float downX, downY;
-        private long downAt;
         @Override public boolean performClick() { return super.performClick(); }
         @Override public boolean onTouchEvent(MotionEvent e) {
             scaler.onTouchEvent(e);
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                downX = e.getX(); downY = e.getY();
-                downAt = e.getEventTime();
+                cancelFling();
             }
             if (!scaler.isInProgress()) gestures.onTouchEvent(e);
-            if (e.getActionMasked() == MotionEvent.ACTION_UP
-                    && e.getEventTime() - downAt < 350
-                    && Math.hypot(e.getX() - downX, e.getY() - downY) < dp(12)) {
-                performClick();
-                handleTap(e.getX(), e.getY());
-            }
+            // Node taps arrive via onSingleTapConfirmed
+            // (landscape22, see the gesture listener).
             return true;
         }
 
         @Override protected void onDetachedFromWindow() {
             animate().cancel();
+            cancelFling();
+            growActive = false;
+            removeCallbacks(growTask);
             animT = 1f;
             super.onDetachedFromWindow();
         }
 
         @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
             super.onSizeChanged(w, h, ow, oh);
-            relayout(false);
+            // Node measure/place does not depend on the view
+            // size (292 hot-path): split-screen drags and
+            // keyboard resizes fired this per frame and
+            // re-wrapped every node's text each time. Collapse
+            // toggles and filter changes call relayout()
+            // themselves; a size change only re-clamps pan.
+            if (!laidOut) relayout(false);
             if (!fitted) fit(false);
+            else if (ow > 0 && oh > 0
+                    && (w > h) != (ow > oh)) {
+                // Landscape20: rotation / split drag across
+                // square kept the old orientation's scale
+                // and pan, stranding the root off-fold in
+                // the shorter window; re-fit on aspect flip
+                // only, so plain drags keep the user's pan.
+                fit(false);
+            } else {
+                clampPan();
+                invalidate();
+            }
+        }
+
+        private void setTextPaint(float sizePx, boolean bold,
+                int color) {
+            boolean metrics302 = !drawnValid
+                    || sizePx != drawnTextSize || bold != drawnBold;
+            if (!drawnValid || sizePx != drawnTextSize) {
+                textPaint.setTextSize(sizePx);
+                drawnTextSize = sizePx;
+            }
+            if (!drawnValid || bold != drawnBold) {
+                textPaint.setTypeface(bold
+                        ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                drawnBold = bold;
+            }
+            if (metrics302) {
+                drawnAscent302 = textPaint.ascent();
+                drawnDescent302 = textPaint.descent();
+            }
+            if (!drawnValid || color != drawnTextColor) {
+                textPaint.setColor(color);
+                drawnTextColor = color;
+            }
+            drawnValid = true;
+        }
+
+        private void setSubPaint(int color) {
+            if (!drawnSubSize) {
+                subPaint.setTextSize(dp(10.5f));
+                drawnSubSize = true;
+                drawnSubColor = color;
+                subPaint.setColor(color);
+            } else if (color != drawnSubColor) {
+                subPaint.setColor(color);
+                drawnSubColor = color;
+            }
         }
 
         private int accent(Node n) {
-            switch (n.kind) {
-                case "class": return Ui.BLUE_DARK;
-                case "import": return Ui.GREEN;
-                case "var": return Ui.YELLOW;
-                case "entry": return Ui.RED;
-                case "todo": return Ui.RED;
-                case "call": return Ui.BLUE;
-                case "category": return Ui.MUTED;
+            // Slot precomputed on the node (288); palette
+            // fields still read live per draw.
+            switch (n.accentSlot) {
+                case 0: return Ui.BLUE_DARK;
+                case 1: return Ui.GREEN;
+                case 2: return Ui.YELLOW;
+                case 3: return Ui.RED;
+                case 4: return Ui.BLUE;
+                case 5: return Ui.MUTED;
                 default: return Ui.TEXT;
             }
         }
@@ -925,37 +1521,109 @@ public class OutlineActivity extends Activity {
             canvas.save();
             canvas.translate(tx, ty);
             canvas.scale(scale, scale);
-            // Visible window in content coords for culling long maps.
-            float vx0 = -tx / scale, vy0 = -ty / scale;
-            float vx1 = vx0 + getWidth() / scale;
-            float vy1 = vy0 + getHeight() / scale;
+            // Visible window in content coords for culling
+            // long maps, converted to dp once (293 hot-path):
+            // visible() used to dp()-multiply every node's
+            // x/y/w/h on every pan/zoom frame.
+            float vx0 = -tx / scale / density;
+            float vy0 = -ty / scale / density;
+            float vx1 = vx0 + getWidth() / scale / density;
+            float vy1 = vy0 + getHeight() / scale / density;
             drawCurves(canvas, root, vx0, vy0, vx1, vy1);
             drawNode(canvas, root, vx0, vy0, vx1, vy1);
             canvas.restore();
         }
 
+        // Bounds are in dp (see onDraw); cull margin is 80dp.
         private boolean visible(Node n, float vx0, float vy0,
                 float vx1, float vy1) {
-            return dp(n.x + n.w) >= vx0 - dp(80) && dp(n.x) <= vx1 + dp(80)
-                    && dp(n.y + n.h / 2) >= vy0 - dp(80)
-                    && dp(n.y - n.h / 2) <= vy1 + dp(80);
+            return n.x + n.w >= vx0 - 80f
+                    && n.x <= vx1 + 80f
+                    && n.y + n.h / 2 >= vy0 - 80f
+                    && n.y - n.h / 2 <= vy1 + 80f;
+        }
+
+        // Curve paint state cache (293 hot-path): sibling
+        // curves share colour/alpha/width for long runs.
+        private int curveColor;
+        private int curveAlpha = -1;
+        private float curveWidth = -1f;
+        // Fill/stroke paint-state cache (304 hot-path
+        // batch 7): drawOne re-set fill colour up to 3x
+        // and stroke colour/alpha/width up to 2x per
+        // visible node per pan/zoom frame (native Paint
+        // setters), the same churn curve/text caches
+        // already removed. Desired values are compared
+        // live each call, so a palette change still
+        // lands; fill alpha is never set separately, so
+        // colour alone keys it (setColor resets alpha).
+        private boolean fillValid304;
+        private int fillColor304;
+        private boolean strokeValid304;
+        private int strokeColor304;
+        private int strokeAlpha304;
+        private float strokeWidth304;
+
+        private void setFill304(int color) {
+            if (!fillValid304 || color != fillColor304) {
+                fillValid304 = true;
+                fillColor304 = color;
+                fill.setColor(color);
+            }
+        }
+
+        private void setStroke304(int color, int alpha,
+                float width) {
+            if (!strokeValid304 || color != strokeColor304) {
+                strokeColor304 = color;
+                stroke.setColor(color);
+                // setColor resets alpha; force re-apply.
+                strokeAlpha304 = -1;
+            }
+            if (!strokeValid304 || alpha != strokeAlpha304) {
+                strokeAlpha304 = alpha;
+                stroke.setAlpha(alpha);
+            }
+            if (!strokeValid304 || width != strokeWidth304) {
+                strokeWidth304 = width;
+                stroke.setStrokeWidth(width);
+            }
+            strokeValid304 = true;
         }
 
         private void drawCurves(Canvas canvas, Node n,
                 float vx0, float vy0, float vx1, float vy1) {
             if (n.collapsed) return;
+            // Parent visibility/anchor hoisted (293): both
+            // were recomputed for every child, every frame.
+            boolean parentVisible = visible(n, vx0, vy0, vx1, vy1);
+            float x1 = dp(n.x + n.w), y1 = dp(n.y);
             for (Node c : n.children) {
-                if (visible(n, vx0, vy0, vx1, vy1)
+                if (parentVisible
                         || visible(c, vx0, vy0, vx1, vy1)) {
-                    float x1 = dp(n.x + n.w), y1 = dp(n.y);
                     float x2 = dp(c.x), y2 = dp(c.y);
                     float bend = Math.max(dp(30), (x2 - x1) * 0.55f);
                     curvePath.reset();
                     curvePath.moveTo(x1, y1);
                     curvePath.cubicTo(x1 + bend, y1, x2 - bend, y2, x2, y2);
-                    curve.setColor(accent(c));
-                    curve.setAlpha("category".equals(c.kind) ? 170 : 220);
-                    curve.setStrokeWidth(dp("category".equals(c.kind) ? 2f : 2.4f));
+                    int color = accent(c);
+                    if (curveAlpha < 0 || color != curveColor) {
+                        curveColor = color;
+                        curve.setColor(color);
+                        // setColor resets alpha to the colour's
+                        // own; force the alpha re-apply below.
+                        curveAlpha = -1;
+                    }
+                    int alpha = c.category ? 170 : 220;
+                    if (alpha != curveAlpha) {
+                        curveAlpha = alpha;
+                        curve.setAlpha(alpha);
+                    }
+                    float width = dp(c.category ? 2f : 2.4f);
+                    if (width != curveWidth) {
+                        curveWidth = width;
+                        curve.setStrokeWidth(width);
+                    }
                     canvas.drawPath(curvePath, curve);
                 }
                 drawCurves(canvas, c, vx0, vy0, vx1, vy1);
@@ -964,7 +1632,7 @@ public class OutlineActivity extends Activity {
 
         private void drawNode(Canvas canvas, Node n,
                 float vx0, float vy0, float vx1, float vy1) {
-            if (!("root".equals(n.kind) && n.children.isEmpty())
+            if (!(n.rootNode && n.children.isEmpty())
                     && visible(n, vx0, vy0, vx1, vy1)) {
                 drawOne(canvas, n);
             }
@@ -975,24 +1643,32 @@ public class OutlineActivity extends Activity {
         private void drawOne(Canvas canvas, Node n) {
             float left = dp(n.x), top = dp(n.y - n.h / 2);
             float right = left + dp(n.w), bottom = top + dp(n.h);
-            float grow = 0.96f + 0.04f * animT;
-            canvas.save();
-            canvas.scale(grow, grow, (left + right) / 2, (top + bottom) / 2);
-            RectF rect = new RectF(left, top, right, bottom);
-            float radius = dp("root".equals(n.kind) ? 14 : 11);
-            boolean rootNode = "root".equals(n.kind);
-            boolean category = "category".equals(n.kind);
-            fill.setColor(rootNode ? Ui.TEXT : category ? Ui.TRACK : Ui.CARD);
+            // Settled animation (animT == 1, grow == 1):
+            // save/scale/restore per node per pan frame was
+            // pure matrix churn (293 hot-path).
+            boolean growing = animT < 1f;
+            if (growing) {
+                float grow = 0.96f + 0.04f * animT;
+                canvas.save();
+                canvas.scale(grow, grow,
+                        (left + right) / 2, (top + bottom) / 2);
+            }
+            android.graphics.RectF rect = nodeRect;
+            rect.set(left, top, right, bottom);
+            boolean rootNode = n.rootNode;
+            boolean category = n.category;
+            float radius = dp(rootNode ? 14 : 11);
+            setFill304(rootNode ? Ui.TEXT : category ? Ui.TRACK : Ui.CARD);
             canvas.drawRoundRect(rect, radius, radius, fill);
             if (!rootNode) {
-                stroke.setColor(category ? Ui.BORDER : accent(n));
-                stroke.setAlpha(category ? 255 : 110);
-                stroke.setStrokeWidth(dp(1));
+                setStroke304(category ? Ui.BORDER : accent(n),
+                        category ? 255 : 110, dp(1));
                 canvas.drawRoundRect(rect, radius, radius, stroke);
             }
             if (!rootNode && !category) {
-                fill.setColor(accent(n));
-                RectF bar = new RectF(left, top + dp(8),
+                setFill304(accent(n));
+                android.graphics.RectF bar = barRect;
+                bar.set(left, top + dp(8),
                         left + dp(3.5f), bottom - dp(8));
                 canvas.drawRoundRect(bar, dp(2), dp(2), fill);
             }
@@ -1000,30 +1676,26 @@ public class OutlineActivity extends Activity {
             // The old fixed 44dp reserve let long labels run under
             // the line number (Yue screenshot).
             boolean hasKnob = !n.children.isEmpty() && !rootNode;
-            subPaint.setTextSize(dp(10.5f));
-            String lineText = n.line > 0 ? "第 " + n.line + " 行" : "";
-            float lineW = lineText.isEmpty() ? 0
-                    : subPaint.measureText(lineText) + dp(10);
-            float knobReserve = dp(12) + (hasKnob ? dp(30) : 0);
+            String lineText = n.lineText();
+            float lineTextW = n.lineTextW > 0 ? n.lineTextW
+                    : lineText.isEmpty() ? 0
+                    : subPaint.measureText(lineText);
             float textX = left + dp(rootNode || category ? 14 : 12);
-            float maxLabelW = Math.max(dp(30),
-                    dp(n.w) - (textX - left) - knobReserve
-                            - (n.sub.isEmpty() ? lineW : 0));
-            float maxSubW = Math.max(dp(30),
-                    dp(n.w) - (textX - left) - knobReserve - lineW);
-            textPaint.setTextSize(dp(rootNode ? 16 : category ? 14 : 13.5f));
-            textPaint.setTypeface(rootNode || category || "class".equals(n.kind)
-                    ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            textPaint.setColor(rootNode
-                    ? (Ui.dark ? 0xFF171815 : 0xFFF7F7F5) : Ui.TEXT);
+            // (Dead maxLabelW/maxSubW/lineW/knobReserve locals
+            // removed, 287: computed per node per frame,
+            // never read.)
+            setTextPaint(dp(rootNode ? 16 : category ? 14 : 13.5f),
+                    rootNode || category || n.classNode,
+                    rootNode ? (Ui.dark ? 0xFF171815 : 0xFFF7F7F5)
+                            : Ui.TEXT);
             float cursorY = top + dp(14)
-                    - (textPaint.ascent() + textPaint.descent()) / 2;
+                    - (drawnAscent302 + drawnDescent302) / 2;
             for (String line : n.labelLines) {
                 canvas.drawText(line, textX, cursorY, textPaint);
                 cursorY += dp(19);
             }
             if (!n.subLines.isEmpty()) {
-                subPaint.setColor(Ui.MUTED);
+                setSubPaint(Ui.MUTED);
                 cursorY += dp(1);
                 for (String line : n.subLines) {
                     canvas.drawText(line, textX, cursorY, subPaint);
@@ -1031,29 +1703,26 @@ public class OutlineActivity extends Activity {
                 }
             }
             if (!lineText.isEmpty()) {
-                subPaint.setColor(Ui.FAINT);
-                float sw = subPaint.measureText(lineText);
+                setSubPaint(Ui.FAINT);
+                float sw = lineTextW;
                 float subBase = bottom - dp(8);
                 float lineRight = right - dp(12) - (hasKnob ? dp(30) : 0);
                 canvas.drawText(lineText, lineRight - sw, subBase, subPaint);
             }
             if (hasKnob) {
                 float cx = right - dp(15), cy = dp(n.y);
-                fill.setColor(Ui.TRACK);
+                setFill304(Ui.TRACK);
                 canvas.drawCircle(cx, cy, dp(9), fill);
-                stroke.setColor(Ui.BORDER);
-                stroke.setAlpha(255);
-                stroke.setStrokeWidth(dp(1));
+                setStroke304(Ui.BORDER, 255, dp(1));
                 canvas.drawCircle(cx, cy, dp(9), stroke);
-                textPaint.setTextSize(dp(13));
-                textPaint.setTypeface(Typeface.DEFAULT_BOLD);
-                textPaint.setColor(Ui.MUTED);
+                setTextPaint(dp(13), true, Ui.MUTED);
                 String sign = n.collapsed ? "+" : "−";
-                float sw = textPaint.measureText(sign);
-                float sb = cy - (textPaint.descent() + textPaint.ascent()) / 2;
+                float sw = n.collapsed ? plusW : minusW;
+                float sb = cy
+                        - (drawnDescent302 + drawnAscent302) / 2;
                 canvas.drawText(sign, cx - sw / 2, sb, textPaint);
             }
-            canvas.restore();
+            if (growing) canvas.restore();
         }
 
         private String ellipsize(String s, Paint p, float maxW) {
