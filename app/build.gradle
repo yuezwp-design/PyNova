@@ -11,8 +11,8 @@ android {
         applicationId "com.yuez.yupy"
         minSdk 24
         targetSdk 34
-        versionCode 233
-        versionName "2.0.3"
+        versionCode 328
+        versionName "2.0.4"
     }
     flavorDimensions "edition"
     productFlavors {
@@ -55,6 +55,12 @@ android {
     }
 }
 
+dependencies {
+    // ddddocr bridge: official ONNX Runtime Android AAR;
+    // Python side is the onnxruntime shim in src/main/python.
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.23.2"
+}
+
 chaquopy {
     defaultConfig {
         version = "3.12"
@@ -63,21 +69,45 @@ chaquopy {
     productFlavors {
         client {
             pip {
-                install "requests"
-                install "tqdm"
-                install "colorama"
-                install "pyflakes"
+                // All 35 embedded distributions pinned (direct +
+                // transitive) to the versions in PipCore
+                // BUILTIN_VERSIONS: unpinned resolves drifted,
+                // and pip's >= checks need the real version.
+                install "requests==2.34.2"
+                install "urllib3==2.8.1"
+                install "certifi==2026.11.20"
+                install "charset-normalizer==3.5.3"
+                install "idna==3.22"
+                install "tqdm==4.70.2"
+                install "colorama==0.4.6"
+                install "pyflakes==4.1.0"
                 install "black==24.10.0"
+                install "platformdirs==4.16.0"
+                install "pathspec==1.1.1"
+                install "mypy-extensions==1.2.0"
                 install "jedi==0.19.2"
+                install "parso==0.8.8"
                 install "dulwich==0.22.8"
-                install "numpy"
-                install "pillow"
+                install "numpy==1.26.2"
+                install "pillow==11.0.0"
                 install "pyparsing==3.1.2"
                 install "matplotlib==3.8.2"
+                install "contourpy==1.0.7"
+                install "cycler==0.12.1"
+                install "fonttools==4.69.1"
+                install "kiwisolver==1.4.5"
+                install "packaging==26.4"
+                install "python-dateutil==4.0.0"
+                install "tzdata==2026.6"
                 install "flask==3.1.2"
                 install "markupsafe==3.0.3"
-                install "six"
-                install "pytz"
+                install "jinja2==3.1.6"
+                install "werkzeug==3.1.9"
+                install "itsdangerous==2.2.0"
+                install "blinker==1.9.0"
+                install "click==8.5.1"
+                install "six==1.17.0"
+                install "pytz==2026.6"
             }
         }
         client32 {
@@ -87,21 +117,45 @@ chaquopy {
             version = "3.11"
             buildPython("python3.11")
             pip {
-                install "requests"
-                install "tqdm"
-                install "colorama"
-                install "pyflakes"
+                // All 35 embedded distributions pinned (direct +
+                // transitive) to the versions in PipCore
+                // BUILTIN_VERSIONS: unpinned resolves drifted,
+                // and pip's >= checks need the real version.
+                install "requests==2.34.2"
+                install "urllib3==2.8.1"
+                install "certifi==2026.11.20"
+                install "charset-normalizer==3.5.3"
+                install "idna==3.22"
+                install "tqdm==4.70.2"
+                install "colorama==0.4.6"
+                install "pyflakes==4.1.0"
                 install "black==24.10.0"
+                install "platformdirs==4.16.0"
+                install "pathspec==1.1.1"
+                install "mypy-extensions==1.2.0"
                 install "jedi==0.19.2"
+                install "parso==0.8.8"
                 install "dulwich==0.22.8"
-                install "numpy"
-                install "pillow"
+                install "numpy==1.26.2"
+                install "pillow==11.0.0"
                 install "pyparsing==3.1.2"
                 install "matplotlib==3.6.0"
+                install "contourpy==1.0.5"
+                install "cycler==0.12.1"
+                install "fonttools==4.69.1"
+                install "kiwisolver==1.4.5"
+                install "packaging==26.4"
+                install "python-dateutil==4.0.0"
+                install "tzdata==2026.6"
                 install "flask==3.1.2"
                 install "markupsafe==3.0.3"
-                install "six"
-                install "pytz"
+                install "jinja2==3.1.6"
+                install "werkzeug==3.1.9"
+                install "itsdangerous==2.2.0"
+                install "blinker==1.9.0"
+                install "click==8.5.1"
+                install "six==1.17.0"
+                install "pytz==2026.6"
             }
         }
     }

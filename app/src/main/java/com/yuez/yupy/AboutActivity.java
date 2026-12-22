@@ -15,6 +15,12 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 public class AboutActivity extends Activity {
+    private boolean lastTwoColumn;
+    private boolean lastCompact297;
+    // Landscape22: column/compact flips recreate() the
+    // page (split drag across 720dp, rotation into
+    // compact height) and the scroll position was lost.
+    private ScrollView aboutScrollL22;
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -22,12 +28,19 @@ public class AboutActivity extends Activity {
         boolean privacy = "privacy".equals(getIntent().getStringExtra("focus"));
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
+        // Tablet/landscape: prose and the author buttons
+        // stretched the full width (286 landscape audit).
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 760, 880));
+        lastTwoColumn = Ui.twoColumn(this);
+        lastCompact297 = Ui.isCompactHeight(this);
         root.addView(Ui.topBar(this, privacy ? "隐私政策" : "关于 PyNova",
                         "版本 " + BuildConfig.VERSION_NAME + "（" + BuildConfig.VERSION_CODE + " · " + BuildConfig.EDITION + "）", true),
                 Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(Ui.divider(this));
 
         ScrollView scroll = new ScrollView(this);
+        aboutScrollL22 = scroll;
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         LinearLayout list = Ui.col(this);
@@ -36,7 +49,12 @@ public class AboutActivity extends Activity {
         root.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         list.addView(hero());
-        if (!privacy) list.addView(authorSection());
+        // Cap the author block at the 560dp its button pair
+        // already uses (landscape14): the avatar/name row
+        // stretched across the 880dp cap with the right
+        // half empty and misaligned with the buttons.
+        if (!privacy) list.addView(
+                Ui.capped(this, authorSection(), 560));
 
         View intro = section(R.drawable.ic_info, "这是什么",
                 "PyNova 是一个能在手机上写和运行 Python 的 App：带语法高亮和代码补全的编辑器、"
@@ -44,8 +62,8 @@ public class AboutActivity extends Activity {
                         + "你的代码在独立进程里运行，死循环也能用停止按钮停掉，不会拖死 App。");
         View support = section(R.drawable.ic_check, "支持范围",
                 ("armeabi-v7a".equals(BuildConfig.APP_ABI)
-                        ? "32 位兼容版（armeabi-v7a），Python 3.11；GitHub 原生库包为 64 位版，本版不可用，纯 Python 包可正常安装。已预置 27 个包（含依赖）："
-                        : "64 位版（arm64-v8a），Python 3.12，另有 32 位兼容版可选。已预置 27 个包（含依赖）：")
+                        ? "32 位兼容版（armeabi-v7a），Python 3.11；GitHub 原生库包为 64 位版，本版不可用，纯 Python 包可正常安装。已预置 36 个包（含依赖）："
+                        : "64 位版（arm64-v8a），Python 3.12，另有 32 位兼容版可选。已预置 36 个包（含依赖）：")
                         + "requests、tqdm、colorama、numpy、pillow、matplotlib、flask、markupsafe 等，"
                         + "完整清单在 Pip 页「内置库」里看；其他原生包需要打包时预置，"
                         + "不能运行时 pip 安装，纯 Python 包可用 Pip 从清华源/官方源安装。");
@@ -80,29 +98,63 @@ public class AboutActivity extends Activity {
                     "开源地址已复制");
             return true;
         });
+        // Tablet/landscape: prose sections pair into two columns
+        // instead of one long 760dp column with half the screen
+        // empty below the fold (vc290 landscape audit).
+        java.util.List<View> sections = new java.util.ArrayList<>();
         if (privacy) {
-            list.addView(privacySection);
-            list.addView(intro);
-            list.addView(support);
+            sections.add(privacySection);
+            sections.add(intro);
+            sections.add(support);
         } else {
-            list.addView(intro);
-            list.addView(support);
-            list.addView(privacySection);
+            sections.add(intro);
+            sections.add(support);
+            sections.add(privacySection);
         }
-        list.addView(openSource);
+        sections.add(openSource);
+        Ui.addRows(list, sections, Ui.twoColumn(this));
         if (!privacy) {
-            list.addView(updateSection());
+            // Landscape16: update row/status stretched the
+            // full 880dp cap while the author block above is
+            // centred at 560dp, so its button sat far right
+            // of every other action pair on tablet.
+            list.addView(Ui.capped(this, updateSection(), 560));
         }
 
         setContentView(root);
         Ui.safeBottom(root);
         Ui.enterChildren(list, 8);
+        if (savedInstanceState != null) {
+            int aboutYL22 = savedInstanceState
+                    .getInt("about_scroll_y_l22", 0);
+            if (aboutYL22 > 0) {
+                scroll.post(() ->
+                        scroll.scrollTo(0, aboutYL22));
+            }
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (aboutScrollL22 != null) {
+            outState.putInt("about_scroll_y_l22",
+                    aboutScrollL22.getScrollY());
+        }
     }
 
     private View hero() {
         LinearLayout hero = Ui.col(this);
         hero.setGravity(Gravity.CENTER_HORIZONTAL);
-        hero.setPadding(Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 8));
+        // Compact-height trim (297 landscape audit): the
+        // full hero ate ~150dp of a 360dp phone-landscape
+        // window before the first section.
+        boolean heroCompact297 = Ui.isCompactHeight(this);
+        int heroTile297 = heroCompact297 ? 44 : 64;
+        hero.setPadding(Ui.dp(this, 16),
+                Ui.dp(this, heroCompact297 ? 8 : 20),
+                Ui.dp(this, 16),
+                Ui.dp(this, heroCompact297 ? 4 : 8));
 
         // Formal white Yu lettermark, same as the desktop icon,
         // on a white rounded tile with a hairline border so it
@@ -114,8 +166,11 @@ public class AboutActivity extends Activity {
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int pad = Ui.dp(this, 6);
         iv.setPadding(pad, pad, pad, pad);
-        tile.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 64), Ui.dp(this, 64)));
-        hero.addView(tile, Ui.lp(Ui.dp(this, 64), Ui.dp(this, 64)));
+        tile.addView(iv, new FrameLayout.LayoutParams(
+                Ui.dp(this, heroTile297),
+                Ui.dp(this, heroTile297)));
+        hero.addView(tile, Ui.lp(Ui.dp(this, heroTile297),
+                Ui.dp(this, heroTile297)));
 
         TextView logo = Ui.text(this, "PyNova", 28, Ui.TEXT, true);
         SpannableString wordmark = new SpannableString("PyNova");
@@ -125,7 +180,7 @@ public class AboutActivity extends Activity {
         logo.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = Ui.dp(this, 12);
+        lp.topMargin = Ui.dp(this, heroCompact297 ? 6 : 12);
         hero.addView(logo, lp);
 
         TextView sub = Ui.text(this, "Python " + BuildConfig.PY_VERSION + " 解释器 · 代码编辑器", 13, Ui.MUTED, false);
@@ -184,6 +239,11 @@ public class AboutActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         rp.topMargin = Ui.dp(this, 12);
         TextView group = Ui.text(this, "官方群聊", 14, Ui.BLUE_DARK, true);
+        // Landscape20: at large font in a narrow pane the
+        // pair wrapped to uneven heights; one line each.
+        group.setSingleLine(true);
+        group.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        group.setContentDescription("官方群聊");
         group.setClickable(true);
         Ui.addRipple(group, 0);
         group.setGravity(Gravity.CENTER);
@@ -192,13 +252,19 @@ public class AboutActivity extends Activity {
         row.addView(group, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         row.addView(Ui.spacer(this, 8, 1));
         TextView copy = Ui.text(this, "复制群号", 14, Ui.MUTED, true);
+        copy.setSingleLine(true);
+        copy.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        copy.setContentDescription("复制群号");
         copy.setClickable(true);
         Ui.addRipple(copy, 0);
         copy.setGravity(Gravity.CENTER);
         copy.setMinHeight(Ui.dp(this, 44));
         copy.setOnClickListener(v -> copyText("565310763", "群号已复制"));
         row.addView(copy, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        box.addView(row, rp);
+        // Tablet: 官方群聊/复制群号 each stretched to ~430dp
+        // inside the 880dp cap; centre the pair at 560dp
+        // like the other action pairs (vc294).
+        box.addView(Ui.capped(this, row, 560), rp);
         return box;
     }
 
@@ -255,12 +321,8 @@ public class AboutActivity extends Activity {
     }
 
     private void copyText(String text, String notice) {
-        android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-        if (cm != null) {
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("PyNova", text));
-        }
-        Ui.notice(this, notice);
+        Ui.notice(this, Ui.copyToClipboard(this, "PyNova", text)
+                ? notice : "复制失败，剪贴板不可用");
     }
 
     private View section(int iconRes, String title, String body) {
@@ -281,6 +343,9 @@ public class AboutActivity extends Activity {
         TextView titleView = Ui.text(this, title, 15, Ui.TEXT, true);
         titleView.setSingleLine(true);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Landscape22: ellipsised section title carried
+        // no full text anywhere.
+        titleView.setContentDescription(title);
         head.addView(titleView, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         box.addView(head);
         TextView b = Ui.text(this, body, 13, Ui.MUTED, false);
@@ -313,6 +378,11 @@ public class AboutActivity extends Activity {
                         + "，点「检查」从 GitHub 查看最新发布。",
                 13, Ui.MUTED, false);
         status.setLineSpacing(0, 1.45f);
+        // Landscape18: when a new version exists this text
+        // is the download tap target and was one ~20dp
+        // line; 44dp floor either way so it never jumps.
+        status.setMinHeight(Ui.dp(this, 44));
+        status.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams sp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -321,9 +391,13 @@ public class AboutActivity extends Activity {
         btn.setOnClickListener(v -> {
             btn.setText("检查中…");
             btn.setEnabled(false);
+            // Landscape22: disabled but full-strength, so
+            // it still looked tappable while checking.
+            btn.setAlpha(0.35f);
             UpdateCheck.check((latest, url, failed) -> runOnUiThread(() -> {
                 btn.setText("检查");
                 btn.setEnabled(true);
+                btn.setAlpha(1f);
                 String text;
                 if (failed) {
                     text = "检查失败：网络不通或 GitHub 暂时不可用，稍后再试。";
@@ -340,57 +414,37 @@ public class AboutActivity extends Activity {
                     status.setClickable(true);
                     Ui.addRipple(status, 0);
                     status.setOnClickListener(x -> UpdateCheck.open(this, url));
+                } else {
+                    status.setClickable(false);
+                    status.setOnClickListener(null);
+                    status.setBackground(null);
                 }
             }));
         });
         return box;
     }
 
-    /** Prebuilt native pack list (GitHub packs-v1), flat rows. */
-    private View packSection() {
-        LinearLayout box = Ui.col(this);
-        box.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-        box.addView(Ui.divider(this));
-        box.addView(Ui.text(this,
-                "预制库包（" + PipCore.GITHUB_PACKS.length + " 个）",
-                15, Ui.TEXT, true));
-        TextView note = Ui.text(this,
-                "原生库按需从 GitHub 下载安装（Pip → 方案），带 sha256 校验。",
-                13, Ui.MUTED, false);
-        note.setLineSpacing(0, 1.45f);
-        LinearLayout.LayoutParams np = Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        np.topMargin = Ui.dp(this, 8);
-        box.addView(note, np);
-        PipCore core = new PipCore(this);
-        for (String[] pack : PipCore.GITHUB_PACKS) {
-            LinearLayout row = Ui.row(this);
-            row.setMinimumHeight(Ui.dp(this, 44));
-            TextView name = Ui.text(this, pack[1], 13, Ui.TEXT, false);
-            name.setSingleLine(true);
-            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            row.addView(name, Ui.lp(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            long size = 0;
-            try { size = Long.parseLong(pack[3]); } catch (Exception ignored) {}
-            String sizeText = size >= 1024 * 1024
-                    ? String.format(java.util.Locale.US, "%.1f MB",
-                            size / 1048576.0)
-                    : Math.max(1, size / 1024) + " KB";
-            boolean installed = core.isPackInstalled(pack[0]);
-            TextView meta = Ui.text(this,
-                    sizeText + (installed ? " · 已安装" : ""),
-                    12, installed ? Ui.GREEN : Ui.FAINT, false);
-            row.addView(meta);
-            box.addView(row);
-        }
-        return box;
-    }
 
     @Override
     protected void onResume() {
         super.onResume();
         Ui.recreateIfThemeStale(this);
+    }
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Section pairing is baked at build; this page has no
+        // input state, so rebuild only when the column count
+        // actually flips (rotation / split-screen drag end).
+        boolean two = Ui.twoColumn(this);
+        boolean compactNow297 = Ui.isCompactHeight(this);
+        if (two != lastTwoColumn
+                || compactNow297 != lastCompact297) {
+            lastTwoColumn = two;
+            lastCompact297 = compactNow297;
+            recreate();
+        }
     }
 }

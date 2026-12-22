@@ -10,6 +10,8 @@
     <application
         android:name=".YuPyApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -55,23 +57,23 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
-        <activity android:name=".DirectoryActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".ProjectsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".ConsoleActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".TerminalActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".PipActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".LearnActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".ExamplesActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".SettingsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".SnippetsActivity" android:theme="@style/Theme.YuPy.Sheet" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".AiActivity" android:exported="false" android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".AiSettingsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".SymbolBarActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".OutlineActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".ImportAnalysisActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".GuiActivity" android:exported="false" android:process=":run" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".HtmlPreviewActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".AboutActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".DirectoryActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ProjectsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ConsoleActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".TerminalActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".PipActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".LearnActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ExamplesActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".SettingsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".SnippetsActivity" android:theme="@style/Theme.YuPy.Sheet" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".AiActivity" android:exported="false" android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".AiSettingsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".SymbolBarActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".OutlineActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ImportAnalysisActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".GuiActivity" android:exported="false" android:process=":run" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".HtmlPreviewActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".AboutActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
         <service android:name=".AiGenerationService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".RunnerService" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" android:process=":run" />
     </application>

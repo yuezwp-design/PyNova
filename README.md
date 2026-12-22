@@ -8,7 +8,7 @@ PyNova puts a full CPython on your phone: write, run and debug code, install pac
 
 | | |
 |---|---|
-| 当前版本 Current version | **v2.0.3** |
+| 当前版本 Current version | **v2.0.4** |
 | 包名 Package | `com.yuez.yupy` |
 | 系统要求 Requires | Android 7.0+（minSdk 24） |
 | 64 位版 64-bit | arm64-v8a · Python 3.12 |
@@ -20,21 +20,18 @@ PyNova puts a full CPython on your phone: write, run and debug code, install pac
 ## 截图 Screenshots
 
 <p>
-<img src="docs/screenshots/editor-v203.svg" width="220" alt="编辑器 Editor">
-<img src="docs/screenshots/drawer-v203.svg" width="220" alt="抽屉导航 Drawer">
-<img src="docs/screenshots/outline-v203.svg" width="220" alt="代码大纲 Outline">
-<img src="docs/screenshots/snippets-v203.svg" width="220" alt="代码库 Snippets">
+<img src="docs/screenshots/editor-v204.svg" width="220" alt="编辑器 Editor">
+<img src="docs/screenshots/outline-v204.svg" width="220" alt="代码大纲 Outline">
+<img src="docs/screenshots/snippets-v204.svg" width="220" alt="代码库 Snippets">
 </p>
 <p>
-<img src="docs/screenshots/pip-v203.svg" width="220" alt="Pip 装包 Pip">
-<img src="docs/screenshots/ai-v203.svg" width="220" alt="AI 助手 AI assistant">
-<img src="docs/screenshots/files-v203.svg" width="220" alt="文件管理 Files">
-<img src="docs/screenshots/tools-v203.svg" width="220" alt="功能工具 Tools">
+<img src="docs/screenshots/pip-v204.svg" width="220" alt="Pip 装包 Pip">
+<img src="docs/screenshots/ai-v204.svg" width="220" alt="AI 助手 AI assistant">
+<img src="docs/screenshots/files-v204.svg" width="220" alt="文件管理 Files">
 </p>
 <p>
-<img src="docs/screenshots/appearance-v203.svg" width="220" alt="外观 Appearance">
-<img src="docs/screenshots/settings-v203.svg" width="220" alt="设置 Settings">
-<img src="docs/screenshots/menu-v203.svg" width="220" alt="编辑器菜单 Menu">
+<img src="docs/screenshots/appearance-v204.svg" width="220" alt="外观 Appearance">
+<img src="docs/screenshots/settings-v204.svg" width="220" alt="设置 Settings">
 </p>
 
 ## 功能 Features
@@ -69,17 +66,17 @@ PyNova puts a full CPython on your phone: write, run and debug code, install pac
 - Image thumbnails and video first-frame previews with async caching; classic archive icons
 
 ### 代码库 Snippets
-- 310 条内置片段与模板，按实用度排行，分类标签、收藏、最近使用
+- 311 条内置片段与模板，按实用度排行，分类标签、收藏、最近使用
 - 全局/标题/内容/项标四种搜索范围，记住上次分类与滚动位置；可新增、编辑、批量导入、导出分享
-- 310 built-in snippets and templates ranked by usefulness, with categories, favorites and recents
+- 311 built-in snippets and templates ranked by usefulness, with categories, favorites and recents
 - Four search scopes, remembered position, plus add/edit/batch-import/export of your own snippets
 
 ### Pip 装包 Packages
 - 纯 Python wheel 运行时安装到私有目录，清华源默认可切换；搜索、快速安装、清单复制与批量安装
-- 预置 requests、numpy、pillow、matplotlib、flask 等常用库（含依赖共 27 个）
-- 49 个可选原生库包（pandas、lxml、cryptography 等）从 GitHub Releases 按需下载，arm64 版可用
+- 预置 requests、numpy、pillow、matplotlib、flask 等常用库（含依赖共 36 个）
+- 327 个可选库包（scipy、scikit-learn、opencv、pandas、lxml、cryptography 等，含中文名、搜索与分类）从 GitHub Releases 按需下载，arm64 版可用
 - Runtime install of pure-Python wheels into a private directory, switchable mirrors, batch install
-- Common libraries preinstalled (27 with dependencies); 49 optional native packs downloadable on demand (arm64)
+- Common libraries preinstalled (36 with dependencies); 327 optional packs downloadable on demand with search and categories (arm64)
 
 ### AI 助手 AI assistant
 - OpenAI 兼容接口，供应商/模型/Key 只存本机（加密保存）；也支持 Anthropic 与 Responses 接口
@@ -94,10 +91,10 @@ PyNova puts a full CPython on your phone: write, run and debug code, install pac
 ### 外观与个性化 Appearance
 - 浅色/深色/跟随系统，9 套主题风格、自定义主题设计器、图标/卡片/窗口风格预设
 - 界面与代码字体可换（内置思源字体，可导入）；风格包导出、备份、分享、导入
-- 22 种界面语言；横屏版本与平板分栏适配
+- 23 种界面语言（含繁體中文）；横屏与平板全面适配，编辑器占比优先、双列布局
 - Light/dark/system themes, 9 style presets, custom theme designer, icon/card/window styles
 - Switchable UI and code fonts (bundled Source fonts, importable); style-pack export/import
-- 22 UI languages; landscape mode and tablet split layouts
+- 23 UI languages including Traditional Chinese; full landscape and tablet layouts
 
 ### 其他 More
 - 示例与学习内容开箱即跑；启动时后台检查新版本（有新版才提示，可关闭当天不再提醒）
@@ -108,10 +105,10 @@ PyNova puts a full CPython on your phone: write, run and debug code, install pac
 ## 已知限制 Known limitations
 
 - Tkinter / pygame / Kivy 真窗口在 Android 上没有可用轮子，PyNova 用原生画布 `pynova_gui` 与 HTML 布局预览替代，不假装支持。
-- scipy / scikit-learn / opencv / ddddocr 等暂无 Android 轮子，不能安装；原生库包仅 arm64 版可用，32 位版请用纯 Python 包。
+- tensorflow / pytorch 真训练、真 Tkinter 窗口暂不支持；ddddocr 为内置兼容桥接（old/beta 模型），tkinter 为兼容层子集。原生库包仅 arm64 版可用，32 位版请用纯 Python 包。
 - 32 位兼容版为 Python 3.11，没有 3.12 的 `type` 语句等新语法。
 - No Tkinter/pygame/Kivy windows on Android (no wheels); `pynova_gui` canvas and HTML preview are the alternative.
-- scipy/scikit-learn/opencv/ddddocr have no Android wheels; native packs are arm64-only.
+- No TensorFlow/PyTorch training or real Tkinter windows; ddddocr ships as a built-in bridge and tkinter as a compatibility subset. Native packs are arm64-only.
 - The 32-bit edition runs Python 3.11, without 3.12-only syntax such as `type` statements.
 
 ## 从源码构建 Build from source
