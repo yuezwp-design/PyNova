@@ -221,6 +221,17 @@ public final class Analyzer {
             Pattern.compile("_?[A-Z][A-Za-z0-9]*");
     private static final Pattern LOCAL_ASSIGN = Pattern.compile(
             "^(\\s+)(" + IDENT_SRC + ")\\s*(?::[^=]+)?=(?!=)");
+    // Hoisted (289 hot-path): stmtBindings runs per statement
+    // per analysis and compiled these four patterns on every
+    // call; the comprehension re-check compiled FOR_WORD per
+    // inline-bound identifier.
+    private static final Pattern TYPE_ALIAS = Pattern.compile(
+            "^\\s*type\\s+(" + IDENT_SRC + ")\\s*(?:\\[([^\\]]+)\\])?\\s*=(?!=)");
+    private static final Pattern FOR_WORD = Pattern.compile("\\bfor\\s+");
+    private static final Pattern AS_WORD = Pattern.compile("\\bas\\s+");
+    private static final Pattern AUG_ASSIGN = Pattern.compile(
+            "^\\s*(" + IDENT_SRC + ")\\s*(?:\\+|-|\\*\\*|\\*|//|/|%|@|&|\\||\\^|<<|>>)=",
+            Pattern.MULTILINE);
     private static final Pattern NUMBER_OK = Pattern.compile(
             "(\\d[\\d_]*)?(\\.\\d[\\d_]*)?([eE][+-]?\\d[\\d_]*)?[jJ]?"
                     + "|\\d[\\d_]*\\.([eE][+-]?\\d[\\d_]*)?[jJ]?");
@@ -245,6 +256,14 @@ public final class Analyzer {
         boolean header;     // compound statement header
         boolean expectsBlock;
         String headWord = "";
+        // Bind caches (289 hot-path): stmtBindings/paramBinds
+        // were recomputed 3-4x per statement per analysis
+        // (collectDefined, scope precollect, sequential pass,
+        // colon re-check). text/trimmed are set once when the
+        // statement is built, before any check runs, and no
+        // caller mutates the returned lists.
+        List<Bind> bindsCache;
+        List<Bind> paramBindsCache;
     }
 
     private static final class Frame {
@@ -311,7 +330,12 @@ public final class Analyzer {
 
     public static List<Issue> analyze(String source, int maxLineLength) {
         synchronized (Analyzer.class) {
-            if (source != null && source.equals(cachedSource)
+            // Identity first (301 hot-path4): the editor passes
+            // its shared snapshot object, so a cache hit on the
+            // same object used to still equals()-scan the whole
+            // file (up to the 1.5M analysis cap) before hitting.
+            if (source != null && (source == cachedSource
+                    || source.equals(cachedSource))
                     && maxLineLength == cachedMaxLen && cachedResult != null) {
                 return new ArrayList<>(cachedResult);
             }
@@ -336,7 +360,10 @@ public final class Analyzer {
         Ctx ctx = new Ctx();
         ctx.source = source == null ? "" : source;
         ctx.maxLineLength = maxLineLength <= 0 ? 100 : maxLineLength;
-        if (ctx.source.trim().isEmpty()) return ctx.out;
+        // Blank test in place (299 hot-path): trim() copied
+        // the whole source (any file ending in a newline)
+        // on every analysis run just to test emptiness.
+        if (isBlankLine(ctx.source)) return ctx.out;
         ctx.rawLines = ctx.source.split("\n", -1);
         ctx.stringCont = new boolean[ctx.rawLines.length];
         ctx.lineStarts = new int[ctx.rawLines.length];
@@ -346,7 +373,17 @@ public final class Analyzer {
             pos += ctx.rawLines[i].length() + 1;
         }
         String masked = mask(ctx);
-        ctx.maskedLines = masked.split("\n", -1);
+        // mask() preserves length and every newline position
+        // (literal chars are blanked one by one, '\n' never
+        // overwritten), so masked line bounds are exactly
+        // rawLines' bounds: slice by lineStarts instead of
+        // a second regex split over the whole file (299).
+        ctx.maskedLines = new String[ctx.rawLines.length];
+        for (int i = 0; i < ctx.rawLines.length; i++) {
+            int from = ctx.lineStarts[i];
+            ctx.maskedLines[i] = masked.substring(from,
+                    from + ctx.rawLines[i].length());
+        }
         checkIllegalChars(ctx, masked);
         checkBrackets(ctx, masked);
         buildStatements(ctx);
@@ -792,7 +829,7 @@ public final class Analyzer {
             }
             int lastNonEmpty = ctx.rawLines.length - 1;
             while (lastNonEmpty > 0
-                    && ctx.maskedLines[lastNonEmpty].trim().isEmpty()) lastNonEmpty--;
+                    && isBlankLine(ctx.maskedLines[lastNonEmpty])) lastNonEmpty--;
             for (int k = 0; k < Math.min(3, open.size()); k++) {
                 int[] spot = spots.get(k);
                 // Appending closers at EOF is only a safe fix when the
@@ -866,10 +903,26 @@ public final class Analyzer {
             this.depth = depth;
         }
 
+        // Keyword-kind memo (306 hot-path8): checkOneToken
+        // asks hardKw/plainName/operandEnd/operandStart for
+        // the same prev/cur token many times, and each ask
+        // hashed the name into HARD_KW again. text never
+        // changes after construction and name is set before
+        // the token is published, so compute once per token.
+        // 0 unknown, 1 hard keyword, 2 plain name.
+        private byte kwKindH8;
+
         boolean is(String t) { return text.equals(t); }
         boolean nl() { return text.equals("\n"); }
-        boolean hardKw() { return name && HARD_KW.contains(text); }
-        boolean plainName() { return name && !HARD_KW.contains(text); }
+        private byte kwKindH8() {
+            if (kwKindH8 == 0) {
+                kwKindH8 = HARD_KW.contains(text)
+                        ? (byte) 1 : (byte) 2;
+            }
+            return kwKindH8;
+        }
+        boolean hardKw() { return name && kwKindH8() == 1; }
+        boolean plainName() { return name && kwKindH8() == 2; }
         boolean operandEnd() {
             return plainName() || number || str || is("...") || is(")")
                     || is("]") || is("}") || is("True") || is("False")
@@ -881,6 +934,30 @@ public final class Analyzer {
         }
     }
 
+    // ASCII fast paths (306 hot-path8): tokenize/scanNumber
+    // called Character.isLetter/isDigit/isLetterOrDigit for
+    // every source char; those do Unicode table lookups.
+    // ASCII results are exact by range, non-ASCII still
+    // delegates to Character, so Unicode identifiers and
+    // digits tokenize identically.
+    private static boolean isLetterH8(char c) {
+        return c < 128
+                ? (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                : Character.isLetter(c);
+    }
+
+    private static boolean isDigitH8(char c) {
+        return c < 128 ? c >= '0' && c <= '9'
+                : Character.isDigit(c);
+    }
+
+    private static boolean isLetterOrDigitH8(char c) {
+        return c < 128
+                ? (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                : Character.isLetterOrDigit(c);
+    }
+
     private static List<Tok> tokenize(Ctx ctx, String masked) {
         List<Tok> out = new ArrayList<>();
         int n = masked.length();
@@ -888,10 +965,6 @@ public final class Analyzer {
         int line = 1;
         int lineStart = 0;
         int depth = 0;
-        String[] ops3 = {"**=", "//=", "<<=", ">>=", "..."};
-        String[] ops2 = {":=", "->", "==", "!=", "<=", ">=", "+=", "-=",
-                "*=", "/=", "%=", "@=", "&=", "|=", "^=", "**", "//",
-                "<<", ">>"};
         while (i < n) {
             char c = masked.charAt(i);
             if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
@@ -923,9 +996,9 @@ public final class Analyzer {
                 i++;
                 continue;
             }
-            if (Character.isLetter(c) || c == '_') {
+            if (isLetterH8(c) || c == '_') {
                 int j = i + 1;
-                while (j < n && (Character.isLetterOrDigit(masked.charAt(j))
+                while (j < n && (isLetterOrDigitH8(masked.charAt(j))
                         || masked.charAt(j) == '_')) j++;
                 Tok t = new Tok(masked.substring(i, j), line, col, i, depth);
                 t.name = true;
@@ -933,9 +1006,9 @@ public final class Analyzer {
                 i = j;
                 continue;
             }
-            if (Character.isDigit(c)
+            if (isDigitH8(c)
                     || (c == '.' && i + 1 < n
-                            && Character.isDigit(masked.charAt(i + 1)))) {
+                            && isDigitH8(masked.charAt(i + 1)))) {
                 int j = scanNumber(masked, i);
                 Tok t = new Tok(masked.substring(i, j), line, col, i, depth);
                 t.number = true;
@@ -943,14 +1016,70 @@ public final class Analyzer {
                 i = j;
                 continue;
             }
+            // Operator dispatch by first char (306 hot-path8):
+            // every punctuation token used to startsWith-probe
+            // up to 5 three-char + 18 two-char operators, and
+            // both arrays were allocated per analysis. The
+            // switch preserves the exact longest-first result
+            // for every operator in the old tables.
             String op = null;
-            for (String o : ops3) {
-                if (masked.startsWith(o, i)) { op = o; break; }
-            }
-            if (op == null) {
-                for (String o : ops2) {
-                    if (masked.startsWith(o, i)) { op = o; break; }
-                }
+            switch (c) {
+                case '*':
+                    op = masked.startsWith("**=", i) ? "**="
+                            : masked.startsWith("**", i) ? "**"
+                            : masked.startsWith("*=", i) ? "*=" : null;
+                    break;
+                case '/':
+                    op = masked.startsWith("//=", i) ? "//="
+                            : masked.startsWith("//", i) ? "//"
+                            : masked.startsWith("/=", i) ? "/=" : null;
+                    break;
+                case '<':
+                    op = masked.startsWith("<<=", i) ? "<<="
+                            : masked.startsWith("<=", i) ? "<="
+                            : masked.startsWith("<<", i) ? "<<" : null;
+                    break;
+                case '>':
+                    op = masked.startsWith(">>=", i) ? ">>="
+                            : masked.startsWith(">=", i) ? ">="
+                            : masked.startsWith(">>", i) ? ">>" : null;
+                    break;
+                case '.':
+                    op = masked.startsWith("...", i) ? "..." : null;
+                    break;
+                case ':':
+                    op = masked.startsWith(":=", i) ? ":=" : null;
+                    break;
+                case '-':
+                    op = masked.startsWith("->", i) ? "->"
+                            : masked.startsWith("-=", i) ? "-=" : null;
+                    break;
+                case '=':
+                    op = masked.startsWith("==", i) ? "==" : null;
+                    break;
+                case '!':
+                    op = masked.startsWith("!=", i) ? "!=" : null;
+                    break;
+                case '+':
+                    op = masked.startsWith("+=", i) ? "+=" : null;
+                    break;
+                case '%':
+                    op = masked.startsWith("%=", i) ? "%=" : null;
+                    break;
+                case '@':
+                    op = masked.startsWith("@=", i) ? "@=" : null;
+                    break;
+                case '&':
+                    op = masked.startsWith("&=", i) ? "&=" : null;
+                    break;
+                case '|':
+                    op = masked.startsWith("|=", i) ? "|=" : null;
+                    break;
+                case '^':
+                    op = masked.startsWith("^=", i) ? "^=" : null;
+                    break;
+                default:
+                    break;
             }
             if (op == null) op = String.valueOf(c);
             if (op.equals("(") || op.equals("[") || op.equals("{")) {
@@ -974,33 +1103,33 @@ public final class Analyzer {
         if (s.charAt(j) == '0' && j + 1 < n
                 && "xXoObB".indexOf(s.charAt(j + 1)) >= 0) {
             j += 2;
-            while (j < n && (Character.isLetterOrDigit(s.charAt(j))
+            while (j < n && (isLetterOrDigitH8(s.charAt(j))
                     || s.charAt(j) == '_')) j++;
             return j;
         }
-        while (j < n && (Character.isDigit(s.charAt(j))
+        while (j < n && (isDigitH8(s.charAt(j))
                 || s.charAt(j) == '_')) j++;
         if (j < n && s.charAt(j) == '.'
                 && !(j + 1 < n && s.charAt(j + 1) == '.')) {
             j++;
-            while (j < n && (Character.isDigit(s.charAt(j))
+            while (j < n && (isDigitH8(s.charAt(j))
                     || s.charAt(j) == '_')) j++;
         }
         if (j < n && (s.charAt(j) == 'e' || s.charAt(j) == 'E')) {
             int k = j + 1;
             if (k < n && (s.charAt(k) == '+' || s.charAt(k) == '-')) k++;
-            if (k < n && Character.isDigit(s.charAt(k))) {
+            if (k < n && isDigitH8(s.charAt(k))) {
                 j = k;
-                while (j < n && (Character.isDigit(s.charAt(j))
+                while (j < n && (isDigitH8(s.charAt(j))
                         || s.charAt(j) == '_')) j++;
             } else {
                 j = k; // 1e / 1e+ : keep in token so it is flagged
             }
         }
         if (j < n && (s.charAt(j) == 'j' || s.charAt(j) == 'J')) j++;
-        if (j < n && (Character.isLetter(s.charAt(j))
+        if (j < n && (isLetterH8(s.charAt(j))
                 || s.charAt(j) == '_')) {
-            while (j < n && (Character.isLetterOrDigit(s.charAt(j))
+            while (j < n && (isLetterOrDigitH8(s.charAt(j))
                     || s.charAt(j) == '_')) j++;
         }
         return j;
@@ -1705,7 +1834,8 @@ public final class Analyzer {
         int i = 0;
         while (i < ctx.maskedLines.length) {
             String first = ctx.maskedLines[i];
-            if (first.trim().isEmpty()) {
+            // Per-line trim() copied every indented line (299).
+            if (isBlankLine(first)) {
                 i++;
                 continue;
             }
@@ -1716,7 +1846,7 @@ public final class Analyzer {
             int depth = bracketDelta(first);
             int j = i;
             while (j + 1 < ctx.maskedLines.length
-                    && (depth > 0 || ctx.maskedLines[j].trim().endsWith("\\")
+                    && (depth > 0 || endsWithTrimmedBackslash(ctx.maskedLines[j])
                     || ctx.stringCont[j + 1])) {
                 j++;
                 sb.append('\n').append(ctx.maskedLines[j]);
@@ -1734,7 +1864,8 @@ public final class Analyzer {
                 st.header = true;
                 int colon = topLevelColon(st.text);
                 st.expectsBlock = colon >= 0
-                        && st.text.substring(colon + 1).trim().isEmpty();
+                        && isBlankRange(st.text, colon + 1,
+                                st.text.length());
             }
             ctx.stmts.add(st);
             i = j + 1;
@@ -1983,15 +2114,76 @@ public final class Analyzer {
         return d;
     }
 
+    /** text.trim().isEmpty() without copying (299 hot-path).
+     *  String.trim() strips chars <= ' ' (U+0020). */
+    private static boolean isBlankLine(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > ' ') return false;
+        }
+        return true;
+    }
+
+    /** text.substring(from, to).trim().isEmpty(), no copy. */
+    private static boolean isBlankRange(String text, int from,
+                                        int to) {
+        for (int i = from; i < to; i++) {
+            if (text.charAt(i) > ' ') return false;
+        }
+        return true;
+    }
+
+    /** text.trim().endsWith("\\") without copying the line. */
+    private static boolean endsWithTrimmedBackslash(String text) {
+        int end = text.length();
+        while (end > 0 && text.charAt(end - 1) <= ' ') end--;
+        return end > 0 && text.charAt(end - 1) == '\\';
+    }
+
+    /** text.substring(0, end).trim().isEmpty() without copying.
+     *  String.trim() strips chars <= ' ' (U+0020). */
+    private static boolean isBlankPrefix(String text, int end) {
+        for (int i = 0; i < end; i++) {
+            if (text.charAt(i) > ' ') return false;
+        }
+        return true;
+    }
+
     private static boolean precededByDot(String text, int start) {
         int i = start - 1;
         while (i >= 0 && text.charAt(i) == ' ') i--;
         return i >= 0 && text.charAt(i) == '.';
     }
 
+    /** p.split("\\.")[0].trim() without the regex/array. */
+    private static String firstDotted(String p) {
+        int dot = p.indexOf('.');
+        return (dot < 0 ? p : p.substring(0, dot)).trim();
+    }
+
+    private static boolean isAsciiWordChar(char c) {
+        return c == '_' || (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    /** Last index of word with ASCII \b on both sides, or -1. */
+    private static int lastWordOccurrence(String line, String word) {
+        int found = -1;
+        int from = 0;
+        while (true) {
+            int at = line.indexOf(word, from);
+            if (at < 0) return found;
+            int end = at + word.length();
+            boolean leftOk = at == 0
+                    || !isAsciiWordChar(line.charAt(at - 1));
+            boolean rightOk = end >= line.length()
+                    || !isAsciiWordChar(line.charAt(end));
+            if (leftOk && rightOk) found = at;
+            from = at + 1;
+        }
+    }
+
     private static void collectImport(Ctx ctx, Stmt st) {
         String t = st.trimmed;
-        boolean fromImport = t.startsWith("from ");
         int importIdx = t.indexOf("import");
         if (importIdx < 0) return;
         String rest = t.substring(importIdx + "import".length()).trim();
@@ -2010,10 +2202,8 @@ public final class Analyzer {
             Matcher asM = IMPORT_AS.matcher(p);
             if (asM.find()) {
                 bound = asM.group(2);
-            } else if (fromImport) {
-                bound = p.split("\\.")[0].trim();
             } else {
-                bound = p.split("\\.")[0].trim();
+                bound = firstDotted(p);
             }
             if (!IDENT_FULL.matcher(bound).matches()) continue;
             ctx.defined.add(bound);
@@ -2027,11 +2217,13 @@ public final class Analyzer {
             info.line = st.startLine + 1;
             info.col = leadingWidth(ctx.maskedLines[st.startLine]) + 1;
             for (int ln = st.startLine; ln <= st.endLine; ln++) {
-                Matcher nm = Pattern.compile(
-                        "\\b" + Pattern.quote(bound) + "\\b")
-                        .matcher(ctx.maskedLines[ln]);
-                int found = -1;
-                while (nm.find()) found = nm.start();
+                // Last \b<bound>\b on the line, scanned by hand
+                // (289 hot-path): compiling a quoted pattern per
+                // imported name per analysis dominated import
+                // handling. Java \b is ASCII-only, so the manual
+                // boundary check is the same test.
+                int found = lastWordOccurrence(
+                        ctx.maskedLines[ln], bound);
                 if (found >= 0) {
                     info.line = ln + 1;
                     info.col = found + 1;
@@ -2347,7 +2539,7 @@ public final class Analyzer {
             int open = st.text.indexOf('(', dm.start());
             if (open >= 0) {
                 String params = bracketBody(st.text, open);
-                int count = params.trim().isEmpty() ? 0
+                int count = isBlankLine(params) ? 0
                         : splitTopLevel(params).size();
                 if (count > 6) {
                     ctx.add(st.startLine + 1,
@@ -2406,7 +2598,19 @@ public final class Analyzer {
         for (int i = 0; i < ctx.rawLines.length; i++) {
             String raw = ctx.rawLines[i];
             String masked = ctx.maskedLines[i];
-            String trimmed = masked.trim();
+            // Trim bounds in place (301 hot-path4): trim()
+            // copied every line of the file on every analysis
+            // run, though the trimmed form is only tested for
+            // def/class prefixes below. trim() strips chars
+            // <= ' '; the prefix tests also bound by trimToH4
+            // so a line that is exactly "def " (trimmed "def")
+            // still does not match "def ".
+            int trimFromH4 = 0;
+            int trimToH4 = masked.length();
+            while (trimFromH4 < trimToH4
+                    && masked.charAt(trimFromH4) <= ' ') trimFromH4++;
+            while (trimToH4 > trimFromH4
+                    && masked.charAt(trimToH4 - 1) <= ' ') trimToH4--;
             int lineNo = i + 1;
             if (raw.length() > ctx.maxLineLength) {
                 ctx.add(lineNo, ctx.maxLineLength + 1, raw.length() + 1,
@@ -2415,9 +2619,18 @@ public final class Analyzer {
                                 + ctx.maxLineLength + "）",
                         "拆成多行更容易读");
             }
-            String lead = raw.substring(0, leadingWidth(raw));
-            if (lead.contains("\t") && lead.contains(" ")) {
-                ctx.add(lineNo, 1, lead.length() + 1,
+            // Lead scan in place (301 hot-path4): the indent
+            // substring was allocated per line only to test
+            // for a tab+space mix.
+            int leadWidthH4 = leadingWidth(raw);
+            boolean leadTabH4 = false;
+            boolean leadSpaceH4 = false;
+            for (int liH4 = 0; liH4 < leadWidthH4; liH4++) {
+                if (raw.charAt(liH4) == '\t') leadTabH4 = true;
+                else leadSpaceH4 = true;
+            }
+            if (leadTabH4 && leadSpaceH4) {
+                ctx.add(lineNo, 1, leadWidthH4 + 1,
                         ERROR, "mixed-indent", "缩进混用了空格和 Tab",
                         "统一用空格缩进（每层 4 个）");
             }
@@ -2473,8 +2686,11 @@ public final class Analyzer {
                         "用 type() 比较类型不考虑子类",
                         "改用 isinstance(变量, 类型)");
             }
-            Matcher dm = (trimmed.startsWith("def ")
-                    || trimmed.startsWith("async def"))
+            Matcher dm = ((trimToH4 - trimFromH4 >= 4
+                            && masked.startsWith("def ", trimFromH4))
+                    || (trimToH4 - trimFromH4 >= 9
+                            && masked.startsWith("async def",
+                                    trimFromH4)))
                     ? namingDef.matcher(masked) : null;
             if (dm != null && dm.find()) {
                 String name = dm.group(2);
@@ -2485,7 +2701,9 @@ public final class Analyzer {
                             "函数名建议用小写下划线：" + name, "");
                 }
             }
-            Matcher cm = trimmed.startsWith("class ")
+            Matcher cm = (trimToH4 - trimFromH4 >= 6
+                            && masked.startsWith("class ",
+                                    trimFromH4))
                     ? namingClass.matcher(masked) : null;
             if (cm != null && cm.find() && isAsciiName(cm.group(2))
                     && !CAMEL_NAME.matcher(cm.group(2)).matches()) {
@@ -2552,6 +2770,33 @@ public final class Analyzer {
 
     // ---------------- unused imports / undefined names ----------------
 
+    /** Every identifier that appears between matching single
+     *  or double quotes anywhere in the source. */
+    private static java.util.Set<String> quotedNames(
+            String source) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        int n = source.length();
+        for (int i = 0; i + 2 < n; i++) {
+            char q = source.charAt(i);
+            if (q != '"' && q != '\'') continue;
+            int j = i + 1;
+            if (!isIdentStart(source.charAt(j))) continue;
+            j++;
+            while (j < n && isIdentChar(source.charAt(j))) j++;
+            if (j < n && source.charAt(j) == q) {
+                out.add(source.substring(i + 1, j));
+                // No skip past j: the closing quote can be
+                // the opening quote of the next quoted name
+                // ("a"b" quotes both a and b).
+            }
+        }
+        return out;
+    }
+
+    private static boolean isIdentStart(char c) {
+        return Character.isLetter(c) || c == '_';
+    }
+
     private static void checkUnusedImports(Ctx ctx) {
         // One pass: names appearing only on import lines are not uses.
         java.util.Set<Integer> importLines = new java.util.HashSet<>();
@@ -2572,11 +2817,22 @@ public final class Analyzer {
                 counts.merge(m.group(), -1, Integer::sum);
             }
         }
+        // Quoted names (__all__ entries) collected in one
+        // scan, lazily on the first unused import (303
+        // hot-path6): the old test ran two whole-source
+        // contains() scans per unused import, O(imports x
+        // file size) on every analysis of a file with many
+        // stale imports. A name between matching quotes is
+        // exactly an identifier run after a quote that ends
+        // at the same quote, so the set is equivalent.
+        java.util.Set<String> quotedH6 = null;
         for (ImportInfo info : ctx.imports) {
             boolean used = counts.getOrDefault(info.name, 0) > 0;
-            if (!used && (ctx.source.contains("\"" + info.name + "\"")
-                    || ctx.source.contains("'" + info.name + "'"))) {
-                used = true; // e.g. listed in __all__
+            if (!used) {
+                if (quotedH6 == null) {
+                    quotedH6 = quotedNames(ctx.source);
+                }
+                used = quotedH6.contains(info.name);
             }
             if (used) continue;
             if (info.singleOnLine) {
@@ -2677,6 +2933,13 @@ public final class Analyzer {
     }
 
     private static List<Bind> stmtBindings(Stmt st) {
+        if (st.bindsCache != null) return st.bindsCache;
+        List<Bind> out = stmtBindingsUncached(st);
+        st.bindsCache = out;
+        return out;
+    }
+
+    private static List<Bind> stmtBindingsUncached(Stmt st) {
         List<Bind> out = new ArrayList<>();
         String t = st.text;
         String trimmed = st.trimmed;
@@ -2685,11 +2948,13 @@ public final class Analyzer {
             String rest = trimmed.substring(trimmed.indexOf("import") + 6);
             int base = t.indexOf(rest);
             for (String part : splitTopLevel(rest)) {
-                String p = part.trim().replace("(", "").replace(")", "");
+                String p = part.trim();
+                if (p.indexOf('(') >= 0) p = p.replace("(", "");
+                if (p.indexOf(')') >= 0) p = p.replace(")", "");
                 if (p.isEmpty() || p.equals("*")) continue;
                 Matcher am = IMPORT_AS.matcher(p);
                 String bound = am.find() ? am.group(2)
-                        : p.split("\\.")[0].trim();
+                        : firstDotted(p);
                 if (!IDENT_FULL.matcher(bound).matches()) continue;
                 int at = t.lastIndexOf(bound);
                 out.add(new Bind(bound, Math.max(0, at),
@@ -2717,9 +2982,7 @@ public final class Analyzer {
         // PEP 695 type alias: type Vector = list[float]
         // type Pair[T] = tuple[T, T]  (type is a soft keyword;
         // only this shape binds, type(x) stays the builtin call)
-        Matcher tam = Pattern.compile(
-                "^\\s*type\\s+(" + IDENT_SRC + ")\\s*(?:\\[([^\\]]+)\\])?\\s*=(?!=)")
-                .matcher(t);
+        Matcher tam = TYPE_ALIAS.matcher(t);
         if (tam.find()) {
             out.add(new Bind(tam.group(1), tam.start(1), tam.end(1),
                     "bind"));
@@ -2747,7 +3010,7 @@ public final class Analyzer {
             }
         }
         // for / comprehension targets (nested tuple/list/starred)
-        Matcher fm = Pattern.compile("\\bfor\\s+").matcher(t);
+        Matcher fm = FOR_WORD.matcher(t);
         while (fm.find()) {
             int inAt = topLevelWord(t, "in", fm.end());
             if (inAt < 0) continue;
@@ -2756,7 +3019,7 @@ public final class Analyzer {
                     comp ? "comp" : "for");
         }
         // with/except/import as targets, incl. with x as (a, b)
-        Matcher am = Pattern.compile("\\bas\\s+").matcher(t);
+        Matcher am = AS_WORD.matcher(t);
         while (am.find()) {
             int s = am.end();
             if (s < t.length() && t.charAt(s) == '(') {
@@ -2812,9 +3075,7 @@ public final class Analyzer {
             return out;
         }
         // augmented assignment target: use + bind
-        Matcher aug = Pattern.compile(
-                "^\\s*(" + IDENT_SRC + ")\\s*(?:\\+|-|\\*\\*|\\*|//|/|%|@|&|\\||\\^|<<|>>)=",
-                Pattern.MULTILINE).matcher(t);
+        Matcher aug = AUG_ASSIGN.matcher(t);
         while (aug.find()) {
             out.add(new Bind(aug.group(1), aug.start(1), aug.end(1), "aug"));
         }
@@ -2851,6 +3112,13 @@ public final class Analyzer {
     }
 
     private static List<Bind> paramBinds(Stmt st) {
+        if (st.paramBindsCache != null) return st.paramBindsCache;
+        List<Bind> out = paramBindsUncached(st);
+        st.paramBindsCache = out;
+        return out;
+    }
+
+    private static List<Bind> paramBindsUncached(Stmt st) {
         List<Bind> out = new ArrayList<>();
         Matcher dm = DEF_HEAD.matcher(st.text);
         if (!dm.find()) return out;
@@ -2990,21 +3258,37 @@ public final class Analyzer {
             }
             List<Bind> binds = stmtBindings(st);
             Set<String> inline = new HashSet<>();
-            Set<String> bindSpans = new HashSet<>();
+            // Bind spans as packed longs (289 hot-path): the
+            // old HashSet<String> built a "start:end" string
+            // for every bind and again for every identifier
+            // scanned. Sorted long[] + binary search allocates
+            // one array per statement and nothing per ident.
+            List<Bind> paramBindList = paramBinds(st);
+            long[] bindSpans = new long[binds.size()
+                    + paramBindList.size()];
+            int bindSpanCount = 0;
             int colonAt = topLevelColon(st.text);
             for (Bind b : binds) {
                 if (b.kind.equals("inline") || b.kind.equals("comp")
                         || b.kind.equals("walrus")
                         || b.kind.equals("generic")) inline.add(b.name);
                 if (!b.kind.equals("aug") && !b.kind.equals("del")) {
-                    bindSpans.add(b.start + ":" + b.end);
+                    bindSpans[bindSpanCount++] =
+                            ((long) b.start << 32) | (b.end & 0xffffffffL);
                 }
             }
             // Param binding spans in def header are not uses;
             // defaults/annotations after them still are.
-            for (Bind b : paramBinds(st)) {
-                bindSpans.add(b.start + ":" + b.end);
+            for (Bind b : paramBindList) {
+                bindSpans[bindSpanCount++] =
+                        ((long) b.start << 32) | (b.end & 0xffffffffL);
             }
+            java.util.Arrays.sort(bindSpans, 0, bindSpanCount);
+            // Inline set for identifiers after the top-level
+            // colon, built once per statement (289 hot-path):
+            // it used to be copied + refilled (incl. a fresh
+            // paramBinds scan) for every such identifier.
+            Set<String> colonInline = null;
             boolean headerStmt = childScope.containsKey(st);
             boolean skipStmt = st.trimmed.startsWith("import ")
                     || st.trimmed.startsWith("from ")
@@ -3014,10 +3298,31 @@ public final class Analyzer {
                 String t = st.text;
                 Matcher m = identPatternFor(t).matcher(t);
                 Set<String> reportedHere = new HashSet<>();
+                // Incremental bracket depth (289 hot-path):
+                // matches ascend, so one cursor replaces a
+                // depthAt() rescan from 0 per identifier
+                // (O(idents x stmt length) on long statements).
+                int depthCursor = 0;
+                int depthValue = 0;
                 while (m.find() && count < 50) {
                     String name = m.group();
                     if (KEYWORDS.contains(name) || BUILTINS.contains(name)) continue;
-                    if (bindSpans.contains(m.start() + ":" + m.end())) continue;
+                    if (java.util.Arrays.binarySearch(bindSpans, 0,
+                            bindSpanCount,
+                            ((long) m.start() << 32)
+                                    | (m.end() & 0xffffffffL)) >= 0) {
+                        continue;
+                    }
+                    while (depthCursor < m.start()) {
+                        char dc = t.charAt(depthCursor++);
+                        if (dc == '(' || dc == '[' || dc == '{') {
+                            depthValue++;
+                        } else if (dc == ')' || dc == ']'
+                                || dc == '}') {
+                            depthValue--;
+                        }
+                    }
+                    int depthHere = depthValue;
                     if (m.start() > 0
                             && Character.isDigit(t.charAt(m.start() - 1))) continue;
                     if (precededByDot(t, m.start())) continue;
@@ -3025,26 +3330,35 @@ public final class Analyzer {
                     while (k < t.length() && t.charAt(k) == ' ') k++;
                     if (k < t.length() && t.charAt(k) == '='
                             && (k + 1 >= t.length() || t.charAt(k + 1) != '=')
-                            && depthAt(t, m.start()) > 0) continue;
+                            && depthHere > 0) continue;
                     // Annotation-only target x: int is a declaration.
+                    // Prefix-blank test scanned in place: the old
+                    // substring(0, start).trim() copied the whole
+                    // statement prefix per colon identifier.
                     if (k < t.length() && t.charAt(k) == ':'
-                            && depthAt(t, m.start()) == 0
+                            && depthHere == 0
                             && !st.header
-                            && t.substring(0, m.start()).trim().isEmpty()) continue;
+                            && isBlankPrefix(t, m.start())) continue;
                     Set<String> effInline = inline;
                     if (colonAt >= 0 && m.start() > colonAt) {
-                        effInline = new HashSet<>(inline);
-                        for (Bind b : binds) {
-                            if (b.kind.equals("for") || b.kind.equals("withas")) {
-                                effInline.add(b.name);
+                        if (colonInline == null) {
+                            colonInline = new HashSet<>(inline);
+                            for (Bind b : binds) {
+                                if (b.kind.equals("for")
+                                        || b.kind.equals("withas")) {
+                                    colonInline.add(b.name);
+                                }
+                            }
+                            for (Bind b : paramBindList) {
+                                colonInline.add(b.name);
                             }
                         }
-                        for (Bind b : paramBinds(st)) effInline.add(b.name);
+                        effInline = colonInline;
                     }
                     // Comprehension target does not cover its own
                     // outermost iterable: [x for x in x] needs outer x.
                     if (inline.contains(name)) {
-                        Matcher cf = Pattern.compile("\\bfor\\s+").matcher(t);
+                        Matcher cf = FOR_WORD.matcher(t);
                         while (cf.find()) {
                             if (depthAt(t, cf.start()) == 0) continue;
                             int inAt = topLevelWord(t, "in", cf.end());
@@ -3358,14 +3672,20 @@ public final class Analyzer {
                             || line.charAt(indent) == '\t')) {
                 indent += line.charAt(indent) == '\t' ? 4 : 1;
             }
-            String tr = line.trim();
+            // trim() copied every line here (299); the tests
+            // below only need the first non-trim char offset
+            // (trim strips chars <= ' ').
+            int trFrom = 0;
+            while (trFrom < line.length()
+                    && line.charAt(trFrom) <= ' ') trFrom++;
             String kind = null;
-            if (tr.startsWith("def ") || tr.startsWith("def\t")
-                    || tr.startsWith("async def ")
-                    || tr.startsWith("async def\t")) {
+            if (line.startsWith("def ", trFrom)
+                    || line.startsWith("def\t", trFrom)
+                    || line.startsWith("async def ", trFrom)
+                    || line.startsWith("async def\t", trFrom)) {
                 kind = "function";
-            } else if (tr.startsWith("class ")
-                    || tr.startsWith("class\t")) {
+            } else if (line.startsWith("class ", trFrom)
+                    || line.startsWith("class\t", trFrom)) {
                 kind = "class";
             }
             if (kind == null) continue;
@@ -3375,7 +3695,7 @@ public final class Analyzer {
             sc.endLine = ctx.rawLines.length;
             for (int j = ln + 1; j < maskedLines.length; j++) {
                 String l2 = maskedLines[j];
-                if (l2.trim().isEmpty()) continue;
+                if (isBlankLine(l2)) continue;
                 int ind2 = 0;
                 while (ind2 < l2.length()
                         && (l2.charAt(ind2) == ' '

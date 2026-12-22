@@ -1434,20 +1434,41 @@ public final class BuiltinTools {
         if (budget[0] <= 0 || depth > 6) return;
         File[] kids = f.listFiles();
         if (kids == null) return;
-        java.util.Arrays.sort(kids, (a, b) -> {
-            if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
-            return a.getName().compareToIgnoreCase(b.getName());
+        // Stat once per child (307 hot-path10): the sort
+        // comparator called isDirectory() (a stat syscall)
+        // up to four times per comparison, and the loop
+        // below stat'ed and getName()'d every child again.
+        // Index sort with the original index as tie-break
+        // reproduces the stable Arrays.sort order exactly.
+        int kidCountH10 = kids.length;
+        boolean[] kidDirH10 = new boolean[kidCountH10];
+        String[] kidNameH10 = new String[kidCountH10];
+        Integer[] kidOrderH10 = new Integer[kidCountH10];
+        for (int i = 0; i < kidCountH10; i++) {
+            kidDirH10[i] = kids[i].isDirectory();
+            kidNameH10[i] = kids[i].getName();
+            kidOrderH10[i] = i;
+        }
+        java.util.Arrays.sort(kidOrderH10, (a, b) -> {
+            if (kidDirH10[a] != kidDirH10[b]) {
+                return kidDirH10[a] ? -1 : 1;
+            }
+            int cmpH10 = kidNameH10[a]
+                    .compareToIgnoreCase(kidNameH10[b]);
+            return cmpH10 != 0 ? cmpH10 : Integer.compare(a, b);
         });
-        for (File k : kids) {
+        for (int idxH10 : kidOrderH10) {
             if (budget[0] <= 0) return;
+            File k = kids[idxH10];
+            String n = kidNameH10[idxH10];
             JSONObject e = new JSONObject();
-            e.put("name", k.getName());
+            e.put("name", n);
             e.put("path", Io.displayPath(k.getAbsolutePath()));
             e.put("uri", Uri.fromFile(k).toString());
-            if (k.isDirectory()) e.put("isDir", true);
+            if (kidDirH10[idxH10]) e.put("isDir", true);
             out.put(e); budget[0]--;
-            String n = k.getName();
-            if (k.isDirectory() && !n.equals("__pycache__") && !n.equals(".git")) {
+            if (kidDirH10[idxH10] && !n.equals("__pycache__")
+                    && !n.equals(".git")) {
                 collectLive(rootDir, k, depth + 1, out, budget);
             }
         }
@@ -1578,8 +1599,12 @@ public final class BuiltinTools {
         for (String[] row : pip.listInstalled()) {
             JSONObject entry = new JSONObject();
             entry.put("name", row[0]);
-            entry.put("version", row.length > 1 ? row[1] : "");
             String ver = row.length > 1 ? row[1] : "";
+            // Real version, not the 内置/库包 sentinel.
+            entry.put("version", "内置".equals(ver) || "已禁用".equals(ver)
+                    ? PipCore.builtinVersion(row[0])
+                    : "库包".equals(ver) ? pip.installedVersion(row[0])
+                    : ver);
             boolean builtin = "内置".equals(ver) || "已禁用".equals(ver);
             entry.put("builtin", builtin);
             entry.put("kind", "已禁用".equals(ver) ? "内置已禁用"
@@ -2255,12 +2280,39 @@ public final class BuiltinTools {
         }
     }
 
+    // Guard patterns compiled once (303 hot-path6): the
+    // dangerous-command floor runs on every shell tool call
+    // and recompiled six regexes per command, two of them
+    // per token. Patterns are byte-identical to the old
+    // inline ones.
+    private static final java.util.regex.Pattern ECHO_DASH_E =
+            java.util.regex.Pattern.compile(
+                    "^echo\\s+-([en]+)(?:\\s+('[^']*'"
+                            + "|\"[^\"]*\"|\\S+))?\\s*$");
+    private static final java.util.regex.Pattern WS_RUN_H6 =
+            java.util.regex.Pattern.compile("\\s+");
+    private static final java.util.regex.Pattern REDIR_DEV =
+            java.util.regex.Pattern.compile(
+                    "(?s).*>{1,2}\\s*/dev/"
+                            + "(?!null\\b|stdout\\b|stderr\\b).*");
+    private static final java.util.regex.Pattern REDIR_SYS =
+            java.util.regex.Pattern.compile(
+                    "(?s).*>{1,2}\\s*/"
+                            + "(system|vendor|proc|sys|boot)/.*");
+    private static final java.util.regex.Pattern SEGMENT_SPLIT =
+            java.util.regex.Pattern.compile("&&|\\|\\||[;|\\n]");
+    private static final java.util.regex.Pattern TOKEN_LEAD =
+            java.util.regex.Pattern.compile("^[('\"`]+");
+    private static final java.util.regex.Pattern TOKEN_TAIL =
+            java.util.regex.Pattern.compile("[)'\"`,]+$");
+    private static final java.util.regex.Pattern ENV_ASSIGN =
+            java.util.regex.Pattern.compile(
+                    "[A-Za-z_][A-Za-z0-9_]*=.*");
+
     /** Lone `echo -e/-n/-en <one arg>` -> printf %b (Android sh
      *  echo -e is unreliable); anything else passes through. */
     static String rewriteEchoDashE(String cmd) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                "^echo\\s+-([en]+)(?:\\s+('[^']*'|\"[^\"]*\"|\\S+))?\\s*$")
-                .matcher(cmd);
+        java.util.regex.Matcher m = ECHO_DASH_E.matcher(cmd);
         if (!m.matches()) return cmd;
         boolean newline = !m.group(1).contains("n");
         String arg = m.group(2);
@@ -2434,18 +2486,18 @@ public final class BuiltinTools {
      */
     static String dangerousCommandReason(String command, List<String> protectedRoots) {
         if (command == null) return null;
-        String squashed = command.replaceAll("\\s+", "");
+        String squashed = WS_RUN_H6.matcher(command).replaceAll("");
         if (squashed.contains(":(){") || squashed.contains(":|:&")) {
             return "fork 炸弹";
         }
         String lower = command.toLowerCase(Locale.US);
-        if (lower.matches("(?s).*>{1,2}\\s*/dev/(?!null\\b|stdout\\b|stderr\\b).*")) {
+        if (REDIR_DEV.matcher(lower).matches()) {
             return "重定向写入设备文件";
         }
-        if (lower.matches("(?s).*>{1,2}\\s*/(system|vendor|proc|sys|boot)/.*")) {
+        if (REDIR_SYS.matcher(lower).matches()) {
             return "重定向写入系统目录";
         }
-        String[] segments = command.split("&&|\\|\\||[;|\\n]");
+        String[] segments = SEGMENT_SPLIT.split(command);
         for (String segment : segments) {
             String reason = dangerousSegment(segment.trim(), protectedRoots);
             if (reason != null) return reason;
@@ -2467,10 +2519,12 @@ public final class BuiltinTools {
 
     private static String dangerousSegment(String segment, List<String> protectedRoots) {
         if (segment.isEmpty()) return null;
-        String[] rawTokens = segment.split("\\s+");
+        String[] rawTokens = WS_RUN_H6.split(segment);
         List<String> tokens = new ArrayList<>();
         for (String t : rawTokens) {
-            String token = t.replaceAll("^[('\"`]+", "").replaceAll("[)'\"`,]+$", "");
+            String token = TOKEN_TAIL.matcher(
+                    TOKEN_LEAD.matcher(t).replaceAll(""))
+                    .replaceAll("");
             if (!token.isEmpty()) tokens.add(token);
         }
         int i = 0;
@@ -2478,7 +2532,7 @@ public final class BuiltinTools {
             String t = tokens.get(i);
             if (t.equals("sudo") || t.equals("command") || t.equals("exec")
                     || t.equals("nohup") || t.equals("time") || t.equals("busybox")
-                    || t.matches("[A-Za-z_][A-Za-z0-9_]*=.*")) {
+                    || ENV_ASSIGN.matcher(t).matches()) {
                 i++;
             } else {
                 break;

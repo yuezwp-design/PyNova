@@ -9,9 +9,7 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -478,8 +476,15 @@ public final class AiStore {
                         + BuildConfig.PY_VERSION + "（Chaquopy，" + BuildConfig.APP_ABI + "），可用 pip 安装纯 Python 包，numpy、pillow、"
                         + "matplotlib、requests 等已预装。回答用简体中文，先给结论再给代码；"
                         + "代码要完整可运行、简洁，并指出常见坑。"
-                        + "PyNova 没有 Tkinter/pygame/Kivy 图形窗口运行时，"
-                        + "不要写这些跑不了的 GUI 代码；用户要可视化/布局时默认用 "
+                        + "PyNova 内置 tkinter 兼容层（常用控件子集：Label/Button/Entry/"
+                        + "Checkbutton/Radiobutton/Listbox/Scale/Canvas、ttk.Combobox/"
+                        + "Progressbar/Notebook、messagebox，pack/grid/place 近似布局，"
+                        + "不是桌面版 Tk，没有真多窗口/拖拽/PhotoImage 显示）；"
+                        + "没有 pygame/Kivy 本体（无 Android 轮子），不要写 import pygame；"
+                        + "游戏类需求用内置 pynova_game（pygame 风格子集：display.set_mode/"
+                        + "draw.rect/circle/line、event.get 触摸、time.Clock、font 渲染，"
+                        + "无图片/音效）；"
+                        + "用户要可视化/布局时可用 tkinter 兼容层，或默认用 "
                         + "matplotlib（Agg）画好 savefig 成 PNG、生成 layout.html，"
                         + "或用内置 pynova_gui 真窗口（Window/label/button/rect/circle/show）"
                         + "让用户在编辑器菜单「布局预览」里看，并说明这一点。"
@@ -705,27 +710,56 @@ public final class AiStore {
      * (added by hand, holding a key or models, enabled, or the
      * default) first in stored order, untouched presets below.
      * New providers are stored at index 0, so the newest sits on top.
+     * (Body below providerOrder306.)
      */
+    /** LOCK must be held. */
+    private void ensureProviderCache306() {
+        if (providerCache == null) {
+            List<Provider> parsed = new ArrayList<>();
+            try {
+                JSONArray a = new JSONArray(sp.getString(K_PROVIDERS, "[]"));
+                for (int i = 0; i < a.length(); i++) {
+                    parsed.add(providerFromJson(a.getJSONObject(i)));
+                }
+            } catch (Exception ignored) {
+            }
+            providerCache = parsed;
+        }
+    }
+
+    /** Display-order indices into providerCache (306
+     *  hot-path batch 9): rank is computed once per
+     *  provider instead of inside the sort comparator,
+     *  where providerRank() re-read SharedPreferences
+     *  (key concat + lookup) on every comparison.
+     *  Sorting indices by the captured ranks is the
+     *  same stable order providers() produced by
+     *  sorting the copies (copyProvider preserves every
+     *  field providerRank reads). LOCK must be held. */
+    private Integer[] providerOrder306() {
+        String defId = defaultProviderId();
+        int n306 = providerCache.size();
+        int[] ranks306 = new int[n306];
+        Integer[] order306 = new Integer[n306];
+        for (int i306 = 0; i306 < n306; i306++) {
+            ranks306[i306] = providerRank(
+                    providerCache.get(i306), defId);
+            order306[i306] = i306;
+        }
+        java.util.Arrays.sort(order306, (a306, b306) ->
+                Integer.compare(ranks306[a306], ranks306[b306]));
+        return order306;
+    }
+
     public List<Provider> providers() {
         synchronized (LOCK) {
-            if (providerCache == null) {
-                List<Provider> parsed = new ArrayList<>();
-                try {
-                    JSONArray a = new JSONArray(sp.getString(K_PROVIDERS, "[]"));
-                    for (int i = 0; i < a.length(); i++) {
-                        parsed.add(providerFromJson(a.getJSONObject(i)));
-                    }
-                } catch (Exception ignored) {
-                }
-                providerCache = parsed;
-            }
+            ensureProviderCache306();
             // Deep copies: callers edit provider objects before saving,
             // and unsaved edits must not pollute the cache.
             List<Provider> out = new ArrayList<>(providerCache.size());
-            for (Provider p : providerCache) out.add(copyProvider(p));
-            String defId = defaultProviderId();
-            out.sort((x, y) -> Integer.compare(
-                    providerRank(x, defId), providerRank(y, defId)));
+            for (int idx306 : providerOrder306()) {
+                out.add(copyProvider(providerCache.get(idx306)));
+            }
             return out;
         }
     }
@@ -764,7 +798,17 @@ public final class AiStore {
     public Provider provider(String id) {
         synchronized (LOCK) {
             if (id == null) return null;
-            for (Provider p : providers()) if (id.equals(p.id)) return p;
+            // Copy only the match (306): this used to call
+            // providers(), deep-copying every provider
+            // (model lists + per-model configs) and sorting
+            // them just to return one. Scanning in the
+            // same display order keeps the winner identical
+            // even if stored ids were duplicated.
+            ensureProviderCache306();
+            for (int idx306 : providerOrder306()) {
+                Provider p = providerCache.get(idx306);
+                if (id.equals(p.id)) return copyProvider(p);
+            }
             return null;
         }
     }
@@ -2560,6 +2604,17 @@ public final class AiStore {
         return v;
     }
 
+    /** String.hashCode() of s[from..to) without the
+     *  substring copy (302 hot-path batch 5). */
+    private static int sampleHash302(String s, int from302,
+                                     int to302) {
+        int h302 = 0;
+        for (int i302 = from302; i302 < to302; i302++) {
+            h302 = 31 * h302 + s.charAt(i302);
+        }
+        return h302;
+    }
+
     private static String conversationPrint(Conversation c) {
         int n = c.messages == null ? 0 : c.messages.length();
         Object last = n > 0 ? c.messages.opt(n - 1) : null;
@@ -2582,11 +2637,16 @@ public final class AiStore {
                     if (s.length() <= 4096) {
                         sb.append(s.hashCode());
                     } else {
+                        // Same sampled hashCodes, computed in
+                        // place (302): substring(0,64) /
+                        // substring(len-64) allocated two
+                        // strings per long field per save.
                         sb.append(s.length()).append(':')
-                                .append(s.substring(0, 64).hashCode())
+                                .append(sampleHash302(s, 0, 64))
                                 .append(':')
-                                .append(s.substring(s.length() - 64)
-                                        .hashCode());
+                                .append(sampleHash302(s,
+                                        s.length() - 64,
+                                        s.length()));
                     }
                 } else if (v instanceof JSONArray) {
                     sb.append('[').append(((JSONArray) v).length());
@@ -2787,11 +2847,33 @@ public final class AiStore {
 
     // ---------- token usage ----------
 
+    // Parsed usage cache, same pattern as the tool log
+    // (300 hot-path batch 3): addUsage runs after every
+    // round and re-parsed the whole month JSON, sorted all
+    // day keys, and re-serialised it each time. Keyed by
+    // the raw stored string; guarded by LOCK like its
+    // callers. The sort/prune now only runs when the map
+    // can actually exceed 31 days.
+    private static JSONObject usageCache300;
+    private static String usageCacheRaw300;
+
+    private JSONObject usageLocked300() throws Exception {
+        String raw = sp.getString(K_USAGE, "{}");
+        if (usageCache300 != null && raw != null
+                && raw.equals(usageCacheRaw300)) {
+            return usageCache300;
+        }
+        JSONObject parsed = new JSONObject(raw == null ? "{}" : raw);
+        usageCache300 = parsed;
+        usageCacheRaw300 = raw;
+        return parsed;
+    }
+
     public void addUsage(int prompt, int completion, boolean estimated) {
         synchronized (LOCK) {
             if (prompt <= 0 && completion <= 0) return;
             try {
-                JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
+                JSONObject all = usageLocked300();
                 String today = todayKey();
                 JSONObject day = all.optJSONObject(today);
                 if (day == null) day = new JSONObject();
@@ -2799,13 +2881,19 @@ public final class AiStore {
                 day.put("completion", day.optInt("completion", 0) + Math.max(0, completion));
                 day.put("estimated", day.optBoolean("estimated", false) || estimated);
                 all.put(today, day);
-                // Keep roughly the last month; keys are yyyy-MM-dd so they sort.
-                List<String> keys = new ArrayList<>();
-                Iterator<String> it = all.keys();
-                while (it.hasNext()) keys.add(it.next());
-                keys.sort(String::compareTo);
-                while (keys.size() > 31) all.remove(keys.remove(0));
-                sp.edit().putString(K_USAGE, all.toString()).apply();
+                if (all.length() > 31) {
+                    // Keep roughly the last month; keys are
+                    // yyyy-MM-dd so they sort.
+                    List<String> keys = new ArrayList<>();
+                    Iterator<String> it = all.keys();
+                    while (it.hasNext()) keys.add(it.next());
+                    keys.sort(String::compareTo);
+                    while (keys.size() > 31) all.remove(keys.remove(0));
+                }
+                String raw = all.toString();
+                usageCache300 = all;
+                usageCacheRaw300 = raw;
+                sp.edit().putString(K_USAGE, raw).apply();
             } catch (Exception ignored) {
             }
         }
@@ -2817,7 +2905,7 @@ public final class AiStore {
             String today = todayKey();
             JSONObject out = new JSONObject();
             try {
-                JSONObject all = new JSONObject(sp.getString(K_USAGE, "{}"));
+                JSONObject all = usageLocked300();
                 JSONObject day = all.optJSONObject(today);
                 out.put("date", today);
                 out.put("prompt", day == null ? 0 : day.optInt("prompt", 0));
@@ -2830,7 +2918,25 @@ public final class AiStore {
     }
 
     private static String todayKey() {
-        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+        // Manual local-date key (300 batch 3): a fresh
+        // SimpleDateFormat per usage read/write. Same
+        // yyyy-MM-dd local date the formatter produced.
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        int y = cal.get(java.util.Calendar.YEAR);
+        int m = cal.get(java.util.Calendar.MONTH) + 1;
+        int d = cal.get(java.util.Calendar.DAY_OF_MONTH);
+        char[] out = new char[10];
+        out[0] = (char) ('0' + (y / 1000) % 10);
+        out[1] = (char) ('0' + (y / 100) % 10);
+        out[2] = (char) ('0' + (y / 10) % 10);
+        out[3] = (char) ('0' + y % 10);
+        out[4] = '-';
+        out[5] = (char) ('0' + m / 10);
+        out[6] = (char) ('0' + m % 10);
+        out[7] = '-';
+        out[8] = (char) ('0' + d / 10);
+        out[9] = (char) ('0' + d % 10);
+        return new String(out);
     }
 
     // ---------- built-in tool permissions & call log ----------
@@ -3077,8 +3183,21 @@ public final class AiStore {
             if (c >= 0x4E00 && c <= 0x9FFF || c >= 0x3400 && c <= 0x4DBF
                     || c >= 0xF900 && c <= 0xFAFF) {
                 tokens += 0.75;
-            } else if (c < 128 && Character.isLetterOrDigit(c)) {
-                tokens += 0.28;
+            } else if (c < 128) {
+                // ASCII ranges instead of Character.* calls
+                // per char (302): isLetterOrDigit below 128
+                // is [A-Za-z0-9]; isWhitespace below 128 is
+                // space, 0x09-0x0D and 0x1C-0x1F. Verified
+                // over the whole BMP against the old body.
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                        || (c >= '0' && c <= '9')) {
+                    tokens += 0.28;
+                } else if (c == ' ' || (c >= 0x09 && c <= 0x0D)
+                        || (c >= 0x1C && c <= 0x1F)) {
+                    tokens += 0.1;
+                } else {
+                    tokens += 0.5;
+                }
             } else if (Character.isWhitespace(c)) {
                 tokens += 0.1;
             } else {
@@ -3369,7 +3488,12 @@ public final class AiStore {
                 item.id = java.util.UUID.randomUUID().toString();
             }
             if (item.name == null || item.name.trim().isEmpty()) {
-                String first = item.content.trim().split("\n")[0].trim();
+                // First line by scan, not split (291 hot-path):
+                // content can be a whole skill/world-book entry.
+                String trimmed = item.content.trim();
+                int nl = trimmed.indexOf('\n');
+                String first = (nl < 0 ? trimmed
+                        : trimmed.substring(0, nl)).trim();
                 item.name = first.length() > 20
                         ? first.substring(0, 20) + "…" : first;
             }
@@ -3429,17 +3553,43 @@ public final class AiStore {
         return sb.toString().trim();
     }
 
+    /** Delimiter of the old keyword split "[,，、\\s]+"
+     *  (302): \\s is [ \t\n\u000B\f\r]. */
+    private static boolean isKeywordDelim302(char c302) {
+        return c302 == ',' || c302 == '，' || c302 == '、'
+                || c302 == ' ' || c302 == '\t' || c302 == '\n'
+                || c302 == '\u000B' || c302 == '\f'
+                || c302 == '\r';
+    }
+
     private void appendExtensions(StringBuilder sb, String kind,
                                   String label, String matchText) {
         for (ExtensionItem item : extensions(kind)) {
             if (!item.enabled) continue;
             if (matchText != null && item.keywords != null
                     && !item.keywords.trim().isEmpty()) {
+                // Manual token scan (302 hot-path batch 5):
+                // split("[,，、\\s]+") recompiled its regex
+                // for every world-book entry on every send.
+                // Tokens are the maximal non-delimiter runs,
+                // exactly the non-empty split pieces.
                 boolean hit = false;
-                for (String kw : item.keywords.split("[,，、\\s]+")) {
-                    if (!kw.isEmpty() && matchText.contains(kw)) {
+                String keywords302 = item.keywords;
+                int i302 = 0;
+                int n302 = keywords302.length();
+                while (i302 < n302 && !hit) {
+                    while (i302 < n302 && isKeywordDelim302(
+                            keywords302.charAt(i302))) {
+                        i302++;
+                    }
+                    int start302 = i302;
+                    while (i302 < n302 && !isKeywordDelim302(
+                            keywords302.charAt(i302))) {
+                        i302++;
+                    }
+                    if (i302 > start302 && matchText.contains(
+                            keywords302.substring(start302, i302))) {
                         hit = true;
-                        break;
                     }
                 }
                 if (!hit) continue;

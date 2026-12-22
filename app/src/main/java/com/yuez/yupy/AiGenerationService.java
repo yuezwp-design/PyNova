@@ -81,6 +81,9 @@ public class AiGenerationService extends Service {
                 PowerManager pm = (PowerManager)
                         getSystemService(POWER_SERVICE);
                 if (pm != null) {
+                    if (wakeLock != null && wakeLock.isHeld()) {
+                        wakeLock.release();
+                    }
                     wakeLock = pm.newWakeLock(
                             PowerManager.PARTIAL_WAKE_LOCK,
                             "PyNova:ai-generation");

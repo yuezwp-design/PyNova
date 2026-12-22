@@ -53,6 +53,8 @@ public class AiSettingsActivity extends Activity {
     private android.widget.ImageView topAdd;
     private final ExecutorService exec = Ui.safeExec();
     private boolean busy;
+    private boolean lastTwoColumn;
+    private int lastAiSetColumns294;
 
     // Current page: home / picker / provider / assistants / assistant /
     // mcp / mcpEdit. pageId is the edited object's id ("" = creating).
@@ -114,6 +116,10 @@ public class AiSettingsActivity extends Activity {
             page = "mcp";
         } else if ("picker".equals(getIntent().getStringExtra("focus"))) {
             page = "picker";
+        } else if ("extensions".equals(getIntent().getStringExtra("focus"))) {
+            page = "extensions";
+        } else if ("assistants".equals(getIntent().getStringExtra("focus"))) {
+            page = "assistants";
         }
         show(page, pageId);
     }
@@ -134,9 +140,58 @@ public class AiSettingsActivity extends Activity {
         // form pages keep the user's half-typed input untouched.
         if ("home".equals(page) || "providers".equals(page) || "picker".equals(page)
                 || "assistants".equals(page) || "mcp".equals(page)
+                || "extensions".equals(page)
                 || "builtinTools".equals(page)
                 || "permissions".equals(page) || "toollog".equals(page)) {
             show(page, pageId);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Rotation/split-screen flips the two-column lists;
+        // form pages keep half-typed input, so only list
+        // pages re-render (scroll restored after rebuild).
+        boolean two = Ui.twoColumn(this);
+        int colsAiSet294 = Ui.columnCount(this);
+        // Tier flip: 720->1080dp kept two ~500dp columns inside
+        // the 1040dp cap (vc294); permissions joins the list
+        // pages (no input state, chips re-derive from store).
+        if (colsAiSet294 == lastAiSetColumns294) return;
+        lastTwoColumn = two;
+        lastAiSetColumns294 = colsAiSet294;
+        if ("home".equals(page) || "providers".equals(page)
+                || "picker".equals(page)
+                || "assistants".equals(page) || "mcp".equals(page)
+                || "extensions".equals(page)
+                || "builtinTools".equals(page)
+                || "permissions".equals(page)
+                || "toollog".equals(page)) {
+            int y = scroll == null ? 0 : scroll.getScrollY();
+            show(page, pageId);
+            if (scroll != null) scroll.post(() -> scroll.scrollTo(0, y));
+        }
+    }
+
+    /** Wide screens pair list rows instead of one stretched
+     *  row (tablet/landscape audit); three columns at
+     *  >=1080dp inside the 1040dp cap (vc294, vc293 left
+     *  this page pairing into two ~500dp cells). */
+    private void addListRows(List<View> rows) {
+        Ui.addRows(list, rows, Ui.columnCount(this));
+    }
+
+    private void addRowsWithDividers(LinearLayout host,
+            List<View> rows) {
+        if (Ui.columnCount(this) > 1) {
+            Ui.addRows(host, rows, Ui.columnCount(this));
+            return;
+        }
+        for (int i = 0; i < rows.size(); i++) {
+            if (i > 0) host.addView(Ui.divider(this));
+            host.addView(rows.get(i));
         }
     }
 
@@ -151,6 +206,7 @@ public class AiSettingsActivity extends Activity {
         switch (page) {
             case "providers":
             case "assistants":
+            case "extensions":
             case "mcp":
             case "prefs":
             case "permissions":
@@ -177,6 +233,10 @@ public class AiSettingsActivity extends Activity {
         FrameLayout frame = new FrameLayout(this);
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 840, 1040));
+        lastTwoColumn = Ui.twoColumn(this);
+        lastAiSetColumns294 = Ui.columnCount(this);
         LinearLayout bar = Ui.row(this);
         // BG, not CARD: status bar is BG, CARD drew a seam under it.
         bar.setBackgroundColor(Ui.BG);
@@ -198,9 +258,12 @@ public class AiSettingsActivity extends Activity {
         titles.addView(subtitleView, subP);
         titles.setMinimumHeight(Ui.dp(this, 44));
         titles.setGravity(Gravity.CENTER_VERTICAL);
-        titles.setClickable(true);
-        titles.setOnClickListener(v -> Ui.showInfoDialog(this, "完整标题",
-                titleView.getText() + "\n" + subtitleView.getText()));
+        // Landscape19: same full-text rule as Ui.topBar --
+        // tap target only while title/subtitle ellipsize,
+        // not an always-on dialog repeating visible text.
+        // Reads current text, so page switches stay correct.
+        Ui.bindTitleFullText(this, titles, "完整标题",
+                titleView, subtitleView);
         bar.addView(titles, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         topAction = Ui.textBtn(this, "", "添加");
         topAction.setTextColor(Ui.BLUE_DARK);
@@ -210,6 +273,18 @@ public class AiSettingsActivity extends Activity {
         bar.addView(topAdd);
         root.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        // Compact-height trim (vc290 landscape audit): this
+        // custom bar never got topBar's 56->48dp landscape trim.
+        // Titles keep their 44dp floor; only bar padding goes.
+        bar.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, orr, ob) -> {
+                    int padV = Ui.dp(this,
+                            Ui.isCompactHeight(this) ? 0 : 4);
+                    if (bar.getPaddingTop() != padV) {
+                        bar.setPaddingRelative(Ui.dp(this, 4), padV,
+                                Ui.dp(this, 12), padV);
+                    }
+                });
         root.addView(Ui.divider(this));
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -268,6 +343,12 @@ public class AiSettingsActivity extends Activity {
                 titleView.setText(I18n.t(this, "内置工具"));
                 subtitleView.setText(I18n.t(this, "开关控制是否提供给模型"));
                 buildBuiltinTools();
+                break;
+            case "extensions":
+                titleView.setText(I18n.t(this, "扩展管理"));
+                subtitleView.setText(I18n.t(this,
+                        "快捷消息、模式注入、世界书与 Skills"));
+                buildExtensions();
                 break;
             case "prefs":
                 titleView.setText(I18n.t(this, "偏好设置"));
@@ -333,15 +414,33 @@ public class AiSettingsActivity extends Activity {
         profile.addView(avatarTile(profileName),
                 Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         LinearLayout profileTexts = Ui.col(this);
-        profileTexts.addView(Ui.text(this, profileName, 16, Ui.TEXT, true));
+        TextView profileNameViewL19 = Ui.text(this, profileName,
+                16, Ui.TEXT, true);
+        // Landscape21: assistant/model names single-line
+        // ellipsized with no full-text path in narrow panes.
+        profileNameViewL19.setMaxLines(2);
+        profileNameViewL19.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        profileNameViewL19.setContentDescription(profileName);
+        profileTexts.addView(profileNameViewL19);
         TextView profileSub = Ui.text(this,
                 defModel.isEmpty() ? "未设置默认模型"
                         : (defProvider != null ? safe(defProvider.name) + " / " : "")
                         + defModel,
                 12, Ui.MUTED, false);
-        profileSub.setSingleLine(true);
+        profileSub.setMaxLines(2);
         profileSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        profileSub.setContentDescription(profileSub.getText());
         profileTexts.addView(profileSub);
+        Ui.forwardTapToParent(profileTexts);
+        profileTexts.setOnLongClickListener(v -> {
+            if (!Ui.isTruncated(profileNameViewL19)
+                    && !Ui.isTruncated(profileSub)) return false;
+            Ui.showInfoDialog(this, "完整信息",
+                    profileNameViewL19.getText() + "\n"
+                            + profileSub.getText());
+            return true;
+        });
         LinearLayout.LayoutParams profileTextP = Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         profileTextP.setMargins(0, 0, 0, 0);
@@ -353,7 +452,8 @@ public class AiSettingsActivity extends Activity {
         profile.setOnClickListener(v -> show("assistants", ""));
         list.addView(profile);
         list.addView(sectionHeader("模型与助手", null, null));
-        list.addView(entryRow(R.drawable.ic_model, "供应商",
+        List<View> modelRows = new ArrayList<>();
+        modelRows.add(entryRow(R.drawable.ic_model, "供应商",
                 providers.isEmpty() ? "还没有供应商，点这里添加"
                         : providers.size() + " 个 · " + enabledProviders + " 个已启用"
                         + (defModel.isEmpty() ? " · 未设默认模型"
@@ -362,34 +462,185 @@ public class AiSettingsActivity extends Activity {
                 () -> show("providers", "")));
 
         Assistant current = store.assistant(store.currentAssistantId());
-        list.addView(entryRow(R.drawable.ic_sparkle, "助手",
+        modelRows.add(entryRow(R.drawable.ic_sparkle, "助手",
                 current != null ? "当前：" + safe(current.name)
                         : "未选择助手",
                 () -> show("assistants", "")));
 
+        addListRows(modelRows);
         list.addView(sectionHeader("工具", null, null));
-        list.addView(entryRow(R.drawable.ic_lock, "工具权限",
+        List<View> toolRows = new ArrayList<>();
+        toolRows.add(entryRow(R.drawable.ic_lock, "工具权限",
                 "当前：" + store.toolPermissionSummary(),
                 () -> show("permissions", "")));
 
         List<McpServer> servers = store.mcpServers();
         int enabled = 0;
         for (McpServer srv : servers) if (srv.enabled) enabled++;
-        list.addView(entryRow(R.drawable.ic_server, "MCP 服务器",
+        toolRows.add(entryRow(R.drawable.ic_server, "MCP 服务器",
                 servers.isEmpty() ? "内置工具已就绪，可添加外部服务器"
                         : servers.size() + " 个服务器 · " + enabled + " 个已启用",
                 () -> show("mcp", "")));
 
+        int extCount = store.extensions(AiStore.EXT_QUICK).size()
+                + store.extensions(AiStore.EXT_INJECT).size()
+                + store.extensions(AiStore.EXT_WORLD).size()
+                + store.extensions(AiStore.EXT_SKILLS).size();
+        toolRows.add(entryRow(R.drawable.ic_tools, "扩展管理",
+                extCount == 0 ? "快捷消息、模式注入、世界书、Skills"
+                        : extCount + " 条扩展",
+                () -> show("extensions", "")));
+
         int logCount = store.toolLogs().length();
-        list.addView(entryRow(R.drawable.ic_history, "工具调用记录",
+        toolRows.add(entryRow(R.drawable.ic_history, "工具调用记录",
                 logCount == 0 ? "暂无记录" : logCount + " 条记录",
                 () -> show("toollog", "")));
 
+        addListRows(toolRows);
         list.addView(sectionHeader("通用", null, null));
         list.addView(entryRow(R.drawable.ic_gear, "偏好设置",
                 "颜色模式、联网搜索、上下文压缩、通知",
                 () -> show("prefs", "")));
         list.addView(spacerH(24));
+    }
+
+    // ---------- Extensions (focus=extensions lands here, 270) ----------
+
+    private static final String[] EXT_KINDS = {
+            AiStore.EXT_QUICK, AiStore.EXT_INJECT,
+            AiStore.EXT_WORLD, AiStore.EXT_SKILLS};
+    private static final String[] EXT_LABELS = {
+            "快捷消息", "模式注入", "世界书", "Skills"};
+    private static final int[] EXT_ICONS = {
+            R.drawable.ic_comment, R.drawable.ic_sparkle,
+            R.drawable.ic_book, R.drawable.ic_layers};
+
+    private void buildExtensions() {
+        for (int tab = 0; tab < EXT_KINDS.length; tab++) {
+            final int t = tab;
+            List<AiStore.ExtensionItem> items =
+                    store.extensions(EXT_KINDS[tab]);
+            list.addView(sectionHeader(EXT_LABELS[tab] + " · "
+                    + items.size() + " 条", "+ 新增",
+                    () -> editExtensionSetting(t, null)));
+            if (items.isEmpty()) {
+                TextView empty = Ui.text(this,
+                        "暂无" + EXT_LABELS[tab], 13, Ui.MUTED, false);
+                empty.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+                list.addView(empty);
+            }
+            LinearLayout group = group();
+            List<View> extRows = new ArrayList<>();
+            for (int i = 0; i < items.size(); i++) {
+                extRows.add(extensionSettingRow(t, items.get(i)));
+            }
+            addRowsWithDividers(group, extRows);
+            list.addView(group);
+        }
+        list.addView(spacerH(24));
+    }
+
+    private View extensionSettingRow(int tab,
+                                     AiStore.ExtensionItem item) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        LinearLayout texts = Ui.col(this);
+        TextView name = Ui.text(this,
+                item.name == null || item.name.isEmpty()
+                        ? EXT_LABELS[tab] : item.name,
+                14, Ui.TEXT, false);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setContentDescription(name.getText());
+        texts.addView(name);
+        String preview = item.content == null ? ""
+                : item.content.trim().replace('\n', ' ');
+        if (preview.length() > 60) preview = preview.substring(0, 60) + "…";
+        if (tab == 2 && item.keywords != null
+                && !item.keywords.trim().isEmpty()) {
+            preview = "关键词：" + item.keywords.trim() + " · " + preview;
+        }
+        TextView sub = Ui.text(this, preview, 12, Ui.MUTED, false);
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setContentDescription(preview);
+        row.setContentDescription(name.getText()
+                + (preview.isEmpty() ? "" : "，" + preview));
+        LinearLayout.LayoutParams sp = matchWrap();
+        sp.topMargin = Ui.dp(this, 2);
+        texts.addView(sub, sp);
+        row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (tab != 0) {
+            Switch toggle = styledSwitch(item.enabled, checked -> {
+                item.enabled = checked;
+                store.saveExtension(EXT_KINDS[tab], item);
+            });
+            toggle.setContentDescription(item.name + "开关");
+            row.addView(toggle);
+        }
+        Ui.addRipple(row, 0);
+        row.setClickable(true);
+        row.setOnClickListener(v -> editExtensionSetting(tab, item));
+        row.setOnLongClickListener(v -> {
+            confirm("删除" + EXT_LABELS[tab],
+                    "删除「" + item.name + "」？", "删除", true, () -> {
+                        store.deleteExtension(EXT_KINDS[tab], item.id);
+                        show("extensions", "");
+                    });
+            return true;
+        });
+        return row;
+    }
+
+    private void editExtensionSetting(int tab,
+                                      AiStore.ExtensionItem existing) {
+        boolean isNew = existing == null;
+        AiStore.ExtensionItem item = isNew
+                ? new AiStore.ExtensionItem() : existing;
+        LinearLayout form = Ui.col(this);
+        EditText nameInput = Ui.input(this, "名称（可空，自动取首行）",
+                isNew ? "" : safe(item.name));
+        form.addView(nameInput);
+        EditText contentInput = Ui.input(this,
+                tab == 0 ? "要发送的消息内容"
+                        : tab == 1 ? "注入的提示词，如：始终用表格回答"
+                        : tab == 2 ? "条目内容，如：主角叫小明，住在…"
+                        : "技能说明，如：写代码时先给思路再给代码",
+                isNew ? "" : safe(item.content));
+        contentInput.setSingleLine(false);
+        contentInput.setMinLines(4);
+        contentInput.setMaxLines(10);
+        contentInput.setGravity(Gravity.TOP | Gravity.START);
+        LinearLayout.LayoutParams cp = matchWrap();
+        cp.topMargin = Ui.dp(this, 12);
+        form.addView(contentInput, cp);
+        EditText keywordInput = null;
+        if (tab == 2) {
+            keywordInput = Ui.input(this, "触发关键词（逗号分隔，可空）",
+                    isNew ? "" : safe(item.keywords));
+            LinearLayout.LayoutParams kp = matchWrap();
+            kp.topMargin = Ui.dp(this, 12);
+            form.addView(keywordInput, kp);
+        }
+        final EditText keywords = keywordInput;
+        Ui.showDialog(this,
+                (isNew ? "新增" : "编辑") + EXT_LABELS[tab], null, form,
+                new String[]{"取消", "保存"}, null,
+                new Ui.DialogButton[]{null, () -> {
+                    String content = contentInput.getText().toString().trim();
+                    if (content.isEmpty()) {
+                        Ui.toast(this, "内容不能为空");
+                        return;
+                    }
+                    item.name = nameInput.getText().toString().trim();
+                    item.content = content;
+                    if (keywords != null) {
+                        item.keywords = keywords.getText().toString().trim();
+                    }
+                    store.saveExtension(EXT_KINDS[tab], item);
+                    show("extensions", "");
+                    Ui.toast(this, "已保存" + EXT_LABELS[tab]);
+                }});
     }
 
     private void buildPrefs() {
@@ -445,7 +696,17 @@ public class AiSettingsActivity extends Activity {
         LinearLayout notifyGroup = group();
         notifyGroup.addView(switchRow("回复完成通知",
                 "AI 生成完发系统通知", store.notifyOnDone(),
-                checked -> store.setNotifyOnDone(checked)));
+                checked -> {
+                    store.setNotifyOnDone(checked);
+                    if (checked && android.os.Build.VERSION.SDK_INT >= 33
+                            && checkSelfPermission(
+                                    "android.permission.POST_NOTIFICATIONS")
+                                    != android.content.pm.PackageManager
+                                            .PERMISSION_GRANTED) {
+                        requestPermissions(new String[]{
+                                "android.permission.POST_NOTIFICATIONS"}, 44);
+                    }
+                }));
         list.addView(notifyGroup);
 
         list.addView(sectionHeader("常规", null, null));
@@ -466,7 +727,13 @@ public class AiSettingsActivity extends Activity {
                 WebSearch.PROVIDER_LABELS,
                 java.util.Arrays.asList(WebSearch.PROVIDERS)
                         .indexOf(store.webSearchProvider()),
-                idx -> store.setWebSearchProvider(WebSearch.PROVIDERS[idx])));
+                idx -> {
+                    // Audit P2-71: picking a provider enables
+                    // web search; refresh so the switch shows it.
+                    store.setWebSearchProvider(WebSearch.PROVIDERS[idx]);
+                    store.setWebSearchOn(true);
+                    refreshKeepingScroll();
+                }));
         list.addView(netGroup);
 
 
@@ -510,10 +777,11 @@ public class AiSettingsActivity extends Activity {
                     "点右上角加号，填好 Base URL 和 Key 就能用。"));
             list.addView(spacerH(10));
         } else {
+            List<View> providerRows = new ArrayList<>();
             for (int i = 0; i < providers.size(); i++) {
-                if (i > 0) list.addView(Ui.divider(this));
-                list.addView(providerRow(providers.get(i)));
+                providerRows.add(providerRow(providers.get(i)));
             }
+            addRowsWithDividers(list, providerRows);
         }
         list.addView(spacerH(24));
     }
@@ -607,8 +875,8 @@ public class AiSettingsActivity extends Activity {
         LinearLayout col = Ui.col(this);
         col.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         TextView titleView = Ui.text(this, title, 14, Ui.TEXT, true);
-        titleView.setSingleLine(true);
-        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Landscape21: wrap instead of single-line ellipsize
+        // (narrow pane / large font cut the category name).
         col.addView(titleView);
         TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
         subView.setLineSpacing(0, 1.35f);
@@ -657,12 +925,18 @@ public class AiSettingsActivity extends Activity {
             return;
         }
         SimpleDateFormat format = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA);
+        List<View> logRows = new ArrayList<>();
         for (int i = 0; i < logs.length(); i++) {
             JSONObject entry = logs.optJSONObject(i);
             if (entry == null) continue;
             LinearLayout box = Ui.col(this);
             box.setBackground(null);
             box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+            // Landscape19: args ellipsized at three lines with
+            // no way to read the rest; the row now opens the
+            // full record (filled in below once text exists).
+            Ui.addRipple(box, 0);
+            box.setClickable(true);
             LinearLayout head = Ui.row(this);
             TextView tool = Ui.text(this, safe(entry.optString("tool", "")),
                     14, Ui.TEXT, true);
@@ -698,9 +972,19 @@ public class AiSettingsActivity extends Activity {
                 argsP.topMargin = Ui.dp(this, 4);
                 box.addView(argsView, argsP);
             }
-            LinearLayout.LayoutParams rowP = matchWrap();
-            list.addView(box, rowP);
+            final String logToolL19 = safe(entry.optString("tool", ""));
+            final String logMetaL19 = meta;
+            final String logArgsL19 = args;
+            box.setContentDescription(logToolL19 + "，" + logMetaL19
+                    + (logArgsL19.isEmpty() ? ""
+                            : "，" + logArgsL19));
+            box.setOnClickListener(v -> Ui.showInfoDialog(this,
+                    logToolL19.isEmpty() ? "工具调用" : logToolL19,
+                    logMetaL19 + (logArgsL19.isEmpty() ? ""
+                            : "\n\n" + logArgsL19)));
+            logRows.add(box);
         }
+        addListRows(logRows);
         list.addView(spacerH(24));
     }
 
@@ -744,18 +1028,22 @@ public class AiSettingsActivity extends Activity {
                         12.5f, Ui.MUTED, false);
                 empty.setPadding(Ui.dp(this, 4), Ui.dp(this, 2),
                         Ui.dp(this, 4), Ui.dp(this, 10));
+                // Landscape19: clickable line measured ~30dp.
+                empty.setMinHeight(Ui.dp(this, 44));
+                empty.setGravity(Gravity.CENTER_VERTICAL);
                 empty.setClickable(true);
                 Ui.addRipple(empty, 8);
                 empty.setOnClickListener(v -> show("provider", safe(p.id)));
                 list.addView(empty, matchWrap());
                 continue;
             }
+            List<View> modelRows = new ArrayList<>();
             for (String model : models) {
                 if (rendered >= pickerRowsShown) break;
                 rendered++;
                 boolean isDefault = safe(p.id).equals(defProviderId)
                         && model.equals(defModel);
-                list.addView(modelRow(model, isDefault, () -> {
+                modelRows.add(modelRow(model, isDefault, () -> {
                     if (!p.enabled) {
                         p.enabled = true;
                         store.saveProvider(p, null);
@@ -765,6 +1053,7 @@ public class AiSettingsActivity extends Activity {
                     show("picker", "");
                 }, null));
             }
+            addListRows(modelRows);
         }
         addPickerMoreButton(rendered, totalModels);
     }
@@ -790,10 +1079,21 @@ public class AiSettingsActivity extends Activity {
         box.setBackground(null);
         Ui.addRipple(box, 0);
         box.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        // Landscape19: a plain model row measured ~34dp
+        // (8+18+8), under the touch floor.
+        box.setMinimumHeight(Ui.dp(this, 48));
+        box.setGravity(Gravity.CENTER_VERTICAL);
         box.setClickable(true);
         TextView name = Ui.text(this, model, 14, Ui.TEXT, isDefault);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setContentDescription(model);
+        box.setContentDescription(model);
+        box.setOnLongClickListener(v -> {
+            if (!Ui.isTruncated(name)) return false;
+            Ui.showInfoDialog(this, "模型", model);
+            return true;
+        });
         box.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (isDefault) {
             box.addView(tagView("默认", Ui.BLUE_SOFT, Ui.BLUE_DARK));
@@ -837,8 +1137,10 @@ public class AiSettingsActivity extends Activity {
         p.bottomMargin = Ui.dp(this, 6);
         row.setLayoutParams(p);
         TextView t = Ui.text(this, title, 13, Ui.MUTED, true);
-        t.setSingleLine(true);
-        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Landscape21: section titles (incl. user-named
+        // providers) ellipsized single-line; wrap like
+        // Ui.sectionTitle instead.
+        t.setContentDescription(title);
         row.addView(t, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (actionLabel != null && action != null) {
             TextView btn = Ui.textBtn(this, actionLabel, actionLabel);
@@ -898,7 +1200,11 @@ public class AiSettingsActivity extends Activity {
         tag.setGravity(Gravity.CENTER);
         tag.setSingleLine(true);
         tag.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        tag.setMaxWidth(Ui.dp(this, 190));
+        // 298b: supplier/model tags truncated at 190dp on
+        // tablets whose rows had hundreds of dp spare.
+        tag.setMaxWidth(Ui.dp(this,
+                Ui.columnCount(this) >= 3 ? 320
+                        : Ui.twoColumn(this) ? 260 : 190));
         tag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
         tag.setContentDescription(label);
         tag.setBackground(Ui.bg(bg, Ui.R_SELECT, this));
@@ -1007,12 +1313,17 @@ public class AiSettingsActivity extends Activity {
         row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         LinearLayout texts = Ui.col(this);
         TextView labelView = Ui.text(this, label, 14, Ui.TEXT, false);
-        labelView.setSingleLine(true);
+        // Landscape21: label single-line + sub two-line both
+        // ellipsized with no full-text path; long-press the
+        // text block (row tap still toggles).
+        labelView.setMaxLines(2);
         labelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         labelView.setContentDescription(label);
         texts.addView(labelView);
+        final TextView[] subRefL21 = new TextView[1];
         if (sub != null && !sub.isEmpty()) {
             TextView s = Ui.text(this, sub, 12, Ui.MUTED, false);
+            subRefL21[0] = s;
             s.setMaxLines(2);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
             s.setContentDescription(sub);
@@ -1020,6 +1331,16 @@ public class AiSettingsActivity extends Activity {
             sp.topMargin = Ui.dp(this, 2);
             texts.addView(s, sp);
         }
+        Ui.forwardTapToParent(texts);
+        texts.setOnLongClickListener(v -> {
+            boolean cutL21 = Ui.isTruncated(labelView)
+                    || (subRefL21[0] != null
+                            && Ui.isTruncated(subRefL21[0]));
+            if (!cutL21) return false;
+            Ui.showInfoDialog(this, label,
+                    sub == null ? label : label + "\n" + sub);
+            return true;
+        });
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Switch sw = styledSwitch(initial, setter);
         row.addView(sw);
@@ -1054,6 +1375,14 @@ public class AiSettingsActivity extends Activity {
         Ui.showDialog(this, title, message, confirmLabel, danger, action::run);
     }
 
+    /** s.toString().trim().length() > 0 without copying s. */
+    private static boolean hasNonSpace(CharSequence s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > ' ') return true;
+        }
+        return false;
+    }
+
     private static String safe(String s) {
         return s == null ? "" : s;
     }
@@ -1078,8 +1407,14 @@ public class AiSettingsActivity extends Activity {
         return true;
     }
 
+    // Compiled once (303 hot-path6): summary runs per
+    // assistant row on every list rebuild.
+    private static final java.util.regex.Pattern WS_RUN_H6 =
+            java.util.regex.Pattern.compile("\\s+");
+
     private static String summary(String s, int max) {
-        String t = safe(s).replaceAll("\\s+", " ").trim();
+        String t = WS_RUN_H6.matcher(safe(s))
+                .replaceAll(" ").trim();
         if (t.isEmpty()) return "（无系统提示词）";
         return t.length() <= max ? t : t.substring(0, max) + "…";
     }
@@ -1131,6 +1466,7 @@ public class AiSettingsActivity extends Activity {
         TextView name = Ui.text(this, safe(p.name), 15, Ui.TEXT, true);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setContentDescription(safe(p.name));
         texts.addView(name);
         int modelCount = p.models == null ? 0 : p.models.size();
         String host = hostOf(p.baseUrl);
@@ -1144,6 +1480,8 @@ public class AiSettingsActivity extends Activity {
         TextView sub = Ui.text(this, meta.toString(), 12, Ui.MUTED, false);
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setContentDescription(meta.toString());
+        box.setContentDescription(safe(p.name) + "，" + meta);
         LinearLayout.LayoutParams sp = matchWrap();
         sp.topMargin = Ui.dp(this, 3);
         texts.addView(sub, sp);
@@ -1159,6 +1497,9 @@ public class AiSettingsActivity extends Activity {
         // The tag HorizontalScrollView consumes taps; forward them
         // so the whole row opens the provider like RikkaHub.
         texts.setOnClickListener(openProvider);
+        // Landscape19: texts covers most of the row and its
+        // click listener swallowed the long-press menu.
+        texts.setOnLongClickListener(v -> box.performLongClick());
         box.setOnLongClickListener(v -> {
             List<Ui.MenuItem> items = new ArrayList<>();
             items.add(new Ui.MenuItem(R.drawable.ic_edit, "打开详情",
@@ -1204,6 +1545,29 @@ public class AiSettingsActivity extends Activity {
     private AiStore.ModelConfig workingConfig(String model) {
         AiStore.ModelConfig c = workingConfigs.get(model);
         return c != null ? c : AiStore.inferModelConfig(model);
+    }
+
+    // Inferred-config memo (306 hot-path8): modelDetailRow
+    // re-inferred capabilities for its tag row on every
+    // render (lowercase + ~30 contains scans + a fresh
+    // ModelConfig with two lists), although it had just
+    // resolved workingConfig above and the tag row reads
+    // the inferred values specifically. inferModelConfig
+    // is a pure function of the model id and the tag row
+    // only reads it, so memoising by id is exact. Bounded:
+    // a provider switch to a huge fetched list clears it
+    // rather than growing without limit.
+    private final java.util.Map<String, AiStore.ModelConfig>
+            inferCacheH8 = new java.util.HashMap<>();
+
+    private AiStore.ModelConfig inferredConfigH8(String model) {
+        AiStore.ModelConfig c = inferCacheH8.get(model);
+        if (c == null) {
+            if (inferCacheH8.size() >= 512) inferCacheH8.clear();
+            c = AiStore.inferModelConfig(model);
+            inferCacheH8.put(model, c);
+        }
+        return c;
     }
 
     private void buildProviderDetail() {
@@ -1400,12 +1764,9 @@ public class AiSettingsActivity extends Activity {
                 Ui.notice(this, "还没有 Key");
                 return;
             }
-            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                    getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("API Key", key));
-                Ui.notice(this, "已复制 Key");
-            }
+            Ui.notice(this, Ui.copyToClipboard(
+                    this, "API Key", key, true)
+                    ? "已复制 Key" : "复制失败，剪贴板不可用");
         });
         keyRow.addView(copyKeyBtn);
         box.addView(keyRow, matchWrap());
@@ -1432,7 +1793,10 @@ public class AiSettingsActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence cs, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence cs, int a, int b, int c) {}
             @Override public void afterTextChanged(android.text.Editable ed) {
-                if (pendingClearKey && ed.toString().trim().length() > 0) {
+                // Scan in place (296 hot-path): toString().trim()
+                // copied the whole key on every keystroke just
+                // to test non-emptiness. trim() strips <= ' '.
+                if (pendingClearKey && hasNonSpace(ed)) {
                     pendingClearKey = false;
                     refreshKeyRow();
                 }
@@ -1731,6 +2095,30 @@ public class AiSettingsActivity extends Activity {
         return tile;
     }
 
+    /** Search + capability-filter match for one fetched
+     *  model, using the dialog's lower/inferred caches. */
+    private static boolean matchesModel(
+            String model, String query,
+            java.util.Map<String, String> modelLower,
+            java.util.Map<String, AiStore.ModelConfig> modelCfg,
+            int activeFilter) {
+        if (!query.isEmpty() && !modelLower
+                .computeIfAbsent(model, m -> m.toLowerCase(Locale.US))
+                .contains(query)) {
+            return false;
+        }
+        // No capability filter (the common search case): the
+        // inferred config would be computed and discarded for
+        // every model on every keystroke (291 hot-path).
+        if (activeFilter == 0) return true;
+        AiStore.ModelConfig c = modelCfg.computeIfAbsent(
+                model, AiStore::inferModelConfig);
+        if (activeFilter == 1 && !c.capChat) return false;
+        if (activeFilter == 2 && !c.supportsVision()) return false;
+        if (activeFilter == 3 && !c.capTools) return false;
+        return activeFilter != 4 || c.capReasoning;
+    }
+
     private void renderModelRows() {
         if (modelListView == null) return;
         modelListView.removeAllViews();
@@ -1830,7 +2218,7 @@ public class AiSettingsActivity extends Activity {
         LinearLayout tagRow = Ui.row(this);
         LinearLayout.LayoutParams tagP = matchWrap();
         tagP.topMargin = Ui.dp(this, 6);
-        addCapabilityTags(tagRow, cfg);
+        addCapabilityTags(tagRow, inferredConfigH8(model));
         texts.addView(tagRow, tagP);
         box.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "模型操作");
@@ -1856,14 +2244,18 @@ public class AiSettingsActivity extends Activity {
             items.add(new Ui.MenuItem(R.drawable.ic_check, "设为默认",
                     () -> setDefaultModel(model)));
         }
-        items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除模型", true, () -> {
-            workingModels.remove(model);
-            workingConfigs.remove(model);
-            renderModelRows();
-            if (isDefault) {
-                Ui.notice(this, "已移除默认模型，保存后自动切换到第一个模型");
-            }
-        }));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "删除模型", true, () ->
+            confirm("删除模型？",
+                    "从这个供应商移除「" + model + "」"
+                            + (isDefault
+                                    ? "（当前默认，保存后自动切换到第一个模型）"
+                                    : "")
+                            + "？保存后生效。",
+                    "删除", true, () -> {
+                        workingModels.remove(model);
+                        workingConfigs.remove(model);
+                        renderModelRows();
+                    })));
         Ui.showMenu(this, anchor, model, items, false);
     }
 
@@ -1879,38 +2271,122 @@ public class AiSettingsActivity extends Activity {
         sheetBg.setCornerRadii(new float[]{sheetR, sheetR, sheetR, sheetR,
                 0, 0, 0, 0});
         panel.setBackground(sheetBg);
-        panel.setPadding(Ui.dp(this, 20), Ui.dp(this, 10),
+        // Landscape15: top padding 10->2dp because the
+        // handle below is now the shared 16dp draggable
+        // wrap (was a decorative 4dp bar that looked
+        // draggable but did nothing, unlike every other
+        // sheet). Header total: 2+16+2=20dp, less than
+        // the old 10+4+12=26dp; compact 0+16+0=16dp,
+        // same as the old compact trim.
+        panel.setPadding(Ui.dp(this, 20), Ui.dp(this, 2),
                 Ui.dp(this, 20), Ui.dp(this, 20));
         // Bottom double-line fix: sheet extends into the nav-bar
         // inset with the same colour, no contrasting strip/line.
-        Ui.safeBottom(panel);
-        View handle = new View(this);
-        handle.setBackground(Ui.bg(Ui.BORDER, 999, this));
-        LinearLayout.LayoutParams hp = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 4));
-        hp.gravity = Gravity.CENTER_HORIZONTAL;
-        hp.bottomMargin = Ui.dp(this, 12);
+        Ui.safeBottomOnly(panel);
+        View handle = Ui.sheetHandle(this, panel,
+                dialog::dismiss, Ui.BORDER, 16);
+        LinearLayout.LayoutParams hp = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 16));
+        hp.bottomMargin = Ui.dp(this, 2);
         panel.addView(handle, hp);
         ScrollView sheetScroll = new ScrollView(this);
         sheetScroll.setVerticalScrollBarEnabled(false);
         sheetScroll.addView(content);
-        int sheetCap = (int) (getResources().getDisplayMetrics()
-                .heightPixels * 0.82f);
         panel.addView(sheetScroll, Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        sheetScroll.post(() -> {
-            if (sheetScroll.getHeight() > sheetCap) {
+        // Cap re-derived per layout (vc294): rotating with the
+        // sheet open kept the old orientation's 82% cap, so a
+        // portrait-opened sheet overflowed phone landscape and
+        // a landscape one stayed short in portrait. WRAP again
+        // when the content fits the new cap.
+        Runnable capSheet294 = () -> {
+            int capSheetH294 = (int) (Ui.windowHeightPx(this)
+                    * 0.82f);
+            ViewGroup.LayoutParams lpSheet294 =
+                    sheetScroll.getLayoutParams();
+            if (lpSheet294 == null) return;
+            // Content height, not viewport height: once capped
+            // the viewport equals the cap and a viewport test
+            // would flip back to WRAP and oscillate.
+            int contentH294 = sheetScroll.getChildCount() > 0
+                    ? sheetScroll.getChildAt(0).getHeight() : 0;
+            int wantSheet294 = contentH294 > capSheetH294
+                    ? capSheetH294
+                    : ViewGroup.LayoutParams.WRAP_CONTENT;
+            if (lpSheet294.height != wantSheet294
+                    && sheetScroll.getHeight() > 0) {
                 sheetScroll.setLayoutParams(Ui.lp(
-                        ViewGroup.LayoutParams.MATCH_PARENT, sheetCap));
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        wantSheet294));
             }
-        });
+        };
+        sheetScroll.post(capSheet294);
+        panel.addOnLayoutChangeListener(
+                (pv294, pl294, pt294, pr294, pb294,
+                        pol294, pot294, por294, pob294) -> {
+                    capSheet294.run();
+                    if (!dialog.isShowing()) return;
+                    android.view.Window win294 =
+                            dialog.getWindow();
+                    if (win294 == null) return;
+                    // 880dp at >=1080dp like Ui/Ai sheets
+                    // (297): this sheet alone stayed 720dp.
+                    int wantW294 = Math.min(
+                            Ui.windowWidthPx(this),
+                            Ui.dp(this, Ui.columnCount(this) >= 3
+                                    ? 880 : Ui.twoColumn(this)
+                                    ? 720 : 560));
+                    // Compact-height trim re-derived (297):
+                    // handle gap + top padding baked at open
+                    // ate short landscape height after
+                    // rotating with the sheet up.
+                    boolean sheetCompact297 =
+                            Ui.isCompactHeight(this);
+                    int sheetTop297 = Ui.dp(this,
+                            sheetCompact297 ? 0 : 2);
+                    if (panel.getPaddingTop() != sheetTop297) {
+                        panel.setPadding(panel.getPaddingLeft(),
+                                sheetTop297,
+                                panel.getPaddingRight(),
+                                panel.getPaddingBottom());
+                    }
+                    ViewGroup.LayoutParams handleLp297 =
+                            handle.getLayoutParams();
+                    if (handleLp297 instanceof
+                            LinearLayout.LayoutParams) {
+                        LinearLayout.LayoutParams handleLlp297 =
+                                (LinearLayout.LayoutParams)
+                                        handleLp297;
+                        int handleGap297 = Ui.dp(this,
+                                sheetCompact297 ? 0 : 2);
+                        if (handleLlp297.bottomMargin
+                                != handleGap297) {
+                            handleLlp297.bottomMargin =
+                                    handleGap297;
+                            handle.setLayoutParams(
+                                    handleLlp297);
+                        }
+                    }
+                    if (win294.getAttributes().width != wantW294) {
+                        win294.setLayout(wantW294,
+                                ViewGroup.LayoutParams
+                                        .WRAP_CONTENT);
+                    }
+                });
         dialog.setContentView(panel);
         android.view.Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(
                     new android.graphics.drawable.ColorDrawable(0));
-            window.setGravity(Gravity.BOTTOM);
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
+            window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            // Tablet cap matches Ui's sheet (720dp, 880dp
+            // very wide); window width for split-screen.
+            window.setLayout(Math.min(Ui.windowWidthPx(this),
+                            Ui.dp(this, Ui.columnCount(this) >= 3
+                                    ? 880 : Ui.twoColumn(this)
+                                    ? 720 : 560)),
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             window.setWindowAnimations(android.R.style.Animation_InputMethod);
             window.setNavigationBarColor(Ui.CARD);
@@ -1953,7 +2429,7 @@ public class AiSettingsActivity extends Activity {
         LinearLayout.LayoutParams frp = matchWrap();
         frp.topMargin = Ui.dp(this, 12);
         frp.bottomMargin = Ui.dp(this, 8);
-        content.addView(filterRow, frp);
+        content.addView(Ui.capped(this, filterRow, 640), frp);
         LinearLayout selectRow = Ui.row(this);
         LinearLayout.LayoutParams srp = matchWrap();
         srp.bottomMargin = Ui.dp(this, 4);
@@ -1965,12 +2441,23 @@ public class AiSettingsActivity extends Activity {
         rowsScroll.addView(rows);
         rowsScroll.setLayoutParams(Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                Math.min(Ui.dp(this, 300), (int) (getResources()
-                        .getDisplayMetrics().heightPixels * 0.38f))));
+                Math.min(Ui.dp(this, 300),
+                        (int) (Ui.windowHeightPx(this) * 0.38f))));
         content.addView(rowsScroll);
 
         final List<String> available = new ArrayList<>();
         final java.util.Set<String> selected = new java.util.HashSet<>();
+        // Per-model lowercased id + inferred capability,
+        // cached for this dialog: renderRows scans the whole
+        // fetched list (can be 1000+ models) on every
+        // debounced search keystroke / filter tap, and used
+        // to re-lowercase and re-infer every model each time
+        // even for rows past the shown page. inferModelConfig
+        // is a pure function of the model id.
+        final java.util.Map<String, String> modelLower =
+                new java.util.HashMap<>();
+        final java.util.Map<String, AiStore.ModelConfig> modelCfg =
+                new java.util.HashMap<>();
         final TextView[] confirmRef = new TextView[1];
         final int[] rowsShown = {MODEL_PAGE_SIZE};
         Runnable renderRows = () -> {
@@ -1981,14 +2468,26 @@ public class AiSettingsActivity extends Activity {
                     new java.util.HashSet<>(workingModels);
             int matched = 0;
             int shown = 0;
+            java.util.List<View> modelRows297 =
+                    new java.util.ArrayList<>();
             for (String model : available) {
-                if (!query.isEmpty()
-                        && !model.toLowerCase(Locale.US).contains(query)) continue;
-                AiStore.ModelConfig cfg = AiStore.inferModelConfig(model);
-                if (activeFilter[0] == 1 && !cfg.capChat) continue;
-                if (activeFilter[0] == 2 && !cfg.supportsVision()) continue;
-                if (activeFilter[0] == 3 && !cfg.capTools) continue;
-                if (activeFilter[0] == 4 && !cfg.capReasoning) continue;
+                if (!query.isEmpty() && !modelLower
+                        .computeIfAbsent(model,
+                                m -> m.toLowerCase(Locale.US))
+                        .contains(query)) continue;
+                if (activeFilter[0] != 0) {
+                    // Skipped entirely with no capability filter
+                    // (291 hot-path, same as matchesModel).
+                    AiStore.ModelConfig cfg = modelCfg
+                            .computeIfAbsent(model,
+                                    AiStore::inferModelConfig);
+                    if (activeFilter[0] == 1 && !cfg.capChat) continue;
+                    if (activeFilter[0] == 2
+                            && !cfg.supportsVision()) continue;
+                    if (activeFilter[0] == 3 && !cfg.capTools) continue;
+                    if (activeFilter[0] == 4
+                            && !cfg.capReasoning) continue;
+                }
                 matched++;
                 if (shown >= rowsShown[0]) continue;
                 shown++;
@@ -2012,11 +2511,26 @@ public class AiSettingsActivity extends Activity {
                         already ? Ui.MUTED : Ui.TEXT, false);
                 name.setSingleLine(true);
                 name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                // Landscape21: paired/tripled cells ellipsized
+                // the model being ticked, full name nowhere;
+                // long-press the row (tap still ticks).
+                name.setContentDescription(model);
+                row.setOnLongClickListener(v -> {
+                    if (!Ui.isTruncated(name)) return false;
+                    Ui.showInfoDialog(this, "完整模型名", model);
+                    return true;
+                });
                 texts.addView(name);
                 LinearLayout tagRow = Ui.row(this);
                 LinearLayout.LayoutParams tagP = matchWrap();
                 tagP.topMargin = Ui.dp(this, 4);
-                addCapabilityTags(tagRow, cfg);
+                // Reuse the dialog's inferred-config cache
+                // (306 hot-path8): this row re-inferred on
+                // every search keystroke even when the
+                // capability filter had just computed it.
+                addCapabilityTags(tagRow, modelCfg
+                        .computeIfAbsent(model,
+                                AiStore::inferModelConfig));
                 if (already) {
                     tagRow.addView(Ui.spacer(this, 5, 1));
                     tagRow.addView(tagView("已添加", Ui.TRACK, Ui.MUTED));
@@ -2045,7 +2559,14 @@ public class AiSettingsActivity extends Activity {
                         }
                     });
                 }
-                rows.addView(row, matchWrap());
+                modelRows297.add(row);
+            }
+            // Model rows pair/triple in the 720/880dp sheet
+            // (297): one stretched column scrolled in
+            // landscape with the checkbox far from the name.
+            if (!modelRows297.isEmpty()) {
+                Ui.addRows(rows, modelRows297,
+                        Ui.columnCount(this));
             }
             if (shown == 0) {
                 TextView empty = Ui.text(this,
@@ -2069,19 +2590,9 @@ public class AiSettingsActivity extends Activity {
             }
         };
         renderRowsHolder[0] = renderRows;
-        // 全选 / 取消全选 over the current filter+search result.
-        java.util.function.Predicate<String> matchesFilter = model -> {
-            String q = search.getText().toString().trim()
-                    .toLowerCase(Locale.US);
-            if (!q.isEmpty() && !model.toLowerCase(Locale.US).contains(q)) {
-                return false;
-            }
-            AiStore.ModelConfig c = AiStore.inferModelConfig(model);
-            if (activeFilter[0] == 1 && !c.capChat) return false;
-            if (activeFilter[0] == 2 && !c.supportsVision()) return false;
-            if (activeFilter[0] == 3 && !c.capTools) return false;
-            return activeFilter[0] != 4 || c.capReasoning;
-        };
+        // 全选 / 取消全选 over the current filter+search
+        // result; matching itself is matchesModel() below,
+        // called with the query computed once per tap.
         Runnable syncConfirm = () -> {
             if (confirmRef[0] != null) {
                 confirmRef[0].setText(selected.isEmpty()
@@ -2091,24 +2602,45 @@ public class AiSettingsActivity extends Activity {
         ImageView selectAllIcon = new ImageView(this);
         selectAllIcon.setImageResource(R.drawable.ic_select_all);
         selectAllIcon.setColorFilter(Ui.TEXT);
-        int saiPad = Ui.dp(this, 4);
+        // Landscape19: the icon beside 全选 was a dead zone
+        // (28dp, no listener; the row itself is not
+        // clickable). 44dp target, same 20dp glyph, forwards
+        // to the 全选 action once it exists below.
+        int saiPad = Ui.dp(this, 12);
         selectAllIcon.setPadding(saiPad, saiPad, saiPad, saiPad);
-        selectRow.addView(selectAllIcon, Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28)));
+        selectAllIcon.setContentDescription("全选");
+        selectRow.addView(selectAllIcon, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         TextView selectAll = Ui.text(this, "全选", 13, Ui.BLUE_DARK, true);
         selectAll.setMinimumHeight(Ui.dp(this, 44));
+        // Landscape21: width under the 44dp floor.
+        selectAll.setMinimumWidth(Ui.dp(this, 44));
         selectAll.setGravity(Gravity.CENTER);
         selectAll.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
         Ui.addRipple(selectAll, Ui.R_SELECT);
         selectAll.setClickable(true);
         selectAll.setOnClickListener(v -> {
+            // Query + working set once, not per model: the
+            // old predicate re-read/trimmed/lowercased the
+            // search box and linear-scanned workingModels
+            // for every fetched model.
+            String q = search.getText().toString().trim()
+                    .toLowerCase(Locale.US);
+            java.util.Set<String> workingSet =
+                    new java.util.HashSet<>(workingModels);
             for (String model : available) {
-                if (!workingModels.contains(model) && matchesFilter.test(model)) {
+                if (!workingSet.contains(model) && matchesModel(
+                        model, q, modelLower, modelCfg,
+                        activeFilter[0])) {
                     selected.add(model);
                 }
             }
             syncConfirm.run();
             renderRows.run();
         });
+        selectAllIcon.setClickable(true);
+        Ui.addRipple(selectAllIcon, Ui.R_SELECT);
+        selectAllIcon.setOnClickListener(
+                v -> selectAll.performClick());
         selectRow.addView(selectAll);
         TextView selectNone = Ui.text(this, "取消全选", 13, Ui.MUTED, false);
         selectNone.setMinimumHeight(Ui.dp(this, 44));
@@ -2153,24 +2685,61 @@ public class AiSettingsActivity extends Activity {
         }
         final android.os.Handler searchHandler =
                 new android.os.Handler(android.os.Looper.getMainLooper());
-        final Runnable[] pendingSearch = new Runnable[1];
+        // Reused debounce task (293 hot-path): a fresh lambda
+        // + holder write per keystroke in the model search.
+        final Runnable pendingSearch = () -> {
+            // Sheet debounce outliving the page (back within
+            // 200ms) rebuilt a thousand-model list on a
+            // destroyed activity.
+            if (isFinishing() || isDestroyed()) return;
+            rowsShown[0] = MODEL_PAGE_SIZE;
+            renderRows.run();
+        };
         search.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
             @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
             @Override public void afterTextChanged(android.text.Editable e) {
                 // Debounce: typing in a thousand-model list must not
                 // re-render on every keystroke.
-                if (pendingSearch[0] != null) {
-                    searchHandler.removeCallbacks(pendingSearch[0]);
-                }
-                pendingSearch[0] = () -> {
-                    rowsShown[0] = MODEL_PAGE_SIZE;
-                    renderRows.run();
-                };
-                searchHandler.postDelayed(pendingSearch[0], 200);
+                searchHandler.removeCallbacks(pendingSearch);
+                searchHandler.postDelayed(pendingSearch, 200);
             }
         });
         renderRows.run();
+        // Rotation with the sheet open (297): model columns
+        // and the list height were baked at open, so a
+        // portrait-opened sheet kept one column + a 300dp
+        // list pushing manual input/buttons below the fold
+        // in landscape. Re-render only on a column flip.
+        final int[] modelColsState297 = {Ui.columnCount(this)};
+        content.addOnLayoutChangeListener(
+                (modelV297, modelL297, modelT297, modelR297,
+                        modelB297, modelOl297, modelOt297,
+                        modelOr297, modelOb297) -> {
+                    int modelColsWant297 =
+                            Ui.columnCount(this);
+                    if (modelColsWant297
+                            != modelColsState297[0]) {
+                        modelColsState297[0] =
+                                modelColsWant297;
+                        content.post(renderRows);
+                    }
+                    int rowsWantH297 = Math.min(
+                            Ui.dp(this, 300),
+                            (int) (Ui.windowHeightPx(this)
+                                    * 0.38f));
+                    ViewGroup.LayoutParams rowsLp297 =
+                            rowsScroll.getLayoutParams();
+                    if (rowsLp297 != null
+                            && Math.abs(rowsLp297.height
+                                    - rowsWantH297)
+                                    > Ui.dp(this, 2)) {
+                        rowsScroll.setLayoutParams(Ui.lp(
+                                ViewGroup.LayoutParams
+                                        .MATCH_PARENT,
+                                rowsWantH297));
+                    }
+                });
 
         LinearLayout manualRow = Ui.row(this);
         LinearLayout.LayoutParams mrp = matchWrap();
@@ -2230,7 +2799,7 @@ public class AiSettingsActivity extends Activity {
             if (dialogRef[0] != null) dialogRef[0].dismiss();
         });
         btnRow.addView(confirm, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        content.addView(btnRow, brp);
+        content.addView(Ui.capped(this, btnRow, 560), brp);
         dialogRef[0] = bottomSheet(content);
 
         // Fetch models fresh every time (no cache): saves the form
@@ -2256,13 +2825,19 @@ public class AiSettingsActivity extends Activity {
                         refreshBtn.setAlpha(1f);
                         if (isFinishing() || isDestroyed()) return;
                         available.clear();
+                        // HashSet dedup (290 hot-path): gateways
+                        // can list thousands of models and
+                        // List.contains made this O(n^2) on the
+                        // UI thread. Order is unchanged.
+                        java.util.HashSet<String> seenModels =
+                                new java.util.HashSet<>();
                         for (String m : fetched) {
-                            if (!available.contains(m)) available.add(m);
+                            if (seenModels.add(m)) available.add(m);
                         }
                         // Already-added models stay visible (ticked)
                         // even if the gateway no longer returns them.
                         for (String m : workingModels) {
-                            if (!available.contains(m)) available.add(m);
+                            if (seenModels.add(m)) available.add(m);
                         }
                         rowsShown[0] = MODEL_PAGE_SIZE;
                         java.text.SimpleDateFormat fmt =
@@ -2336,7 +2911,7 @@ public class AiSettingsActivity extends Activity {
             tabViews[i] = tab;
             tabBar.addView(tab, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         }
-        content.addView(tabBar, matchWrap());
+        content.addView(Ui.capped(this, tabBar, 560), matchWrap());
 
         // Basic
         LinearLayout basic = Ui.col(this);
@@ -2361,17 +2936,17 @@ public class AiSettingsActivity extends Activity {
             if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             typeRow.addView(chip, chipP);
         }
-        basic.addView(typeRow, matchWrap());
+        basic.addView(Ui.capped(this, typeRow, 560), matchWrap());
         basic.addView(fieldLabel("输入模态"));
         LinearLayout inRow = Ui.row(this);
         java.util.Set<String> inSel = new java.util.HashSet<>(cfg.inputModalities);
         addModalityChips(inRow, inSel);
-        basic.addView(inRow, matchWrap());
+        basic.addView(Ui.capped(this, inRow, 560), matchWrap());
         basic.addView(fieldLabel("输出模态"));
         LinearLayout outRow = Ui.row(this);
         java.util.Set<String> outSel = new java.util.HashSet<>(cfg.outputModalities);
         addModalityChips(outRow, outSel);
-        basic.addView(outRow, matchWrap());
+        basic.addView(Ui.capped(this, outRow, 560), matchWrap());
         basic.addView(fieldLabel("能力"));
         final boolean[] caps = {cfg.capChat, cfg.supportsVision(), cfg.capTools,
                 cfg.capReasoning};
@@ -2410,7 +2985,7 @@ public class AiSettingsActivity extends Activity {
             if (i > 0) chipP.setMarginStart(Ui.dp(this, 4));
             ctxRow.addView(chip, chipP);
         }
-        basic.addView(ctxRow, matchWrap());
+        basic.addView(Ui.capped(this, ctxRow, 560), matchWrap());
         LinearLayout.LayoutParams ccp = matchWrap();
         ccp.topMargin = Ui.dp(this, 8);
         basic.addView(ctxCustom, ccp);
@@ -2469,8 +3044,18 @@ public class AiSettingsActivity extends Activity {
         tabViews[0].setTextColor(Ui.TEXT);
         tabViews[0].setBackground(Ui.tabUnderline(this));
         pagesScroll.addView(pagesFrame);
+        // Page height follows the window (296 landscape
+        // audit): fixed 380dp/46% nested-scrolled in phone
+        // landscape and left tablet dialogs half empty.
         LinearLayout.LayoutParams psp = Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.min(Ui.dp(this, 380), (int) (getResources().getDisplayMetrics().heightPixels * 0.46f)));
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.isCompactHeight(this)
+                        ? Math.min(Ui.dp(this, 200),
+                                (int) (Ui.windowHeightPx(this)
+                                        * 0.5f))
+                        : Math.min(Ui.dp(this, 520),
+                                (int) (Ui.windowHeightPx(this)
+                                        * 0.58f)));
         psp.topMargin = Ui.dp(this, 8);
         content.addView(pagesScroll, psp);
 
@@ -2529,7 +3114,7 @@ public class AiSettingsActivity extends Activity {
             if (dialogRef[0] != null) dialogRef[0].dismiss();
         });
         btnRow.addView(saveBtn, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        content.addView(btnRow, brp);
+        content.addView(Ui.capped(this, btnRow, 560), brp);
         dialogRef[0] = bottomSheet(content);
     }
 
@@ -2782,9 +3367,12 @@ public class AiSettingsActivity extends Activity {
                     "新建一个助手，写好系统提示词就能用。"));
             list.addView(spacerH(10));
         } else {
+            List<View> assistantRows = new ArrayList<>();
             for (Assistant a : assistants) {
-                list.addView(assistantRow(a, safe(a.id).equals(currentId)));
+                assistantRows.add(assistantRow(a,
+                        safe(a.id).equals(currentId)));
             }
+            addListRows(assistantRows);
         }
         TextView note = Ui.text(this, "点行设为当前助手，点右侧图标编辑名称与系统提示词。",
                 12, Ui.MUTED, false);
@@ -2808,12 +3396,15 @@ public class AiSettingsActivity extends Activity {
         TextView name = Ui.text(this, safe(a.name), 15, Ui.TEXT, true);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setContentDescription(safe(a.name));
         nameRow.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (a.builtin) nameRow.addView(tagView("内置", Ui.TRACK, Ui.MUTED));
         texts.addView(nameRow);
         TextView sub = Ui.text(this, summary(a.systemPrompt, 56), 13, Ui.MUTED, false);
         sub.setMaxLines(2);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setContentDescription(sub.getText());
+        box.setContentDescription(safe(a.name) + "，" + sub.getText());
         sub.setLineSpacing(0, 1.35f);
         LinearLayout.LayoutParams sp = matchWrap();
         sp.topMargin = Ui.dp(this, 4);
@@ -2899,9 +3490,28 @@ public class AiSettingsActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void afterTextChanged(android.text.Editable s) {
-                String n = s.toString().trim();
-                avatarPreview.setText(n.isEmpty() ? "新"
-                        : n.substring(0, 1).toUpperCase(java.util.Locale.US));
+                // First non-space char in place (296 hot-path):
+                // toString().trim() copied the name and setText
+                // re-laid-out the avatar on every keystroke,
+                // even when the initial never changed. ASCII
+                // upper-casing matches toUpperCase(US) exactly;
+                // anything else keeps the old substring path
+                // (surrogates / expanding case mappings).
+                int i = 0;
+                while (i < s.length() && s.charAt(i) <= ' ') i++;
+                String initial;
+                if (i >= s.length()) {
+                    initial = "新";
+                } else if (s.charAt(i) < 128) {
+                    initial = String.valueOf(
+                            Character.toUpperCase(s.charAt(i)));
+                } else {
+                    initial = s.subSequence(i, i + 1).toString()
+                            .toUpperCase(java.util.Locale.US);
+                }
+                if (!initial.contentEquals(avatarPreview.getText())) {
+                    avatarPreview.setText(initial);
+                }
             }
         });
         if (editingAssistant.builtin) {
@@ -3028,7 +3638,9 @@ public class AiSettingsActivity extends Activity {
                         "添加一个 HTTP MCP 服务器，助手就能调用它提供的工具。"));
                 list.addView(spacerH(10));
             } else {
-                for (McpServer s : servers) list.addView(mcpRow(s));
+                List<View> mcpRows = new ArrayList<>();
+                for (McpServer s : servers) mcpRows.add(mcpRow(s));
+                addListRows(mcpRows);
             }
         }
         TextView add = flatButton( "＋ 添加 MCP 服务器", true);
@@ -3114,23 +3726,24 @@ public class AiSettingsActivity extends Activity {
         texts.addView(sub, sp);
         head.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         box.addView(head);
+        List<View> toolRows = new ArrayList<>();
         for (int i = 0; i < BuiltinTools.CATALOG.length; i++) {
             String[] tool = BuiltinTools.CATALOG[i];
-            if (i > 0) {
-                View divider = Ui.divider(this);
-                LinearLayout.LayoutParams dp = Ui.lp(
-                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1)));
-                dp.topMargin = Ui.dp(this, 10);
-                box.addView(divider, dp);
-            }
             LinearLayout row = Ui.row(this);
+            if (Ui.twoColumn(this)) {
+                row.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            }
             LinearLayout.LayoutParams rp = matchWrap();
             rp.topMargin = Ui.dp(this, 10);
             LinearLayout block = Ui.col(this);
             TextView name = Ui.text(this, tool[1] + " · " + tool[0],
                     13, Ui.TEXT, true);
-            name.setSingleLine(true);
+            // Landscape21: name ellipsized in narrow cells
+            // and the whole text block was a dead zone --
+            // only the Switch toggled.
+            name.setMaxLines(2);
             name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setContentDescription(tool[1] + " · " + tool[0]);
             block.addView(name);
             TextView desc = Ui.text(this, tool[2], 13, Ui.MUTED, false);
             desc.setLineSpacing(0, 1.35f);
@@ -3142,8 +3755,13 @@ public class AiSettingsActivity extends Activity {
             Switch sw = styledSwitch(store.builtinToolEnabled(tool[0]),
                     checked -> store.setBuiltinToolEnabled(tool[0], checked));
             row.addView(sw);
-            box.addView(row, rp);
+            Ui.addRipple(row, 0);
+            row.setClickable(true);
+            row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
+            row.setLayoutParams(rp);
+            toolRows.add(row);
         }
+        addRowsWithDividers(box, toolRows);
         return box;
     }
 
@@ -3159,6 +3777,7 @@ public class AiSettingsActivity extends Activity {
         TextView name = Ui.text(this, safe(s.name), 15, Ui.TEXT, true);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setContentDescription(safe(s.name));
         texts.addView(name);
         LinearLayout tagRow = Ui.row(this);
         LinearLayout.LayoutParams tagP = matchWrap();
@@ -3182,6 +3801,9 @@ public class AiSettingsActivity extends Activity {
         TextView sub = Ui.text(this, safe(s.url), 12, Ui.MUTED, false);
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setContentDescription(safe(s.url));
+        box.setContentDescription(safe(s.name)
+                + (safe(s.url).isEmpty() ? "" : "，" + safe(s.url)));
         LinearLayout.LayoutParams sp = matchWrap();
         sp.topMargin = Ui.dp(this, 4);
         texts.addView(sub, sp);
@@ -3199,6 +3821,8 @@ public class AiSettingsActivity extends Activity {
         View.OnClickListener openMcp = v -> show("mcpEdit", safe(s.id));
         box.setOnClickListener(openMcp);
         texts.setOnClickListener(openMcp);
+        // Landscape19: same swallowed long-press as provider.
+        texts.setOnLongClickListener(v -> box.performLongClick());
         forwardTap(tagScroll, openMcp);
         box.setOnLongClickListener(v -> {
             showMcpMenu(v, s);
@@ -3338,25 +3962,6 @@ public class AiSettingsActivity extends Activity {
         return s;
     }
 
-    private boolean saveMcpForm() {
-        McpServer s = mcpFromForm();
-        if (s == null) return false;
-        editingMcp.name = s.name;
-        editingMcp.url = s.url;
-        editingMcp.authHeader = s.authHeader;
-        editingMcp.enabled = s.enabled;
-        store.saveMcpServer(editingMcp);
-        if (safe(editingMcp.id).isEmpty()) {
-            for (McpServer saved : store.mcpServers()) {
-                if (s.name.equals(safe(saved.name)) && s.url.equals(safe(saved.url))) {
-                    editingMcp = saved;
-                }
-            }
-        }
-        mcpIsNew = safe(editingMcp.id).isEmpty();
-        pageId = safe(editingMcp.id);
-        return true;
-    }
 
     /**
      * Adding/editing an external MCP server first proves the connection:
@@ -3502,28 +4107,74 @@ public class AiSettingsActivity extends Activity {
             return;
         }
         LinearLayout content = Ui.col(this);
+        // Wide dialog (720-880dp): tool entries pair/triple
+        // instead of one long column (296 landscape audit).
+        java.util.List<View> toolCells296 =
+                new java.util.ArrayList<>();
         for (int i = 0; i < tools.size(); i++) {
             String[] tool = tools.get(i);
+            LinearLayout cell296 = Ui.col(this);
             TextView name = Ui.text(this, tool[0], 14, Ui.TEXT, true);
             name.setTypeface(Typeface.MONOSPACE);
-            LinearLayout.LayoutParams np = matchWrap();
-            if (i > 0) np.topMargin = Ui.dp(this, 12);
-            content.addView(name, np);
+            cell296.addView(name, matchWrap());
             if (tool[1] != null && !tool[1].isEmpty()) {
                 TextView desc = Ui.text(this, tool[1], 13, Ui.MUTED, false);
                 desc.setLineSpacing(0, 1.4f);
                 LinearLayout.LayoutParams dp = matchWrap();
                 dp.topMargin = Ui.dp(this, 4);
-                content.addView(desc, dp);
+                cell296.addView(desc, dp);
             }
+            // Bottom padding, not top margin: addRows
+            // replaces the cell lp in multi-column mode,
+            // which would eat the row gap (296).
+            cell296.setPadding(0, 0, 0, Ui.dp(this, 12));
+            cell296.setLayoutParams(matchWrap());
+            toolCells296.add(cell296);
         }
+        Ui.addRowsResponsive(content, toolCells296, 4, false);
         ScrollView scrollView = new ScrollView(this);
         scrollView.setVerticalScrollBarEnabled(false);
         scrollView.addView(content);
         int height = tools.size() > 5
-                ? Math.min(Ui.dp(this, 380), (int) (getResources().getDisplayMetrics().heightPixels * 0.46f)) : ViewGroup.LayoutParams.WRAP_CONTENT;
+                ? (Ui.isCompactHeight(this)
+                        ? Math.min(Ui.dp(this, 220),
+                                (int) (Ui.windowHeightPx(this)
+                                        * 0.55f))
+                        : Math.min(Ui.dp(this, 520),
+                                (int) (Ui.windowHeightPx(this)
+                                        * 0.58f)))
+                : ViewGroup.LayoutParams.WRAP_CONTENT;
         scrollView.setLayoutParams(Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT, height));
+        // Height re-derived on rotation (297): the compact/
+        // tall cap baked at open overflowed landscape or
+        // stayed short in portrait.
+        if (tools.size() > 5) {
+            scrollView.addOnLayoutChangeListener(
+                    (toolV297, toolL297, toolT297, toolR297,
+                            toolB297, toolOl297, toolOt297,
+                            toolOr297, toolOb297) -> {
+                        int toolWantH297 = Ui.isCompactHeight(
+                                this)
+                                ? Math.min(Ui.dp(this, 220),
+                                        (int) (Ui.windowHeightPx(
+                                                this) * 0.55f))
+                                : Math.min(Ui.dp(this, 520),
+                                        (int) (Ui.windowHeightPx(
+                                                this) * 0.58f));
+                        ViewGroup.LayoutParams toolLp297 =
+                                scrollView.getLayoutParams();
+                        if (toolLp297 != null
+                                && Math.abs(toolLp297.height
+                                        - toolWantH297)
+                                        > Ui.dp(this, 2)) {
+                            scrollView.setLayoutParams(Ui.lp(
+                                    ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                    toolWantH297));
+                        }
+                    });
+        }
         Ui.showDialog(this, safe(server.name) + " · " + tools.size() + " 个工具",
                 null, scrollView, new String[]{"知道了"}, null,
                 new Ui.DialogButton[]{null});
@@ -3531,9 +4182,6 @@ public class AiSettingsActivity extends Activity {
 
     // ---------- McpClient ----------
 
-    private String mcpTestSummary(McpServer server) throws Exception {
-        return new McpClient(server).testConnection();
-    }
 
     /** Tool list as {name, description} pairs (prefix stripped). */
     private List<String[]> mcpTools(McpServer server) throws Exception {

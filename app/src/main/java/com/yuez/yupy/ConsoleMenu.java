@@ -44,6 +44,15 @@ public final class ConsoleMenu {
         }
         items.add(new Ui.MenuItem(R.drawable.ic_copy, "全部复制", console::copyAll));
         items.add(Ui.MenuItem.sub(R.drawable.ic_fn, "发送 Fn 键", fnItems(host)));
+        // Landscape22: anchoring to the console itself
+        // (landscape18) broke Ui.showMenu's flip maths --
+        // the anchor is nearly the whole window, so
+        // spaceBelow/spaceAbove came out ~16/44dp and the
+        // menu was capped at 120dp and pushed above the
+        // window top, showing two items at a time in
+        // landscape. No live small trigger exists for a
+        // long-press, so use the bottom menu it was
+        // designed for.
         Ui.showMenu(a, null, null, items, dark);
     }
 
@@ -58,7 +67,14 @@ public final class ConsoleMenu {
         items.add(new Ui.MenuItem(R.drawable.ic_copy, "全部复制", console::copyAll));
         items.add(new Ui.MenuItem(R.drawable.ic_select, "选择文字", console::enterSelectMode));
         items.add(Ui.MenuItem.sub(R.drawable.ic_fn, "发送 Fn 键", fnItems(host)));
-        Ui.showMenu(a, anchor, null, items, dark);
+        // Landscape22: a null/detached anchor falls back
+        // to the bottom menu, not to the console -- the
+        // console-sized anchor breaks the menu flip maths
+        // (see showLongPress).
+        View anchorL22 = anchor != null
+                && anchor.isAttachedToWindow()
+                && anchor.getWidth() > 0 ? anchor : null;
+        Ui.showMenu(a, anchorL22, null, items, dark);
     }
 
     /**
@@ -75,14 +91,41 @@ public final class ConsoleMenu {
         row.setPadding(Ui.dp(a, 2), 0, Ui.dp(a, 2), 0);
         scroll.addView(row);
         // Every primary key gets a >=44dp touch target (11 keys,
-        // smallest weight 1.1 of 13.2 total -> 528dp); on narrow
+        // smallest weight 1.1 of 13.2 total, plus 11 hairline
+        // dividers inside the strip: (544-11)*1.1/13.2 = 44.4dp;
+        // the old 532dp floor left the small keys at ~43.4dp,
+        // landscape20); on narrow
         // phones the strip scrolls horizontally instead of
         // squeezing keys to ~31dp.
         LinearLayout primary = Ui.row(a);
-        int screenW = a.getResources().getDisplayMetrics().widthPixels;
-        row.addView(primary, Ui.lp(Math.max(screenW - Ui.dp(a, 4),
-                        Ui.dp(a, 532)),
+        int screenW = Ui.windowWidthPx(a);
+        // Tablet cap (vc290 landscape audit): the primary strip
+        // stretched the full 1280dp, keys ~110dp wide and every
+        // symbol key pushed off-screen. Cap at 760dp so symbols
+        // start on-screen; phone widths are below the cap.
+        row.addView(primary, Ui.lp(Math.min(Ui.dp(a, 760),
+                        Math.max(screenW - Ui.dp(a, 4),
+                                Ui.dp(a, 544))),
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 287 landscape audit: configChanges is handled in place,
+        // so the primary strip kept its portrait width after
+        // rotating to landscape (keys squeezed into half the bar,
+        // symbols pushed off) and its landscape width in portrait
+        // (needless horizontal scroll). Track the strip's real
+        // laid-out width instead; also covers split-screen drags.
+        scroll.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, orr, ob) -> {
+                    int avail = r - l;
+                    if (avail <= 0) return;
+                    int w = Math.min(Ui.dp(a, 760),
+                            Math.max(avail - Ui.dp(a, 4),
+                                    Ui.dp(a, 544)));
+                    ViewGroup.LayoutParams p = primary.getLayoutParams();
+                    if (p != null && p.width != w) {
+                        p.width = w;
+                        primary.setLayoutParams(p);
+                    }
+                });
         addKey(a, primary, dark, "Tab", 1.1f, () -> {
             console.insertAtInput(tabText);
             console.focusAndShowKeyboard();
@@ -149,15 +192,6 @@ public final class ConsoleMenu {
                 Ui.dp(a, 14));
         dlp.gravity = android.view.Gravity.CENTER_VERTICAL;
         row.addView(divider, dlp);
-    }
-
-    private static List<Ui.MenuItem> controlItems(Host host) {
-        List<Ui.MenuItem> items = new ArrayList<>();
-        items.add(new Ui.MenuItem(R.drawable.ic_stop, "Ctrl+C", "中断 / 停止", () -> host.onControlKey("C")));
-        items.add(new Ui.MenuItem(R.drawable.ic_keyboard, "Ctrl+D", "结束输入 (EOF)", () -> host.onControlKey("D")));
-        items.add(new Ui.MenuItem(R.drawable.ic_pause, "Ctrl+Z", "挂起 / 停止", () -> host.onControlKey("Z")));
-        items.add(new Ui.MenuItem(R.drawable.ic_trash, "Ctrl+L", "清屏", () -> host.onControlKey("L")));
-        return items;
     }
 
     private static List<Ui.MenuItem> fnItems(Host host) {
