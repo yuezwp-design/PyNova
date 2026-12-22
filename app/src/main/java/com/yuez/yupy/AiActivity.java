@@ -2,8 +2,6 @@ package com.yuez.yupy;
 
 import android.app.Activity;
 import android.app.Dialog;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
@@ -81,6 +79,27 @@ public class AiActivity extends Activity {
                     "```([^ \t\n`]+)?[ \t]*\n?(.*?)```",
                     java.util.regex.Pattern.DOTALL);
     private static final String NOTE_PREFIX = "【提示】";
+    // userBubble/errorCard patterns (303 hot-path6): history
+    // render rebuilds every visible bubble, and each one
+    // recompiled up to five regexes via replaceAll/
+    // replaceFirst. Same patterns, compiled once.
+    private static final java.util.regex.Pattern UB_OUTPUT_HEAD =
+            java.util.regex.Pattern.compile(
+                    "^(运行输出|终端输出)：\\n");
+    private static final java.util.regex.Pattern UB_OPEN_FENCE =
+            java.util.regex.Pattern.compile(
+                    "^```[^ \\t\\n`]*[ \\t]*\\n?");
+    private static final java.util.regex.Pattern UB_LABEL_LINE =
+            java.util.regex.Pattern.compile(
+                    "(?m)^[ \\t]*(当前代码|选中代码|代码|本章内容|附件)"
+                            + "[ \\t]*[:：][ \\t]*$");
+    private static final java.util.regex.Pattern UB_ATTACH_LINE =
+            java.util.regex.Pattern.compile(
+                    "(?m)^【/?附件[^】]*】[ \\t]*$");
+    private static final java.util.regex.Pattern UB_BLANK_RUN =
+            java.util.regex.Pattern.compile("\\n{3,}");
+    private static final java.util.regex.Pattern ERR_HEAD =
+            java.util.regex.Pattern.compile("^出错了[:：]?\\s*");
 
     private AiStore store;
     private AiStore.Conversation conv;
@@ -182,9 +201,14 @@ public class AiActivity extends Activity {
     private LinearLayout messagesView;
     private EditText input;
     private ImageView sendBtn;
+    private int lastSendBtnState = -1;
+    private boolean themeRecreatePosted298;
+    private boolean inputResizePending;
     private TextView modelChip;
     private TextView thinkingChip;
     private TextView webChip;
+    private ImageView expandBtn296;
+    private View controlsSpacer296;
     private LinearLayout attachmentRow;
     private LinearLayout attachmentBar;
     private TextView attachmentCount;
@@ -199,6 +223,16 @@ public class AiActivity extends Activity {
     // ones load on demand instead of rebuilding hundreds of views
     // (and re-decoding every image) on open/send/finish.
     private int renderWindow = 30;
+    // Hard caps for 加载更早 (266, perf audit P0-1): the window
+    // and its char budget used to grow without bound, so every
+    // later full rebuild (turn finish, edit, retry) rebuilt
+    // hundreds of message views and the kept views were never
+    // recycled. 60 messages / 360k estimated chars is several
+    // dozen screens; older messages stay stored in the
+    // conversation (context sent to the model is unaffected),
+    // they just are not all turned into views at once.
+    private static final int MAX_RENDER_WINDOW = 60;
+    private static final long MAX_RENDER_BUDGET = 360_000L;
     private boolean loadingEarlier;
     private boolean preserveScrollOnce;
     private int renderedStart;
@@ -209,22 +243,66 @@ public class AiActivity extends Activity {
     private int renderedMsgCount = -1;
     private int renderedLastId;
     private int renderedWindow;
+    // Empty-state signature (assistant + orientation): onResume
+    // used to rebuild the empty state on every return even when
+    // nothing it shows had changed (perf audit P0-1 remainder).
+    private String renderedEmptySig;
+    // Insert cursor for the load-earlier incremental render
+    // (279, perf audit P0-1 step 2): >=0 while building the
+    // earlier segment, top-level message views are inserted
+    // at this index (below the header) instead of appended.
+    // renderEndExclusive bounds that segment at the first
+    // real user message after the old window start.
+    private int renderInsertAt = -1;
+    private int renderEndExclusive = -1;
     private long[] promptPrefix;
     // Prefix-token cache: extends incrementally as messages append
     // instead of re-estimating the whole history every render.
     private String prefixCacheConvId;
     private int prefixCacheLen;
     private int prefixCacheLastId;
+    // Thumbnail decode pool (267, perf audit P1-6): base64 +
+    // sampled decode used to run on the UI thread during every
+    // history render; now placeholders fill in from here.
+    private static final ExecutorService THUMB_EXEC =
+            Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "pynova-thumb");
+                t.setDaemon(true);
+                return t;
+            });
+    // Byte-capped, not count-capped (perf audit P1-6): the
+    // old 12-entry limit evicted small chip thumbs and
+    // history thumbs alike, so a window with >12 images
+    // re-decoded on every rebuild. 16MB holds roughly
+    // 28 history thumbs (440x320) or hundreds of chips;
+    // the newest entry is always kept.
+    private static final long THUMB_CACHE_MAX_BYTES = 16L * 1024 * 1024;
     private final java.util.Map<String, android.graphics.Bitmap> thumbCache =
-            new java.util.LinkedHashMap<String, android.graphics.Bitmap>(
-                    16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(
-                        java.util.Map.Entry<String,
-                                android.graphics.Bitmap> eldest) {
-                    return size() > 12;
-                }
-            };
+            new java.util.LinkedHashMap<>(16, 0.75f, true);
+    private long thumbCacheBytes;
+
+    /** Insert + evict LRU until within the byte cap.
+     *  Caller must not hold the thumbCache lock. */
+    private void putThumbCache(String key,
+                               android.graphics.Bitmap bitmap) {
+        if (bitmap == null) return;
+        synchronized (thumbCache) {
+            android.graphics.Bitmap old = thumbCache.put(key, bitmap);
+            thumbCacheBytes += bitmap.getByteCount()
+                    - (old == null ? 0 : old.getByteCount());
+            java.util.Iterator<java.util.Map.Entry<String,
+                    android.graphics.Bitmap>> it =
+                    thumbCache.entrySet().iterator();
+            while (thumbCacheBytes > THUMB_CACHE_MAX_BYTES
+                    && thumbCache.size() > 1 && it.hasNext()) {
+                java.util.Map.Entry<String, android.graphics.Bitmap> e =
+                        it.next();
+                if (e.getKey().equals(key)) continue;
+                thumbCacheBytes -= e.getValue().getByteCount();
+                it.remove();
+            }
+        }
+    }
     private HorizontalScrollView attachmentScrollView;
     // Draft attachment bodies can be ~1MB base64 each; hashing all
     // ten on every typing debounce made the composer stutter.
@@ -232,6 +310,17 @@ public class AiActivity extends Activity {
             new java.util.WeakHashMap<>();
     /** Pending uploads: {name, mime, base64OrText, isImage}. */
     private final List<String[]> pendingAttachments = new ArrayList<>();
+    // Last composer draft handed to persistComposerDrafts:
+    // onPause / chat switch / repeat debounce with the
+    // identical draft used to re-copy every draft map,
+    // deep-copy overflow JSON on the UI thread and rewrite
+    // + GC-scan on the IO thread (perf audit P1-7).
+    // Attachment rows match by identity -- rows are never
+    // mutated in place, only added/removed/replaced.
+    private String lastDraftSaveConvId;
+    private String lastDraftSaveText;
+    private String lastDraftSaveQuote;
+    private List<String[]> lastDraftSaveAtts;
     // Drafts belong to a conversation: switching chats must not leak
     // attachments/text into the next chat, but coming back restores them.
     private final java.util.Map<String, List<String[]>> attachmentDrafts =
@@ -254,6 +343,12 @@ public class AiActivity extends Activity {
     private static final int MODEL_SHEET_PAGE_SIZE = 30;
     private int modelSheetGen;
     private Dialog modelSheetDialog;
+    // Star views currently rendered in the model sheet, keyed by
+    // providerId+model: the same model appears in the 收藏
+    // section and its provider section, and toggling one star
+    // must update the other copy in place.
+    private final java.util.Map<String, java.util.List<ImageView>>
+            modelStarViews = new java.util.HashMap<>();
     private Runnable pendingModelSearch;
     private static final int REQ_CAMERA = 41;
     private static final int REQ_PHOTO = 42;
@@ -263,11 +358,47 @@ public class AiActivity extends Activity {
     private LinearLayout drawer;
     private LinearLayout aiTopBar;
     private LinearLayout aiBottomBar;
+    // Landscape side navigation / cutout insets, fed by the
+    // composer insets listener into applyAiWideLayout().
+    private int aiInsetLeft;
+    private int aiInsetRight;
     private boolean drawerOpen;
     private EditText searchInput;
     private final Runnable drawerSearchTask = this::refreshDrawerList;
     private LinearLayout drawerList;
     private int drawerRenderLimit = 60;
+    // Snapshot of the last full drawer render, so "显示更多"
+    // can append the next page instead of rebuilding every
+    // row already on screen (perf audit P2-9 remainder:
+    // 60 -> 120 -> 180 rows were rebuilt per tap).
+    private List<AiStore.Conversation> drawerSnapshot;
+    private int drawerSnapshotRendered;
+    private String drawerSnapshotQuery;
+    private String drawerSnapshotConvId;
+    private boolean drawerSnapshotMainMatches;
+    // Lowercase title/model per conversation for drawer search:
+    // every debounced keystroke re-lowercased both strings for
+    // the whole history. Weak keys: replaced conversation
+    // objects do not leak; source strings are rechecked so an
+    // in-place rename/model switch invalidates its entry.
+    private final WeakHashMap<AiStore.Conversation, String[]>
+            drawerLowerCache = new WeakHashMap<>();
+
+    private boolean drawerMatches(AiStore.Conversation c,
+                                  String query) {
+        if (query.isEmpty()) return true;
+        String title = safe(c.title);
+        String model = safe(c.model);
+        String[] e = drawerLowerCache.get(c);
+        if (e == null || !title.equals(e[0])
+                || !model.equals(e[1])) {
+            e = new String[]{title, model,
+                    title.toLowerCase(Locale.ROOT),
+                    model.toLowerCase(Locale.ROOT)};
+            drawerLowerCache.put(c, e);
+        }
+        return e[2].contains(query) || e[3].contains(query);
+    }
     private TextView usageText;
     // Turn usage is process-wide session state like the buffers:
     // a swapped-in instance must keep counting the same turn for
@@ -293,6 +424,21 @@ public class AiActivity extends Activity {
     private LinearLayout streamSeg;
     private final List<StreamBlock> streamBlocks = new ArrayList<>();
     private TextView streamSpeed;
+    // Speed-line input tuple (306 hot-path8): updateStreamSpeed
+    // runs on every stream paint, reasoning paint, tool event
+    // and the 530ms blink, and rebuilt the whole line
+    // (StringBuilder + formatCount + getText compare) even
+    // when every displayed number was unchanged. The line is
+    // a pure function of this tuple plus the view identity
+    // (a recreated speed view starts blank), so a tuple hit
+    // is exact.
+    private TextView speedViewH8;
+    private int speedStepsH8 = -1;
+    private long speedRateH8 = -2;
+    private boolean speedHasUsageH8;
+    private long speedContextH8 = -1;
+    private long speedWaitH8 = -2;
+    private long speedCachedH8 = -2;
     private static volatile long streamFirstTokenAt;
     // User tapped a think/tool/fold row to read in place: auto
     // follow must not yank the scroll away until they return to
@@ -302,6 +448,8 @@ public class AiActivity extends Activity {
     private boolean userTouchingScroll;
     private int anchorRestoreGen;
     private View fab;
+    private boolean fabShown;
+    private long lastEarlierNoticeAt;
     private boolean nearBottom = true;
     private TextToSpeech tts;
     private boolean ttsReady;
@@ -322,6 +470,17 @@ public class AiActivity extends Activity {
     // live tool rows from this list (views are recreated).
     private static final List<ToolCard> pendingToolCards =
             new ArrayList<>();
+    // One shared elapsed-time ticker for every running tool
+    // row (perf audit P1-7): each card used to post its own
+    // 500ms postDelayed + alpha pulse, so a multi-tool turn
+    // queued one timer per card on the main thread. Now a
+    // single 500ms task walks the running rows; it stops
+    // itself when the last row finishes or detaches.
+    private final List<ToolCard> runningToolCards =
+            new ArrayList<>();
+    private boolean toolTickerRunning;
+    private final Runnable toolTickerTask =
+            this::tickRunningToolCards;
     // Per-segment "folded tool cards expanded" state, keyed by
     // the segment's first card (weakly, so rebuilt history rows
     // do not leak).
@@ -362,7 +521,6 @@ public class AiActivity extends Activity {
         boolean done;
         long startedAt;
         long elapsedMs;
-        Runnable ticker;
         /** Thumbnail strip inside the card (tool image results). */
         View imageStrip;
         LinearLayout imageRow;
@@ -416,6 +574,15 @@ public class AiActivity extends Activity {
     private static final int TABLE_RENDER_LIMIT = 200;
     private static final int TABLE_COL_MIN_DP = 64;
     private static final int TABLE_COL_MAX_DP = 168;
+
+    /** 298b: table columns capped at 168dp wrapped every
+     *  cell on a landscape tablet whose message column is
+     *  800dp+ wide; widen the cap by tier (phone keeps
+     *  168 so narrow tables still scroll, not crush). */
+    private int tableColMaxDp298b() {
+        return Ui.columnCount(this) >= 3 ? 264
+                : Ui.twoColumn(this) ? 216 : TABLE_COL_MAX_DP;
+    }
     /** Expanded long tables build rows in frame-sized batches
      *  instead of one synchronous pass: building an extreme
      *  table (tens of thousands of rows) in fillTableGrid froze
@@ -516,9 +683,12 @@ public class AiActivity extends Activity {
         super.onCreate(savedInstanceState);
         Ui.applyTheme(this);
         store = new AiStore(this);
-        // Parse full history in background so drawer first open
-        // does not parse every conversation file on the UI thread.
-        store.preloadConversations(null);
+        // 269: full-history preload is deferred until after the
+        // first frame (see end of onCreate) so parsing every
+        // conversation file no longer competes with building
+        // and rendering the first screen. Opening the drawer
+        // before the delay fires still triggers the preload
+        // immediately from refreshDrawerList's loading state.
         loadComposerDrafts();
         buildUi();
 
@@ -584,6 +754,15 @@ public class AiActivity extends Activity {
                 input.post(() -> openFileConversation(fileKey, fileName));
             }
         }
+        // Deferred history preload (269): first screen renders
+        // first, then the background parse starts. Guarded so
+        // a quick exit does not start work for a dead page;
+        // preloadConversations itself is idempotent.
+        input.postDelayed(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                store.preloadConversations(null);
+            }
+        }, 900);
     }
 
     /** Switch to the conversation belonging to one .py file,
@@ -925,7 +1104,8 @@ public class AiActivity extends Activity {
         // Provider/model/assistant may have changed in AI settings.
         ensureConvDefaults();
         refreshHeader();
-        if (!busy && conv != null && conv.messages.length() == 0) renderMessages();
+        if (!busy && conv != null && conv.messages.length() == 0
+                && !emptyStateCurrent()) renderMessages();
         if (drawerOpen) refreshDrawer();
     }
 
@@ -960,6 +1140,9 @@ public class AiActivity extends Activity {
         // Tickers must not retain a destroyed Activity/view tree
         // (generation itself continues process-wide, see above).
         streamHandler.removeCallbacks(streamBlink);
+        streamHandler.removeCallbacks(toolTickerTask);
+        toolTickerRunning = false;
+        runningToolCards.clear();
         if (tts != null) {
             tts.stop();
             tts.shutdown();
@@ -1028,6 +1211,8 @@ public class AiActivity extends Activity {
 
         LinearLayout main = Ui.col(this);
         main.setBackgroundColor(Ui.BG);
+        // Reading column is centred by the sideDp padding below
+        // (760dp cap); root stays full width for the top bar.
         root.addView(main, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1036,20 +1221,43 @@ public class AiActivity extends Activity {
         aiTopBar = bar;
         bar.setBackgroundColor(Ui.BG);
         bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 2), Ui.dp(this, 8), Ui.dp(this, 2));
-        ImageView backBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回编辑器");
+        ImageView backBtn = Ui.iconBtn(this, R.drawable.ic_back, "返回");
         backBtn.setOnClickListener(v -> onBackPressed());
         bar.addView(backBtn);
         headerAvatar = Ui.initialAvatar(this, "AI 助手", 15);
-        LinearLayout.LayoutParams avatarP = Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36));
+        // Landscape17: the avatar is a switch-assistant tap
+        // target but was 36x36dp, under the 44dp floor every
+        // other header control keeps. 44dp target with the
+        // circle inset to the same 36dp visual (like the
+        // 回到底部 FAB); margins absorb the extra 8dp so
+        // the title does not shift.
+        headerAvatar.setBackground(insetCircle(
+                Ui.bg(Ui.TRACK, 999, this)));
+        LinearLayout.LayoutParams avatarP = Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44));
         avatarP.setMargins(0, 0, 0, 0);
-        avatarP.setMarginStart(Ui.dp(this, 2));
-        avatarP.setMarginEnd(Ui.dp(this, 10));
+        avatarP.setMarginStart(0);
+        avatarP.setMarginEnd(Ui.dp(this, 4));
         if (Ui.isNarrow(this)) headerAvatar.setVisibility(View.GONE);
         bar.addView(headerAvatar, avatarP);
         LinearLayout titles = Ui.col(this);
         titleView = Ui.text(this, "AI 助手", 17, Ui.TEXT, true);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
+        // 277, audit P2-70: title tap (switch assistant) and
+        // long-press (detail) had no visible hint. A chevron
+        // after the name marks it as a dropdown; compound
+        // drawable keeps ellipsize + width behaviour unchanged
+        // for long assistant names.
+        android.graphics.drawable.Drawable chev =
+                getDrawable(R.drawable.ic_chevron_down);
+        if (chev != null) {
+            chev = chev.mutate();
+            chev.setTint(Ui.MUTED);
+            int chevSize = Ui.dp(this, 18);
+            chev.setBounds(0, 0, chevSize, chevSize);
+            titleView.setCompoundDrawables(null, null, chev, null);
+            titleView.setCompoundDrawablePadding(Ui.dp(this, 2));
+        }
         titles.addView(titleView);
         subtitleView = Ui.text(this, "", 12, Ui.MUTED, false);
         subtitleView.setVisibility(View.GONE);
@@ -1074,7 +1282,13 @@ public class AiActivity extends Activity {
         Ui.addRipple(titles, 8);
         // RikkaHub-style: tapping the assistant header switches
         // assistant; long-press shows model + permission detail.
+        titles.setContentDescription("切换助手，长按看当前助手与模型详情");
         titles.setOnClickListener(v -> showAssistantMenu(v));
+        // Avatar is part of the same header affordance.
+        headerAvatar.setClickable(true);
+        headerAvatar.setContentDescription("切换助手");
+        Ui.addRipple(headerAvatar, 18);
+        headerAvatar.setOnClickListener(v -> showAssistantMenu(titles));
         titles.setOnLongClickListener(v -> {
             Ui.showInfoDialog(this, "当前助手与模型",
                     titleView.getText() + "\n"
@@ -1098,11 +1312,14 @@ public class AiActivity extends Activity {
 
         // Not-configured guidance banner
         banner = Ui.row(this);
-        // Warning strip: not-configured must read as a warning,
-        // not as another flat hairline row.
-        banner.setBackground(Ui.bgStroke(Ui.dark ? 0xFF262723 : 0xFFF3EFE6,
-                Ui.dark ? 0xFF34352F : 0xFFE7DFCE, Ui.R_CARD, this));
-        int bp = Ui.dp(this, 16);
+        // Audit P2-123: flat warning row over a hairline, not
+        // another bordered card stacked above the message
+        // stream. The warning icon + text carry the meaning;
+        // only the input box and attachments keep a boundary.
+        banner.setBackground(Ui.flatHairline(this));
+        // applyAiWideLayout insets the row by side-2dp; 2dp
+        // here lands the icon exactly on the message column.
+        int bp = Ui.dp(this, 2);
         banner.setPadding(bp, Ui.dp(this, 6), bp, Ui.dp(this, 6));
         ImageView bannerIcon = new ImageView(this);
         bannerIcon.setImageResource(R.drawable.ic_info);
@@ -1123,11 +1340,8 @@ public class AiActivity extends Activity {
         Ui.pressable(goSettings);
         goSettings.setOnClickListener(v -> openAiSettings());
         banner.addView(goSettings);
-        LinearLayout.LayoutParams bannerP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        bannerP.setMargins(Ui.dp(this, 12), Ui.dp(this, 8),
-                Ui.dp(this, 12), 0);
-        main.addView(banner, bannerP);
+        main.addView(banner, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Message stream
         scroll = new ScrollView(this);
@@ -1151,13 +1365,17 @@ public class AiActivity extends Activity {
             }
             return false;
         });
+        // Hoisted (292 hot-path): dp() ran on every scroll
+        // frame of the message stream. Density changes
+        // recreate the activity, so this stays exact.
+        final int loadEarlierPx = Ui.dp(this, 160);
         scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
             updateFab();
             // Lazy render: scrolling near the top loads older
             // messages into the view; the full context data is
             // untouched and still sent to the model. Never while
             // an expand/collapse anchor restore is in flight.
-            if (!anchorRestoring && y < Ui.dp(this, 160)
+            if (!anchorRestoring && y < loadEarlierPx
                     && y < oldY) loadEarlierMessages();
         });
         FrameLayout scrollWrap = new FrameLayout(this);
@@ -1173,7 +1391,7 @@ public class AiActivity extends Activity {
                 fabPad + Ui.dp(this, 4));
         fabIcon.setBackground(insetCircle(
                 Ui.bgStroke(Ui.CARD, Ui.BORDER, 999, this)));
-        Ui.roundedShadow(fabIcon, 999, 6);
+        Ui.clipRounded(fabIcon, 999);
         fabIcon.setContentDescription("回到底部");
         fabIcon.setClickable(true);
         Ui.addRipple(fabIcon, 999);
@@ -1201,17 +1419,23 @@ public class AiActivity extends Activity {
         // Hard-capped: the bottom bar can never take the whole screen,
         // whatever measurement does on device (see Ui.BoundedCol).
         LinearLayout bottom = Ui.boundedCol(this, Math.max(180,
-                (int) (getResources().getDisplayMetrics().heightPixels
-                        / getResources().getDisplayMetrics().density * 0.46f)));
+                (int) (getResources().getConfiguration()
+                        .screenHeightDp * 0.46f)));
         aiBottomBar = bottom;
         bottom.setBackgroundColor(Ui.BG);
         bottom.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         bottom.setOnApplyWindowInsetsListener((v, insets) -> {
-            int inset = android.os.Build.VERSION.SDK_INT >= 30
-                    ? insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
-                    : insets.getSystemWindowInsetBottom();
-            v.setPadding(v.getPaddingLeft(), v.getPaddingTop(), v.getPaddingRight(),
-                    Ui.dp(this, 6) + inset);
+            int[] ins = Ui.safeInsetsOf(insets);
+            boolean sideChanged = ins[0] != aiInsetLeft
+                    || ins[1] != aiInsetRight;
+            aiInsetLeft = ins[0];
+            aiInsetRight = ins[1];
+            v.setPadding(v.getPaddingLeft(), v.getPaddingTop(),
+                    v.getPaddingRight(), Ui.dp(this, 6) + ins[2]);
+            // Re-apply the centred column with the side
+            // insets included (landscape side bar / cutout);
+            // IME inset dispatches with unchanged sides skip it.
+            if (sideChanged) applyAiWideLayout();
             return insets;
         });
 
@@ -1257,7 +1481,7 @@ public class AiActivity extends Activity {
         // Quote-reply bar: shows the quoted message above the input,
         // removable, sent as context with the next message.
         quoteRow = Ui.row(this);
-        quoteRow.setBackground(Ui.flatTint(this, Ui.BLUE_SOFT));
+        quoteRow.setBackground(Ui.softTint(this, Ui.BLUE_SOFT));
         quoteRow.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         quoteRow.setVisibility(View.GONE);
@@ -1270,6 +1494,10 @@ public class AiActivity extends Activity {
         quoteText.setMaxLines(2);
         quoteText.setEllipsize(TextUtils.TruncateAt.END);
         quoteText.setLineSpacing(0, 1.25f);
+        // Landscape21: tap-for-full-quote target was only
+        // the text height inside the 44dp row.
+        quoteText.setMinHeight(Ui.dp(this, 44));
+        quoteText.setGravity(Gravity.CENTER_VERTICAL);
         quoteRow.addView(quoteText, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         quoteText.setClickable(true);
@@ -1294,7 +1522,9 @@ public class AiActivity extends Activity {
         input.setSingleLine(false);
         input.setMinLines(1);
         input.setMaxLines(5);
-        input.setMinHeight(Ui.dp(this, 40));
+        // Landscape21: 40dp sat under the 44dp floor the
+        // comment below already promised.
+        input.setMinHeight(Ui.dp(this, 44));
         input.setMaxHeight(Ui.dp(this, 96));
         input.setVerticalScrollBarEnabled(true);
         input.setGravity(Gravity.TOP | Gravity.START);
@@ -1321,13 +1551,20 @@ public class AiActivity extends Activity {
         // WRAP_CONTENT: wrap measurement of this multiline EditText is
         // what stretched the card over the whole screen on device.
         inputCard.addView(input, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                Ui.dp(this, 40)));
+                Ui.dp(this, 44)));
         input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void afterTextChanged(Editable s) {
-                input.post(() -> resizeInputToContent());
+                if (!inputResizePending) {
+                    inputResizePending = true;
+                    input.post(() -> {
+                        inputResizePending = false;
+                        resizeInputToContent();
+                    });
+                }
                 if (!restoringDraft) scheduleDraftSave();
+                updateSendButton();
             }
         });
 
@@ -1364,6 +1601,14 @@ public class AiActivity extends Activity {
         });
         controls.addView(modelChip, Ui.lp(0, Ui.dp(this, 44), 1));
         controls.addView(Ui.spacer(this, 2, 1));
+        // Wide-tier flex spacer (296 landscape audit): the
+        // model chip carried the only weight, so on a tablet
+        // it stretched into a ~500dp empty capsule. Wide
+        // panes give the weight to this spacer instead and
+        // the chip wraps at its label (see applyAiWideLayout).
+        controlsSpacer296 = Ui.spacer(this, 1, 1);
+        controls.addView(controlsSpacer296,
+                Ui.lp(0, Ui.dp(this, 44), 0));
         thinkingChip = Ui.chip(this, "思考·中", false);
         thinkingChip.setSingleLine(true);
         thinkingChip.setEllipsize(TextUtils.TruncateAt.END);
@@ -1392,6 +1637,7 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 2, 1));
         ImageView expandBtn = new ImageView(this);
+        expandBtn296 = expandBtn;
         expandBtn.setImageResource(R.drawable.ic_expand);
         expandBtn.setColorFilter(Ui.MUTED);
         expandBtn.setContentDescription("全屏编辑");
@@ -1418,8 +1664,13 @@ public class AiActivity extends Activity {
                 stopGeneration();
             } else {
                 String text = input.getText().toString().trim();
-                if (text.isEmpty() && pendingAttachments.isEmpty()) return;
-                if (sendUserText(text.isEmpty() ? "请看附件" : text)) {
+                boolean hasQuote = pendingQuote != null
+                        && !pendingQuote.isEmpty();
+                if (text.isEmpty() && pendingAttachments.isEmpty()
+                        && !hasQuote) return;
+                if (sendUserText(text.isEmpty()
+                        ? (pendingAttachments.isEmpty()
+                                ? "请看引用" : "请看附件") : text)) {
                     input.setText("");
                     focusInput();
                 }
@@ -1449,10 +1700,17 @@ public class AiActivity extends Activity {
      *  resize the drawer instead of keeping portrait geometry. */
     private void applyAiWideLayout() {
         int widthDp = getResources().getConfiguration().screenWidthDp;
-        int sideDp = Math.max(14, (widthDp - 760) / 2);
+        // Very wide tablets widen like the other capped
+        // pages (289: 760 -> 880 at >=1080dp); side insets
+        // keep the column clear of a landscape side
+        // navigation bar / cutout, asymmetrically if needed.
+        int capDp = Ui.capForWidth(this, 760, 880);
+        int sideDp = Math.max(14, (widthDp - capDp) / 2);
         int side = Ui.dp(this, sideDp);
+        int sideL = side + aiInsetLeft;
+        int sideR = side + aiInsetRight;
         if (messagesView != null) {
-            messagesView.setPadding(side, Ui.dp(this, 6), side,
+            messagesView.setPadding(sideL, Ui.dp(this, 6), sideR,
                     Ui.dp(this, 60));
         }
         if (aiBottomBar instanceof Ui.BoundedCol) {
@@ -1461,14 +1719,18 @@ public class AiActivity extends Activity {
                     Math.max(180, (int) (heightDp * 0.46f))));
         }
         if (aiBottomBar != null) {
-            aiBottomBar.setPadding(Math.max(Ui.dp(this, 10), side - Ui.dp(this, 4)),
+            int barPad = Math.max(Ui.dp(this, 10),
+                    side - Ui.dp(this, 4));
+            aiBottomBar.setPadding(barPad + aiInsetLeft,
                     aiBottomBar.getPaddingTop(),
-                    Math.max(Ui.dp(this, 10), side - Ui.dp(this, 4)),
+                    barPad + aiInsetRight,
                     aiBottomBar.getPaddingBottom());
         }
         if (aiTopBar != null) {
-            int barSide = Math.max(Ui.dp(this, 4), side - Ui.dp(this, 10));
-            aiTopBar.setPadding(barSide, Ui.dp(this, 2), barSide,
+            int barSide = Math.max(Ui.dp(this, 4),
+                    side - Ui.dp(this, 10));
+            aiTopBar.setPadding(barSide + aiInsetLeft,
+                    Ui.dp(this, 2), barSide + aiInsetRight,
                     Ui.dp(this, 2));
         }
         if (banner != null && banner.getLayoutParams()
@@ -1476,13 +1738,56 @@ public class AiActivity extends Activity {
             LinearLayout.LayoutParams bp =
                     (LinearLayout.LayoutParams) banner.getLayoutParams();
             int m = Math.max(Ui.dp(this, 12), side - Ui.dp(this, 2));
-            bp.setMarginStart(m);
-            bp.setMarginEnd(m);
+            // Physical margins: start/end flip in RTL, the
+            // side insets do not.
+            boolean rtl = I18n.rtl(this);
+            bp.setMarginStart(m + (rtl ? aiInsetRight : aiInsetLeft));
+            bp.setMarginEnd(m + (rtl ? aiInsetLeft : aiInsetRight));
             banner.setLayoutParams(bp);
         }
+        // Composer chips (296): thinking/web max widths and
+        // the expand button's narrow-screen hiding were baked
+        // at build time, so rotating kept portrait caps in
+        // landscape (labels truncated with room to spare) or
+        // wide caps in a narrow pane (model chip starved).
+        if (modelChip != null && controlsSpacer296 != null) {
+            boolean wideComposer296 = widthDp >= 600;
+            modelChip.setMaxWidth(Ui.dp(this, 360));
+            modelChip.setLayoutParams(wideComposer296
+                    ? Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Ui.dp(this, 44))
+                    : Ui.lp(0, Ui.dp(this, 44), 1));
+            controlsSpacer296.setLayoutParams(wideComposer296
+                    ? Ui.lp(0, Ui.dp(this, 44), 1)
+                    : Ui.lp(0, Ui.dp(this, 44), 0));
+        }
+        if (thinkingChip != null) {
+            thinkingChip.setMaxWidth(Ui.dp(this,
+                    Ui.isNarrow(this) ? 84 : 128));
+        }
+        if (webChip != null) {
+            webChip.setMaxWidth(Ui.dp(this,
+                    Ui.isNarrow(this) ? 72 : 112));
+        }
+        if (expandBtn296 != null) {
+            expandBtn296.setVisibility(Ui.isNarrow(this)
+                    ? View.GONE : View.VISIBLE);
+        }
+        // Header avatar narrow-hiding was baked at build
+        // (296b landscape audit): rotating a narrow portrait
+        // phone to landscape kept the assistant avatar (and
+        // its switch-assistant tap target) gone, and a wide
+        // start squeezed into a narrow split pane kept it
+        // crowding the title.
+        if (headerAvatar != null) {
+            headerAvatar.setVisibility(Ui.isNarrow(this)
+                    ? View.GONE : View.VISIBLE);
+        }
         if (drawer != null) {
-            int screenW = getResources().getDisplayMetrics().widthPixels;
-            int width = Math.min(Ui.dp(this, 320), (int) (screenW * 0.86f));
+            int screenW = Ui.windowWidthPx(this);
+            int width = Math.min(Ui.dp(this,
+                    getResources().getConfiguration().screenWidthDp >= 720
+                            ? 360 : 320), (int) (screenW * 0.86f));
             ViewGroup.LayoutParams dp = drawer.getLayoutParams();
             if (dp != null && dp.width != width) {
                 dp.width = width;
@@ -1496,7 +1801,8 @@ public class AiActivity extends Activity {
                 instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams fp =
                     (FrameLayout.LayoutParams) fab.getLayoutParams();
-            fp.setMarginEnd(side);
+            fp.setMarginEnd(side + (I18n.rtl(this)
+                    ? aiInsetLeft : aiInsetRight));
             fab.setLayoutParams(fp);
         }
     }
@@ -1506,6 +1812,11 @@ public class AiActivity extends Activity {
             android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         applyAiWideLayout();
+        // Empty-state cards are landscape-shaped; rotation
+        // kept the portrait cards until the next resume
+        // (the signature check only ran there).
+        if (!busy && conv != null && conv.messages.length() == 0
+                && !emptyStateCurrent()) renderMessages();
     }
 
     private void buildDrawer(FrameLayout root) {
@@ -1516,8 +1827,10 @@ public class AiActivity extends Activity {
         root.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        int width = Math.min(Ui.dp(this, 320), (int) (screenW * 0.86f));
+        int screenW = Ui.windowWidthPx(this);
+        int width = Math.min(Ui.dp(this,
+                getResources().getConfiguration().screenWidthDp >= 720
+                        ? 360 : 320), (int) (screenW * 0.86f));
         drawer = Ui.col(this);
         drawer.setBackgroundColor(Ui.panelColor());
         drawer.setElevation(0);
@@ -1525,11 +1838,13 @@ public class AiActivity extends Activity {
         drawer.setVisibility(View.GONE);
         drawer.setTranslationX(I18n.rtl(this) ? width : -width);
         drawer.setOnApplyWindowInsetsListener((v, insets) -> {
-            int inset = android.os.Build.VERSION.SDK_INT >= 30
-                    ? insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
-                    : insets.getSystemWindowInsetBottom();
-            v.setPadding(v.getPaddingLeft(), v.getPaddingTop(), v.getPaddingRight(),
-                    Ui.dp(this, 12) + inset);
+            int[] ins = Ui.safeInsetsOf(insets);
+            // Edge drawer: keep its content clear of a
+            // landscape side navigation bar / cutout too.
+            v.setPadding(Ui.dp(this, 16) + ins[0],
+                    v.getPaddingTop(),
+                    Ui.dp(this, 16) + ins[1],
+                    Ui.dp(this, 12) + ins[2]);
             return insets;
         });
         FrameLayout.LayoutParams drawerP = new FrameLayout.LayoutParams(
@@ -1544,7 +1859,7 @@ public class AiActivity extends Activity {
         head.addView(closeBtn);
         drawer.addView(head);
 
-        searchInput = Ui.input(this, "搜索对话", "");
+        searchInput = Ui.input(this, "搜索标题或模型", "");
         searchInput.setFocusable(false);
         searchInput.setFocusableInTouchMode(false);
         searchInput.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
@@ -1563,28 +1878,8 @@ public class AiActivity extends Activity {
         searchP.topMargin = Ui.dp(this, 12);
         drawer.addView(searchInput, searchP);
 
-        TextView newChatBtn = Ui.button(this, "+  新建对话", true);
-        newChatBtn.setOnClickListener(v -> newConversation());
-        LinearLayout.LayoutParams newP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        newP.topMargin = Ui.dp(this, 12);
-        drawer.addView(newChatBtn, newP);
-
-        TextView clearAllBtn = Ui.text(this, "清空所有对话（主对话除外）",
-                13, Ui.RED, true);
-        clearAllBtn.setGravity(Gravity.CENTER);
-        clearAllBtn.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
-                Ui.dp(this, 10), Ui.dp(this, 9));
-        clearAllBtn.setBackground(Ui.flatTint(this, Ui.TRACK));
-        Ui.addRipple(clearAllBtn, 0);
-        clearAllBtn.setMinHeight(Ui.dp(this, 44));
-        clearAllBtn.setClickable(true);
-        clearAllBtn.setOnClickListener(v -> clearAllConversations());
-        LinearLayout.LayoutParams clearP = Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        clearP.topMargin = Ui.dp(this, 8);
-        drawer.addView(clearAllBtn, clearP);
+        // Audit P2-72: 新建对话 has one main entry (top-bar +);
+        // the drawer copy duplicated it and ate list height.
 
         ScrollView listScroll = new ScrollView(this);
         listScroll.setVerticalScrollBarEnabled(false);
@@ -1597,11 +1892,10 @@ public class AiActivity extends Activity {
         usageCard.setBackground(Ui.flatBg(this));
         usageCard.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
         usageCard.addView(Ui.text(this, "上下文压缩", 13, Ui.TEXT, true));
-        usageText = Ui.text(this, "点这里设置压缩保留条数", 13, Ui.MUTED, false);
+        usageText = Ui.text(this, "在 + 面板「压缩历史」里改保留条数", 13, Ui.MUTED, false);
         usageText.setLineSpacing(0, 1.35f);
-        usageCard.setClickable(true);
-        Ui.addRipple(usageCard, 0);
-        usageCard.setOnClickListener(v -> showContextKeepMenu(v));
+        // Audit P2-72: status only here (no ripple/click);
+        // 压缩历史 in the + panel is the single setting entry.
         LinearLayout.LayoutParams usageP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         usageP.topMargin = Ui.dp(this, 4);
@@ -1611,6 +1905,25 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         usageCardP.topMargin = Ui.dp(this, 8);
         drawer.addView(usageCard, usageCardP);
+
+        // Danger action lives at the drawer bottom, not above
+        // the conversation list (audit P2-73).
+        TextView clearAllBtn = Ui.text(this, "清空所有对话（主对话除外）",
+                13, Ui.RED, true);
+        clearAllBtn.setGravity(Gravity.CENTER);
+        clearAllBtn.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
+                Ui.dp(this, 10), Ui.dp(this, 9));
+        clearAllBtn.setBackground(Ui.flatHairline(this));
+        Ui.addRipple(clearAllBtn, 0);
+        clearAllBtn.setMinHeight(Ui.dp(this, 44));
+        clearAllBtn.setClickable(true);
+        clearAllBtn.setOnClickListener(v -> clearAllConversations());
+        LinearLayout.LayoutParams clearP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        clearP.topMargin = Ui.dp(this, 8);
+        drawer.addView(clearAllBtn, clearP);
+
     }
 
 
@@ -1728,7 +2041,7 @@ public class AiActivity extends Activity {
             // first token / during a tool) is display-only: an
             // empty assistant turn can be rejected upstream.
             if (msg.optBoolean("_partial", false)
-                    && contentText(msg).trim().isEmpty()) continue;
+                    && isBlankText(contentText(msg))) continue;
             history.put(msg);
         }
         int lastImageMsg = -1;
@@ -1908,7 +2221,10 @@ public class AiActivity extends Activity {
         if (headerAvatar != null) {
             headerAvatar.setText(assistantName.trim().substring(0, 1)
                     .toUpperCase(java.util.Locale.US));
-            headerAvatar.setContentDescription(assistantName);
+            // Keep the action in the description: refresh
+            // used to overwrite 切换助手 with the bare name.
+            headerAvatar.setContentDescription(
+                    assistantName + "，切换助手");
         }
         AiStore.Provider p = currentProvider();
         String model = currentModel();
@@ -1959,7 +2275,16 @@ public class AiActivity extends Activity {
                     android.os.Build.VERSION.SDK_INT >= 26
                             ? new android.app.Notification.Builder(this, "yupy_ai")
                             : new android.app.Notification.Builder(this);
+            android.app.PendingIntent openAi =
+                    android.app.PendingIntent.getActivity(this, 1001,
+                            new android.content.Intent(this, AiActivity.class)
+                                    .addFlags(android.content.Intent
+                                            .FLAG_ACTIVITY_SINGLE_TOP),
+                            android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                                    | android.app.PendingIntent
+                                            .FLAG_IMMUTABLE);
             builder.setSmallIcon(R.drawable.ic_sparkle)
+                    .setContentIntent(openAi)
                     .setContentTitle("AI 回复完成")
                     .setContentText(preview.isEmpty() ? "回复已生成" : preview)
                     .setAutoCancel(true);
@@ -1993,12 +2318,27 @@ public class AiActivity extends Activity {
                 ? "选择模型 ▾" : model + " ▾（当前模型，点开选择模型，长按看全名）");
         if (thinkingChip != null) {
             int depth = store.thinkingDepth();
-            thinkingChip.setText("思考·"
-                    + (depth < 25 ? "浅" : depth < 60 ? "中" : "深"));
+            // Audit P1-14: when the current model's 推理 capability
+            // is off, AiClient sends no reasoning params at all,
+            // so the chip must not look like the tier is in effect.
+            boolean reasoning = reasoningEnabledForCurrentModel();
+            thinkingChip.setText(reasoning ? "思考·"
+                    + (depth < 25 ? "浅" : depth < 60 ? "中" : "深")
+                    : "思考·未开启");
+            thinkingChip.setContentDescription(reasoning
+                    ? "思考深度，当前"
+                            + (depth < 25 ? "浅" : depth < 60 ? "中" : "深")
+                            + "，点开调整"
+                    : "思考深度：当前模型未开启推理，点开看说明");
         }
         if (webChip != null) {
             boolean on = store.webSearchOn();
             webChip.setText(on ? "联网 开" : "联网");
+            // Landscape19: description stayed the initial
+            // "联网" even while search was on.
+            webChip.setContentDescription(on
+                    ? "联网搜索已开启，点按关闭"
+                    : "联网搜索已关闭，点按开启");
             webChip.setTextColor(on ? Ui.BLUE : Ui.MUTED);
             webChip.setTypeface(on
                     ? android.graphics.Typeface.DEFAULT_BOLD
@@ -2019,27 +2359,75 @@ public class AiActivity extends Activity {
         return layers;
     }
 
+    /** Non-whitespace in composer, without copying the whole
+     *  draft to a String + trim() on every keystroke. */
+    private boolean hasComposerContent() {
+        if (input == null || input.getText() == null) return false;
+        CharSequence t = input.getText();
+        for (int i = 0; i < t.length(); i++) {
+            if (!Character.isWhitespace(t.charAt(i))) return true;
+        }
+        return false;
+    }
+
     private void updateSendButton() {
         if (sendBtn == null) return;
         // Theme changed mid-generation: rebuild once generation ends
         // so old/new palettes do not mix (near-white on light bg).
-        if (!busy && !generationBusy && resumed && Ui.themeStale(this)) {
+        if (!busy && !generationBusy && resumed
+                && !themeRecreatePosted298 && Ui.themeStale(this)) {
+            // One queued check (298 hot-path): this runs per
+            // composer keystroke, and while the theme was
+            // stale every key queued another recreate check
+            // behind the first.
+            themeRecreatePosted298 = true;
             sendBtn.post(() -> {
+                themeRecreatePosted298 = false;
                 if (!busy && !generationBusy && !isFinishing() && !isDestroyed()) {
                     Ui.recreateIfThemeStale(this);
                 }
             });
         }
-        if (busy || generationBusy) {
+        // Per-keystroke caller: skip rebuilding the background
+        // drawable / re-setting the icon when nothing visible
+        // changed (state includes palette so a theme flip that
+        // does not recreate still repaints once).
+        boolean stopping = busy || generationBusy;
+        boolean canSend = stopping || hasComposerContent()
+                || !pendingAttachments.isEmpty()
+                || (pendingQuote != null && !pendingQuote.isEmpty());
+        int state = ((stopping ? 2 : canSend ? 1 : 0)
+                | (Ui.dark ? 4 : 0)) * 31 + Ui.BLUE + Ui.TRACK;
+        if (state == lastSendBtnState) return;
+        lastSendBtnState = state;
+        if (stopping) {
             sendBtn.setImageResource(R.drawable.ic_stop);
             sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
             sendBtn.setBackground(insetCircle(Ui.bg(Ui.RED, 999, this)));
             sendBtn.setContentDescription("停止生成");
+            sendBtn.setEnabled(true);
+            sendBtn.setClickable(true);
+            sendBtn.setAlpha(1f);
         } else {
+            // Empty composer: grey and disabled, not a solid button
+            // that swallows taps with no feedback (270). Attachments
+            // or a pending quote make it sendable again.
             sendBtn.setImageResource(R.drawable.ic_send);
-            sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
-            sendBtn.setBackground(insetCircle(Ui.bg(Ui.BLUE, 999, this)));
-            sendBtn.setContentDescription("发送");
+            if (canSend) {
+                sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
+                sendBtn.setBackground(insetCircle(Ui.bg(Ui.BLUE, 999, this)));
+                sendBtn.setContentDescription("发送");
+                sendBtn.setEnabled(true);
+                sendBtn.setClickable(true);
+                sendBtn.setAlpha(1f);
+            } else {
+                sendBtn.setColorFilter(Ui.FAINT);
+                sendBtn.setBackground(insetCircle(Ui.bg(Ui.TRACK, 999, this)));
+                sendBtn.setContentDescription("发送（输入为空）");
+                sendBtn.setEnabled(false);
+                sendBtn.setClickable(false);
+                sendBtn.setAlpha(0.55f);
+            }
         }
         Ui.addRipple(sendBtn, 999);
     }
@@ -2097,7 +2485,8 @@ public class AiActivity extends Activity {
             items.add(new Ui.MenuItem(R.drawable.ic_check, "AI 自检",
                     "一键检测缺陷/环境/功能/错误", this::startSelfCheck));
             items.add(new Ui.MenuItem(R.drawable.ic_share, "导出自检报告",
-                    "复制或分享 Markdown，发给开发者做修改", this::showSelfCheckExport));
+                    "复制或分享 Markdown，发给开发者做修改",
+                    () -> showSelfCheckExport(anchor)));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_gear, "AI 设置", "供应商、模型、助手与 MCP",
                 this::openAiSettings));
@@ -2118,31 +2507,46 @@ public class AiActivity extends Activity {
 
     /** Stable focus + keyboard for the composer. */
     /** Grow/shrink the input between 44dp and 128dp by visible lines. */
-    /** MewBot-style fullscreen editor for long prompts: cancel
-     *  discards, done writes back into the composer. */
+    /** MewBot-style fullscreen editor for long prompts. Edits
+     *  auto-save into the composer draft while typing; cancelling
+     *  with changes asks keep-draft / discard / keep editing, so a
+     *  long prompt is never lost to one mis-tap (270). */
     private void showFullscreenEditor() {
         android.app.Dialog dialog = new android.app.Dialog(this,
                 android.R.style.Theme_Black_NoTitleBar_Fullscreen);
         LinearLayout root = Ui.col(this);
         root.setBackgroundColor(Ui.BG);
+        // Landscape15: this fullscreen editor was the one
+        // reading surface with no width cap or safe insets:
+        // on a tablet the prompt stretched the full 1280dp
+        // and 取消/完成 sat 8dp from the physical edge,
+        // under a landscape cutout / side nav bar. Centre
+        // at the chat column measure (760/880dp) and feed
+        // the side insets through applySidePad like pages.
+        Ui.applySidePad(root,
+                () -> Ui.capForWidth(this, 760, 880));
+        Ui.safeBottom(root);
         LinearLayout bar = Ui.row(this);
         bar.setBackgroundColor(Ui.BG); // same as status bar
-        bar.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
-                Ui.dp(this, 8), Ui.dp(this, 4));
+        bar.setPadding(Ui.dp(this, 8), Ui.dp(this, 2),
+                Ui.dp(this, 8), Ui.dp(this, 2));
         bar.setGravity(Gravity.CENTER_VERTICAL);
         TextView cancel = Ui.text(this, "取消", 14, Ui.MUTED, false);
-        cancel.setMinHeight(Ui.dp(this, 40));
+        // 44dp touch floor; bar vertical padding above
+        // drops 4->2dp so total bar height is unchanged.
+        cancel.setMinHeight(Ui.dp(this, 44));
         cancel.setGravity(Gravity.CENTER);
         cancel.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
         Ui.addRipple(cancel, 0);
         cancel.setClickable(true);
-        cancel.setOnClickListener(v -> dialog.dismiss());
         bar.addView(cancel);
         TextView title = Ui.text(this, "编辑消息", 15, Ui.TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setGravity(Gravity.CENTER);
         bar.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView done = Ui.text(this, "完成", 14, Ui.BLUE_DARK, true);
-        done.setMinHeight(Ui.dp(this, 40));
+        done.setMinHeight(Ui.dp(this, 44));
         done.setGravity(Gravity.CENTER);
         done.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
         Ui.addRipple(done, 0);
@@ -2151,7 +2555,8 @@ public class AiActivity extends Activity {
         root.addView(bar);
         root.addView(Ui.divider(this));
         EditText editor = new EditText(this);
-        editor.setText(input.getText().toString());
+        final String initialText = input.getText().toString();
+        editor.setText(initialText);
         editor.setSelection(editor.getText().length());
         editor.setHint("输入问题，可多轮追问…");
         editor.setTextSize(15);
@@ -2165,12 +2570,64 @@ public class AiActivity extends Activity {
                 | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         root.addView(editor, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
-        done.setOnClickListener(v -> {
+        // Auto-save into the composer (and thus the per-conversation
+        // draft) shortly after typing stops.
+        final Runnable[] autosave = new Runnable[1];
+        autosave[0] = () -> {
+            if (dialog.isShowing()) {
+                input.setText(editor.getText().toString());
+            }
+        };
+        editor.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                editor.removeCallbacks(autosave[0]);
+                editor.postDelayed(autosave[0], 600);
+            }
+        });
+        Runnable finishKeep = () -> {
+            editor.removeCallbacks(autosave[0]);
             input.setText(editor.getText().toString());
             input.setSelection(input.getText().length());
             dialog.dismiss();
             input.post(this::resizeInputToContent);
             focusInput();
+        };
+        done.setOnClickListener(v -> finishKeep.run());
+        Runnable askCancel = () -> {
+            String now = editor.getText().toString();
+            if (now.equals(initialText)) {
+                editor.removeCallbacks(autosave[0]);
+                dialog.dismiss();
+                return;
+            }
+            Ui.showDialog(this, "放弃这次编辑？",
+                    "全屏编辑里的内容已经改过了。保留草稿会把它存回输入框，"
+                            + "放弃修改则恢复打开前的原文。",
+                    null,
+                    new String[]{"继续编辑", "放弃修改", "保留草稿"},
+                    new boolean[]{false, true, false},
+                    new Ui.DialogButton[]{null, () -> {
+                        editor.removeCallbacks(autosave[0]);
+                        input.setText(initialText);
+                        input.setSelection(input.getText().length());
+                        dialog.dismiss();
+                        input.post(this::resizeInputToContent);
+                    }, () -> {
+                        finishKeep.run();
+                        Ui.toast(this, "已保留草稿");
+                    }});
+        };
+        cancel.setOnClickListener(v -> askCancel.run());
+        dialog.setOnKeyListener((d, keyCode, event) -> {
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK
+                    && event.getAction()
+                            == android.view.KeyEvent.ACTION_UP) {
+                askCancel.run();
+                return true;
+            }
+            return false;
         });
         dialog.setContentView(root);
         dialog.show();
@@ -2195,21 +2652,101 @@ public class AiActivity extends Activity {
                 - input.getPaddingRight();
         if (width > 0) {
             CharSequence text = input.getText();
+            int len = text == null ? 0 : text.length();
+            // Height caps at 96dp (~4 lines): measuring a long
+            // draft in full on every keystroke is wasted work.
+            // A 2000-char prefix that already fills the cap
+            // proves the full text does too (adding text never
+            // removes a completed line); only when the prefix
+            // is under the cap do we measure the whole draft,
+            // so the resulting height is unchanged.
+            int capLines = Math.max(2, Ui.dp(this, 96)
+                    / Math.max(1, input.getLineHeight()));
+            // Exact fast paths (297 hot-path): a StaticLayout
+            // was built on every keystroke even when the
+            // answer is already decided. (a) capLines newlines
+            // in the scanned prefix prove >= capLines+1 lines,
+            // whose desired height always clamps to the 96dp
+            // cap -- same target as the full measure.
+            // (b) Short single-line text that measureText
+            // proves fits the width is exactly 1 line (tabs
+            // excluded: tab stops differ from measureText).
+            int scanLen = Math.min(len, 8192);
+            int newlines = 0;
+            boolean hasTab = false;
+            for (int i = 0; i < scanLen
+                    && newlines < capLines; i++) {
+                char ch = text.charAt(i);
+                if (ch == '\n') newlines++;
+                else if (ch == '\t') hasTab = true;
+            }
+            if (newlines >= capLines) {
+                lines = capLines + 1;
+                int capped = Ui.clampHeightPx(
+                        lines * input.getLineHeight()
+                                + input.getPaddingTop()
+                                + input.getPaddingBottom(),
+                        Ui.dp(this, 44), Ui.dp(this, 96));
+                if (input.getLayoutParams().height != capped) {
+                    input.getLayoutParams().height = capped;
+                    input.requestLayout();
+                }
+                return;
+            }
+            if (len <= 1024 && scanLen == len && newlines == 0
+                    && !hasTab
+                    && (len == 0 || input.getPaint()
+                            .measureText(text, 0, len) <= width)) {
+                lines = 1;
+                int single = Ui.clampHeightPx(
+                        input.getLineHeight()
+                                + input.getPaddingTop()
+                                + input.getPaddingBottom(),
+                        Ui.dp(this, 44), Ui.dp(this, 96));
+                if (input.getLayoutParams().height != single) {
+                    input.getLayoutParams().height = single;
+                    input.requestLayout();
+                }
+                return;
+            }
+            // Adaptive prefix (292 hot-path): a fixed 2000-char
+            // StaticLayout was rebuilt per keystroke of a long
+            // draft. (capLines+2) lines at the narrowest glyph
+            // width already prove the cap; the full-measure
+            // fallback below keeps the height exact whenever
+            // the prefix does not reach it.
+            int charsPerLineUpper = Math.max(16, width
+                    / Math.max(1, (int) (input.getTextSize()
+                            * 0.25f)));
+            int measureLen = Math.min(len, Math.min(2000,
+                    Math.max(256, (capLines + 2)
+                            * charsPerLineUpper + 128)));
             android.text.StaticLayout layout =
                     android.text.StaticLayout.Builder.obtain(
                             text == null ? "" : text, 0,
-                            text == null ? 0 : text.length(),
+                            measureLen,
                             input.getPaint(), width)
                             .setLineSpacing(input.getLineSpacingExtra(),
                                     input.getLineSpacingMultiplier())
                             .build();
             lines = Math.max(1, layout.getLineCount());
+            if (measureLen < len && lines - 1 < capLines) {
+                android.text.StaticLayout full =
+                        android.text.StaticLayout.Builder.obtain(
+                                text, 0, len,
+                                input.getPaint(), width)
+                                .setLineSpacing(
+                                        input.getLineSpacingExtra(),
+                                        input.getLineSpacingMultiplier())
+                                .build();
+                lines = Math.max(1, full.getLineCount());
+            }
         } else {
             lines = Math.max(1, input.getLineCount());
         }
         int desired = lines * input.getLineHeight()
                 + input.getPaddingTop() + input.getPaddingBottom();
-        int target = Ui.clampHeightPx(desired, Ui.dp(this, 40), Ui.dp(this, 96));
+        int target = Ui.clampHeightPx(desired, Ui.dp(this, 44), Ui.dp(this, 96));
         if (input.getLayoutParams().height != target) {
             input.getLayoutParams().height = target;
             input.requestLayout();
@@ -2255,9 +2792,12 @@ public class AiActivity extends Activity {
         LinearLayout content = Ui.col(this);
 
         // Upload tiles: dismiss the panel first, then run guarded.
+        // Audit P2-76: flat groups (label + hairline), no
+        // card blocks with rounded ripple pretending to be cards.
+        content.addView(plusSectionLabel("添加附件"));
         LinearLayout grid = Ui.row(this);
-        grid.setBackground(Ui.cardBg(this));
-        grid.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
+        grid.setBackground(Ui.flatBg(this));
+        grid.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 4),
                 Ui.dp(this, 6), Ui.dp(this, 6));
         grid.addView(plusTile(R.drawable.ic_camera, "拍照", () -> {
             dismissSafely(dialogRef[0]);
@@ -2310,14 +2850,14 @@ public class AiActivity extends Activity {
         }), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         content.addView(grid);
 
-        // Web search card.
+        // Web search group (flat, hairline-separated).
         LinearLayout searchCard = Ui.col(this);
-        searchCard.setBackground(Ui.cardBg(this));
-        searchCard.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 8),
-                Ui.dp(this, 14), Ui.dp(this, 12));
+        searchCard.setBackground(Ui.flatBg(this));
+        searchCard.setPaddingRelative(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 2), Ui.dp(this, 12));
         LinearLayout.LayoutParams scp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        scp.topMargin = Ui.dp(this, 12);
+        scp.topMargin = Ui.dp(this, 8);
         searchCard.setLayoutParams(scp);
         LinearLayout searchRow = Ui.row(this);
         searchRow.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
@@ -2343,7 +2883,11 @@ public class AiActivity extends Activity {
             boolean active = WebSearch.PROVIDERS[i].equals(store.webSearchProvider());
             TextView chip = Ui.chip(this, WebSearch.PROVIDER_LABELS[i], active);
             chip.setOnClickListener(v -> {
+                // Audit P2-71: picking a provider means "use it" -
+                // enable web search too, no second switch hunt.
                 store.setWebSearchProvider(WebSearch.PROVIDERS[index]);
+                store.setWebSearchOn(true);
+                searchSwitch.setChecked(true);
                 for (int j = 0; j < providerViews.length; j++) {
                     boolean on = j == index;
                     Ui.styleChip(this, providerViews[j], on);
@@ -2357,21 +2901,19 @@ public class AiActivity extends Activity {
             providerRow.addView(chip, chipP);
         }
         searchCard.addView(providerRow);
-        content.addView(searchCard);
-
-        // Entries card: one grouped card, chevron rows, all guarded.
+        // Entries group: flat chevron rows under a label.
+        // (searchCard + entries are added together below.)
         LinearLayout entries = Ui.col(this);
-        entries.setBackground(Ui.cardBg(this));
-        entries.setPaddingRelative(Ui.dp(this, 8), Ui.dp(this, 8),
-                Ui.dp(this, 6), Ui.dp(this, 6));
+        entries.setPaddingRelative(Ui.dp(this, 0), Ui.dp(this, 0),
+                Ui.dp(this, 0), Ui.dp(this, 6));
         LinearLayout.LayoutParams ep = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        ep.topMargin = Ui.dp(this, 12);
+        ep.topMargin = Ui.dp(this, 2);
         entries.setLayoutParams(ep);
-        entries.addView(sheetItem(null, R.drawable.ic_server, "MCP 服务器",
-                "内置与外部工具开关", false, () -> {
+        entries.addView(sheetItem(null, R.drawable.ic_server, "工具开关",
+                "内置工具与外部 MCP 逐个开关；服务器在 AI 设置里添加", false, () -> {
                     dismissSafely(dialogRef[0]);
-                    runSafely("MCP 服务器", this::showMcpPanel);
+                    runSafely("工具开关", this::showMcpPanel);
                 }));
         entries.addView(sheetItem(null, R.drawable.ic_tools, "扩展管理",
                 "快捷消息、模式注入、世界书、Skills", false, () -> {
@@ -2383,26 +2925,84 @@ public class AiActivity extends Activity {
                     dismissSafely(dialogRef[0]);
                     runSafely("压缩历史", this::showCompressDialog);
                 }));
-        content.addView(entries);
+        // Landscape15: in the 720/880dp sheet this panel
+        // was one stacked column -- tiles stretched, then
+        // search, then entries -- so phone landscape
+        // scrolled while the sheet's width sat half empty.
+        // Wide enough (>=560dp of content) puts search and
+        // entries side by side; narrow keeps the exact
+        // stacked order. Re-evaluated on layout so rotating
+        // with the sheet open flips instead of squeezing.
+        LinearLayout entriesWrapL15 = Ui.col(this);
+        entriesWrapL15.addView(plusSectionLabel("工具与历史"));
+        entriesWrapL15.addView(entries);
+        LinearLayout plusLowerL15 = Ui.col(this);
+        plusLowerL15.setGravity(Gravity.TOP);
+        LinearLayout.LayoutParams searchInitLp15 = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchInitLp15.topMargin = Ui.dp(this, 8);
+        plusLowerL15.addView(searchCard, searchInitLp15);
+        plusLowerL15.addView(entriesWrapL15, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        plusLowerL15.addOnLayoutChangeListener(
+                (plusV15, plusL15, plusT15, plusR15, plusB15,
+                        plusOl15, plusOt15, plusOr15,
+                        plusOb15) -> {
+                    boolean plusWide15 = plusR15 - plusL15
+                            >= Ui.dp(this, 560);
+                    int plusOrient15 = plusWide15
+                            ? LinearLayout.HORIZONTAL
+                            : LinearLayout.VERTICAL;
+                    if (plusLowerL15.getOrientation()
+                            == plusOrient15) {
+                        return;
+                    }
+                    plusLowerL15.setOrientation(plusOrient15);
+                    LinearLayout.LayoutParams searchLp15 =
+                            Ui.lp(plusWide15 ? 0
+                                            : ViewGroup
+                                                    .LayoutParams
+                                                    .MATCH_PARENT,
+                                    ViewGroup.LayoutParams
+                                            .WRAP_CONTENT,
+                                    plusWide15 ? 1 : 0);
+                    searchLp15.topMargin = Ui.dp(this, 8);
+                    searchCard.setLayoutParams(searchLp15);
+                    LinearLayout.LayoutParams entriesLp15 =
+                            Ui.lp(plusWide15 ? 0
+                                            : ViewGroup
+                                                    .LayoutParams
+                                                    .MATCH_PARENT,
+                                    ViewGroup.LayoutParams
+                                            .WRAP_CONTENT,
+                                    plusWide15 ? 1 : 0);
+                    if (plusWide15) {
+                        entriesLp15.setMarginStart(
+                                Ui.dp(this, 16));
+                    }
+                    entriesWrapL15.setLayoutParams(entriesLp15);
+                });
+        content.addView(plusLowerL15);
         dialogRef[0] = showBottomSheet("添加", content);
     }
 
-    private View sheetDivider() {
-        View divider = new View(this);
-        divider.setBackgroundColor(Ui.BORDER);
-        LinearLayout.LayoutParams dp = Ui.lp(
-                ViewGroup.LayoutParams.MATCH_PARENT, 1);
-        dp.setMarginStart(Ui.dp(this, 56));
-        dp.setMarginEnd(Ui.dp(this, 8));
-        divider.setLayoutParams(dp);
-        return divider;
+    private View plusSectionLabel(String label) {
+        TextView tv = Ui.text(this, label, 12, Ui.MUTED, true);
+        tv.setPaddingRelative(Ui.dp(this, 4), Ui.dp(this, 12),
+                Ui.dp(this, 2), Ui.dp(this, 2));
+        return tv;
     }
+
 
     private View plusTile(int iconRes, String label, Runnable action) {
         LinearLayout tile = Ui.col(this);
         tile.setGravity(Gravity.CENTER);
-        tile.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
-        Ui.addRipple(tile, 14);
+        boolean compact = Ui.isCompactHeight(this);
+        tile.setPadding(0, Ui.dp(this, compact ? 4 : 12),
+                0, Ui.dp(this, compact ? 4 : 12));
+        Ui.addRipple(tile, 0);
         tile.setClickable(true);
         ImageView icon = new ImageView(this);
         icon.setImageResource(iconRes);
@@ -2410,13 +3010,46 @@ public class AiActivity extends Activity {
         icon.setBackground(null);
         int pad = Ui.dp(this, 12);
         icon.setPadding(pad, pad, pad, pad);
-        tile.addView(icon, Ui.lp(Ui.dp(this, 50), Ui.dp(this, 50)));
+        int iconDp = compact ? 40 : 50;
+        tile.addView(icon, Ui.lp(Ui.dp(this, iconDp), Ui.dp(this, iconDp)));
         TextView text = Ui.text(this, label, 13, Ui.TEXT, false);
         text.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams tp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        tp.topMargin = Ui.dp(this, 8);
+        tp.topMargin = Ui.dp(this, compact ? 2 : 8);
         tile.addView(text, tp);
+        // Compact sizing was baked when the + sheet opened
+        // (296b landscape audit): rotating with the sheet up
+        // kept portrait tiles in short landscape (sheet
+        // scrolled for no reason) or shrunken tiles in
+        // portrait. Re-derive on layout, state-guarded so
+        // the padding change cannot loop.
+        final boolean[] tileCompact296b = {compact};
+        tile.addOnLayoutChangeListener(
+                (tileV296b, tileL296b, tileT296b, tileR296b,
+                        tileB296b, tileOl296b, tileOt296b,
+                        tileOr296b, tileOb296b) -> {
+                    boolean compactNow296b =
+                            Ui.isCompactHeight(this);
+                    if (compactNow296b == tileCompact296b[0]) {
+                        return;
+                    }
+                    tileCompact296b[0] = compactNow296b;
+                    tile.setPadding(0, Ui.dp(this,
+                                    compactNow296b ? 4 : 12),
+                            0, Ui.dp(this,
+                                    compactNow296b ? 4 : 12));
+                    int iconDp296b = compactNow296b ? 40 : 50;
+                    icon.setLayoutParams(Ui.lp(
+                            Ui.dp(this, iconDp296b),
+                            Ui.dp(this, iconDp296b)));
+                    LinearLayout.LayoutParams tp296b = Ui.lp(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    tp296b.topMargin = Ui.dp(this,
+                            compactNow296b ? 2 : 8);
+                    text.setLayoutParams(tp296b);
+                });
         tile.setOnClickListener(v -> runSafely(label, action));
         Ui.pressable(tile);
         return tile;
@@ -2477,7 +3110,7 @@ public class AiActivity extends Activity {
         String hint;
         switch (tab) {
             case 0:
-                hint = "点一条直接发送，长按编辑或删除。";
+                hint = "点行编辑，点右侧发送按钮直接发送，长按也可编辑或删除。";
                 break;
             case 1:
                 hint = "开启后每次对话都注入这段提示词。";
@@ -2530,7 +3163,7 @@ public class AiActivity extends Activity {
         TextView manage = Ui.button(this, "管理扩展", false);
         manage.setOnClickListener(v -> {
             dismissSafely(dialog);
-            openAiSettings();
+            openAiSettings("extensions");
         });
         buttons.addView(manage, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -2540,14 +3173,15 @@ public class AiActivity extends Activity {
     private View extensionRow(LinearLayout body, Dialog dialog, int tab,
                               AiStore.ExtensionItem item) {
         LinearLayout row = Ui.row(this);
-        row.setBackground(Ui.cardBg(this));
-        row.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 12),
-                Ui.dp(this, 10), Ui.dp(this, 12));
-        LinearLayout.LayoutParams rp = Ui.lp(
+        // Flat hairline row (audit P2-121): no card padding or
+        // inter-row gap pretending this is a card; the sheet's
+        // own padding aligns the hairline with the text.
+        row.setBackground(Ui.flatHairline(this));
+        row.setPaddingRelative(Ui.dp(this, 4), Ui.dp(this, 10),
+                Ui.dp(this, 2), Ui.dp(this, 10));
+        row.setLayoutParams(Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        rp.topMargin = Ui.dp(this, 8);
-        row.setLayoutParams(rp);
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this,
                 item.name == null || item.name.isEmpty()
@@ -2555,6 +3189,7 @@ public class AiActivity extends Activity {
                 15, Ui.TEXT, true);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setContentDescription(name.getText());
         texts.addView(name);
         String preview = item.content == null ? ""
                 : item.content.trim().replace('\n', ' ');
@@ -2566,6 +3201,9 @@ public class AiActivity extends Activity {
         TextView sub = Ui.text(this, preview, 12, Ui.MUTED, false);
         sub.setSingleLine(true);
         sub.setEllipsize(TextUtils.TruncateAt.END);
+        sub.setContentDescription(preview);
+        row.setContentDescription(name.getText()
+                + (preview.isEmpty() ? "" : "，" + preview));
         LinearLayout.LayoutParams sp = Ui.lp(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2585,22 +3223,30 @@ public class AiActivity extends Activity {
             });
             row.addView(toggle);
         }
+        if (tab == 0) {
+            // Explicit send button (274, audit P1-34): tapping the
+            // row used to send immediately while every other tab's
+            // row tap edits; now row tap edits everywhere and only
+            // this button sends.
+            ImageView send = Ui.iconBtn(this, R.drawable.ic_send,
+                    "发送这条快捷消息");
+            send.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+            send.setOnClickListener(v -> {
+                dismissSafely(dialog);
+                if (sendUserText(item.content.trim())) {
+                    input.setText("");
+                }
+            });
+            row.addView(send);
+        }
         ImageView dots = Ui.iconBtn(this, R.drawable.ic_dots, "编辑或删除");
         dots.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         dots.setOnClickListener(v -> extensionItemMenu(body, dialog, tab, item, v));
         row.addView(dots);
         Ui.addRipple(row, 16);
         row.setClickable(true);
-        row.setOnClickListener(v -> {
-            if (tab == 0) {
-                dismissSafely(dialog);
-                if (sendUserText(item.content.trim())) {
-                    input.setText("");
-                }
-            } else {
-                editExtension(body, dialog, tab, item);
-            }
-        });
+        row.setOnClickListener(v ->
+                editExtension(body, dialog, tab, item));
         row.setOnLongClickListener(v -> {
             extensionItemMenu(body, dialog, tab, item, v);
             return true;
@@ -2682,9 +3328,13 @@ public class AiActivity extends Activity {
         LinearLayout content = Ui.col(this);
         TextView value = Ui.text(this, "", 15, Ui.TEXT, true);
         content.addView(value);
-        TextView hint = Ui.text(this,
-                "越深推理越充分、越慢；映射为 reasoning_effort 发送，"
-                        + "接口不支持时自动去掉。",
+        boolean reasoning = reasoningEnabledForCurrentModel();
+        TextView hint = Ui.text(this, reasoning
+                ? "越深推理越充分、越慢；映射为 reasoning_effort 发送，"
+                        + "接口不支持时自动去掉。"
+                : "当前模型未开启推理（在 AI 设置里给这个模型打开「推理」后"
+                        + "才会发送思考深度），下面档位暂时不能改，"
+                        + "已保存的档位不会丢。",
                 12, Ui.MUTED, false);
         hint.setLineSpacing(0, 1.4f);
         LinearLayout.LayoutParams hp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2692,40 +3342,52 @@ public class AiActivity extends Activity {
         hp.topMargin = Ui.dp(this, 4);
         hp.bottomMargin = Ui.dp(this, 8);
         content.addView(hint, hp);
-        android.widget.SeekBar slider = new android.widget.SeekBar(this);
-        Ui.styleSlider(slider);
-        slider.setMax(100);
-        slider.setProgress(store.thinkingDepth());
+        // Three real tiers only (low/medium/high): the old 0-100
+        // slider was fake precision, and it only saved on
+        // stop-tracking, so keyboard/accessibility steps could
+        // be lost. Canonical stored values stay inside the
+        // existing buckets (<25 / <60 / >=60) so chip text and
+        // AiClient effort mapping read old values unchanged.
+        final String[] tierLabels = {"浅（low）", "中（medium）", "深（high）"};
+        final int[] tierValues = {10, 40, 80};
+        int curDepth = store.thinkingDepth();
+        final int[] curTier = {curDepth < 25 ? 0 : curDepth < 60 ? 1 : 2};
+        LinearLayout tiers = Ui.row(this);
+        TextView[] tierViews = new TextView[3];
         Runnable update = () -> {
-            int depth = slider.getProgress();
-            value.setText("思考深度 " + depth + " · "
-                    + (depth < 25 ? "浅（low）" : depth < 60 ? "中（medium）"
-                            : "深（high）"));
+            value.setText(reasoning
+                    ? "思考深度 · " + tierLabels[curTier[0]]
+                    : "思考深度 · 当前模型未开启推理");
+            for (int i = 0; i < 3; i++) {
+                Ui.styleChip(this, tierViews[i], i == curTier[0]);
+                tierViews[i].setContentDescription("思考深度"
+                        + tierLabels[i]
+                        + (i == curTier[0] ? "，当前" : ""));
+            }
         };
-        update.run();
-        slider.setOnSeekBarChangeListener(new android.widget.SeekBar
-                .OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(
-                    android.widget.SeekBar bar, int progress, boolean fromUser) {
+        for (int i = 0; i < 3; i++) {
+            final int tier = i;
+            TextView chip = Ui.chip(this, tierLabels[i], i == curTier[0]);
+            if (!reasoning) {
+                chip.setEnabled(false);
+                chip.setClickable(false);
+                chip.setAlpha(0.45f);
+            }
+            chip.setOnClickListener(v -> {
+                curTier[0] = tier;
+                // Save on tap, not on a later gesture end.
+                store.setThinkingDepth(tierValues[tier]);
                 update.run();
-            }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
-            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {
-                store.setThinkingDepth(bar.getProgress());
                 refreshChips();
-            }
-        });
-        content.addView(slider);
-        LinearLayout labels = Ui.row(this);
-        labels.addView(Ui.text(this, "浅", 12, Ui.MUTED, false),
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView mid = Ui.text(this, "中", 12, Ui.MUTED, false);
-        mid.setGravity(Gravity.CENTER);
-        labels.addView(mid, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView deep = Ui.text(this, "深", 12, Ui.MUTED, false);
-        deep.setGravity(Gravity.END);
-        labels.addView(deep, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        content.addView(labels);
+            });
+            tierViews[i] = chip;
+            LinearLayout.LayoutParams cp = Ui.lp(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            if (i > 0) cp.setMarginStart(Ui.dp(this, 8));
+            tiers.addView(chip, cp);
+        }
+        update.run();
+        content.addView(tiers);
         showBottomSheet("思考深度", content);
     }
 
@@ -2734,7 +3396,11 @@ public class AiActivity extends Activity {
         int total = conv == null || conv.messages == null
                 ? 0 : conv.messages.length();
         TextView info = Ui.text(this,
-                "附加说明：保留条数同时决定首屏渲染条数（不限时渲染最近 30 条，可加载更早），完整记录仍保存在本机。"
+                "附加说明：保留条数同时决定首屏渲染条数（当前设置首屏先渲染最近 "
+                        + initialRenderWindow()
+                        + " 条，可加载更早、最多同时显示 "
+                        + MAX_RENDER_WINDOW
+                        + " 条），完整记录仍保存在本机。"
                         + "保留条数越少，发送越快、越省 token；不限条数时仍按当前模型 "
                         + contextLabelText(currentContextTokens())
                         + " 上下文长度封顶，避免超限报错，切换模型后自动跟随新模型。"
@@ -2784,21 +3450,35 @@ public class AiActivity extends Activity {
             plus.setTextColor(idx[0] == steps.length - 1
                     ? Ui.FAINT : Ui.BLUE_DARK);
         };
+        // Re-render only when the first-screen window would
+        // actually change (or a loaded-earlier window needs
+        // the reset it always got): keep-recent steps above
+        // the 20-message clamp all map to the same window,
+        // and rebuilding 60 messages per tap was pure jank
+        // behind the drawer.
         minus.setOnClickListener(v -> {
             if (idx[0] > 0) idx[0]--;
+            int before = initialRenderWindow();
             store.setContextKeepRecent(steps[idx[0]]);
             update.run();
             refreshUsage();
-            renderWindow = initialRenderWindow();
-            renderMessages();
+            int after = initialRenderWindow();
+            if (after != before || renderWindow != after) {
+                renderWindow = after;
+                renderMessages();
+            }
         });
         plus.setOnClickListener(v -> {
             if (idx[0] < steps.length - 1) idx[0]++;
+            int before = initialRenderWindow();
             store.setContextKeepRecent(steps[idx[0]]);
             update.run();
             refreshUsage();
-            renderWindow = initialRenderWindow();
-            renderMessages();
+            int after = initialRenderWindow();
+            if (after != before || renderWindow != after) {
+                renderWindow = after;
+                renderMessages();
+            }
         });
         update.run();
         row.addView(minus);
@@ -2811,6 +3491,7 @@ public class AiActivity extends Activity {
     // ---------- Attachments ----------
 
     private void renderPendingAttachments() {
+        updateSendButton();
         if (attachmentRow == null) return;
         attachmentRow.removeAllViews();
         boolean empty = pendingAttachments.isEmpty();
@@ -2843,25 +3524,20 @@ public class AiActivity extends Activity {
                     Ui.dp(this, 4), Ui.dp(this, 6));
             if ("1".equals(att[3])) {
                 try {
-                    // Cached sampled thumbnail: re-rendering the row
-                    // for each of 10 large images used to base64-
-                    // decode every previous image again.
-                    android.graphics.Bitmap bitmap = decodePendingThumb(att[2]);
                     ImageView thumb = new ImageView(this);
-                    thumb.setImageBitmap(bitmap);
+                    thumb.setBackground(Ui.bg(Ui.CARD, 6, this));
                     thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     thumb.setClickable(true);
                     thumb.setContentDescription("查看大图");
+                    // Landscape19: 36dp tap target; pad inside
+                    // a 44dp target, visual stays 36dp.
+                    int thumbPadL19 = Ui.dp(this, 4);
+                    thumb.setPadding(thumbPadL19, thumbPadL19,
+                            thumbPadL19, thumbPadL19);
                     final String fullBody = att[2];
-                    thumb.setOnClickListener(v -> {
-                        byte[] fullBytes = android.util.Base64.decode(
-                                fullBody, android.util.Base64.NO_WRAP);
-                        android.graphics.Bitmap full =
-                                android.graphics.BitmapFactory.decodeByteArray(
-                                        fullBytes, 0, fullBytes.length);
-                        if (full != null) showImageLarge(full);
-                    });
-                    chipCard.addView(thumb, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+                    thumb.setOnClickListener(v -> showFullImageAsync(fullBody));
+                    loadThumbAsync(thumb, att[2], true, null);
+                    chipCard.addView(thumb, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
                     chipCard.addView(Ui.spacer(this, 6, 1));
                 } catch (Exception ignored) {
                 }
@@ -2877,8 +3553,17 @@ public class AiActivity extends Activity {
             TextView name = Ui.text(this, att[0], 12, Ui.TEXT, false);
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.END);
-            name.setMaxWidth(Ui.dp(this, 170));
+            // 298b: attachment names truncated at 170dp in
+            // the wide composer with the row mostly empty.
+            name.setMaxWidth(Ui.dp(this,
+                    Ui.columnCount(this) >= 3 ? 300
+                            : Ui.twoColumn(this) ? 240 : 170));
             name.setContentDescription(att[0]);
+            // Landscape21: truncated pending-attachment name
+            // had no full-text path and a one-line target.
+            name.setMinHeight(Ui.dp(this, 44));
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            Ui.bindLongPressFullText(this, name, "完整附件名");
             chipCard.addView(name);
             ImageView close = Ui.iconBtn(this, R.drawable.ic_close, "移除附件");
             close.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
@@ -2901,7 +3586,8 @@ public class AiActivity extends Activity {
     private android.graphics.Bitmap decodePendingThumb(String body) {
         String key = "chip:" + body.length() + ":"
                 + body.substring(Math.max(0, body.length() - 64)).hashCode();
-        android.graphics.Bitmap cached = thumbCache.get(key);
+        android.graphics.Bitmap cached;
+        synchronized (thumbCache) { cached = thumbCache.get(key); }
         if (cached != null) return cached;
         byte[] bytes = android.util.Base64.decode(
                 body, android.util.Base64.NO_WRAP);
@@ -2920,7 +3606,9 @@ public class AiActivity extends Activity {
         opts.inSampleSize = sample;
         android.graphics.Bitmap bitmap = android.graphics.BitmapFactory
                 .decodeByteArray(bytes, 0, bytes.length, opts);
-        if (bitmap != null) thumbCache.put(key, bitmap);
+        if (bitmap != null) {
+            putThumbCache(key, bitmap);
+        }
         return bitmap;
     }
 
@@ -3132,9 +3820,6 @@ public class AiActivity extends Activity {
         }
     }
 
-    private void addFileAttachment(android.net.Uri uri) {
-        addFileAttachments(java.util.Collections.singletonList(uri));
-    }
 
     /** Batch attachments: read every picked file, add what works,
      *  report failures once at the end instead of one toast each. */
@@ -3363,8 +4048,18 @@ public class AiActivity extends Activity {
         LinearLayout content = Ui.col(this);
         SketchView sketch = new SketchView(this);
         sketch.setBackground(Ui.bg(Color.WHITE, 14, this));
+        // 298b: fixed 320dp canvas overflowed the sheet's
+        // own 82% cap in phone landscape (buttons below the
+        // fold, nested scroll) and was a short strip in an
+        // 880dp tablet sheet. Size from the window instead.
+        int sketchH298b = Math.max(Ui.dp(this, 168),
+                Math.min(Ui.dp(this,
+                                Ui.columnCount(this) >= 3 ? 460 : 380),
+                        (int) (Ui.windowHeightPx(this)
+                                * (Ui.isCompactHeight(this)
+                                        ? 0.52f : 0.46f))));
         content.addView(sketch, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                Ui.dp(this, 320)));
+                sketchH298b));
         LinearLayout btnRow = Ui.row(this);
         LinearLayout.LayoutParams brp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3389,9 +4084,12 @@ public class AiActivity extends Activity {
         private final android.graphics.Paint paint = new android.graphics.Paint();
         private final List<android.graphics.Path> paths = new ArrayList<>();
         private android.graphics.Path current;
+        private float lastX, lastY;
+        private final int dirtyPad;
 
         SketchView(Context context) {
             super(context);
+            dirtyPad = Ui.dp(context, 4);
             paint.setColor(0xFF22242A);
             paint.setStrokeWidth(Ui.dp(context, 3));
             paint.setStyle(android.graphics.Paint.Style.STROKE);
@@ -3427,14 +4125,50 @@ public class AiActivity extends Activity {
 
         @Override
         public boolean onTouchEvent(android.view.MotionEvent event) {
+            // Dirty-rect invalidation (292 hot-path): every
+            // MOVE used to invalidate the whole canvas, so
+            // onDraw re-stroked every finished path over the
+            // full sheet per touch sample. Only the new
+            // segment's bounds (inflated by the stroke) are
+            // dirty; historical samples are consumed too so
+            // fast strokes stay smooth instead of polygonal.
+            int pad = dirtyPad;
             switch (event.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
                     current = new android.graphics.Path();
-                    current.moveTo(event.getX(), event.getY());
+                    lastX = event.getX();
+                    lastY = event.getY();
+                    current.moveTo(lastX, lastY);
                     getParent().requestDisallowInterceptTouchEvent(true);
+                    invalidate((int) lastX - pad, (int) lastY - pad,
+                            (int) lastX + pad, (int) lastY + pad);
                     break;
                 case android.view.MotionEvent.ACTION_MOVE:
-                    if (current != null) current.lineTo(event.getX(), event.getY());
+                    if (current != null) {
+                        float minX = lastX, maxX = lastX;
+                        float minY = lastY, maxY = lastY;
+                        for (int h = 0;
+                                h < event.getHistorySize(); h++) {
+                            float hx = event.getHistoricalX(h);
+                            float hy = event.getHistoricalY(h);
+                            current.lineTo(hx, hy);
+                            minX = Math.min(minX, hx);
+                            maxX = Math.max(maxX, hx);
+                            minY = Math.min(minY, hy);
+                            maxY = Math.max(maxY, hy);
+                        }
+                        lastX = event.getX();
+                        lastY = event.getY();
+                        current.lineTo(lastX, lastY);
+                        minX = Math.min(minX, lastX);
+                        maxX = Math.max(maxX, lastX);
+                        minY = Math.min(minY, lastY);
+                        maxY = Math.max(maxY, lastY);
+                        invalidate((int) minX - pad,
+                                (int) minY - pad,
+                                (int) maxX + pad,
+                                (int) maxY + pad);
+                    }
                     break;
                 case android.view.MotionEvent.ACTION_UP:
                     performClick();
@@ -3445,7 +4179,6 @@ public class AiActivity extends Activity {
                 default:
                     break;
             }
-            invalidate();
             return true;
         }
     }
@@ -3467,7 +4200,8 @@ public class AiActivity extends Activity {
         }
         LinearLayout builtinGroup = Ui.col(this);
         builtinGroup.setVisibility(View.GONE);
-        list.addView(collapseHeader("内置工具",
+        final View[] builtinHeader = new View[1];
+        builtinHeader[0] = collapseHeader("内置工具",
                 builtinOn + "/" + BuiltinTools.CATALOG.length + " 已开启",
                 builtinGroup, () -> {
                     for (String[] tool : BuiltinTools.CATALOG) {
@@ -3476,10 +4210,25 @@ public class AiActivity extends Activity {
                         builtinGroup.addView(mcpSwitchRow(
                                 tool[1] + " · " + tool[0], tool[2],
                                 store.builtinToolEnabled(toolName),
-                                checked -> store.setBuiltinToolEnabled(
-                                        toolName, checked)));
+                                checked -> {
+                                    store.setBuiltinToolEnabled(
+                                            toolName, checked);
+                                    int on = 0;
+                                    for (String[] t2
+                                            : BuiltinTools.CATALOG) {
+                                        if (t2 != null && t2.length > 0
+                                                && store.builtinToolEnabled(
+                                                        t2[0])) on++;
+                                    }
+                                    updateCollapseSubtitle(
+                                            builtinHeader[0],
+                                            on + "/"
+                                            + BuiltinTools.CATALOG.length
+                                            + " 已开启");
+                                }));
                     }
-                }));
+                });
+        list.addView(builtinHeader[0]);
         list.addView(builtinGroup);
 
         List<AiStore.McpServer> servers = store.mcpServers();
@@ -3491,7 +4240,8 @@ public class AiActivity extends Activity {
         }
         LinearLayout serverGroup = Ui.col(this);
         serverGroup.setVisibility(View.GONE);
-        list.addView(collapseHeader("外部 MCP 服务器",
+        final View[] serverHeader = new View[1];
+        serverHeader[0] = collapseHeader("外部 MCP 服务器",
                 servers == null || servers.isEmpty() ? "还没有"
                         : serverOn + "/" + servers.size() + " 已开启",
                 serverGroup, () -> {
@@ -3518,9 +4268,18 @@ public class AiActivity extends Activity {
                                 status, server.enabled, checked -> {
                                     server.enabled = checked;
                                     store.saveMcpServer(server);
+                                    int on = 0;
+                                    for (AiStore.McpServer s2 : servers) {
+                                        if (s2 != null && s2.enabled) on++;
+                                    }
+                                    updateCollapseSubtitle(
+                                            serverHeader[0],
+                                            on + "/" + servers.size()
+                                            + " 已开启");
                                 }));
                     }
-                }));
+                });
+        list.addView(serverHeader[0]);
         list.addView(serverGroup);
 
         final Dialog[] dialogRef = new Dialog[1];
@@ -3549,6 +4308,7 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         sp.topMargin = Ui.dp(this, 4);
         texts.addView(sub, sp);
+        row.setTag(sub);
         row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView arrow = Ui.text(this, "›", 20, Ui.MUTED, false);
         row.addView(arrow);
@@ -3567,17 +4327,24 @@ public class AiActivity extends Activity {
         return row;
     }
 
+    private void updateCollapseSubtitle(View header, String text) {
+        if (header != null && header.getTag() instanceof TextView) {
+            ((TextView) header.getTag()).setText(text);
+        }
+    }
+
     private View mcpSwitchRow(String title, String subtitle, boolean on,
                               java.util.function.Consumer<Boolean> change) {
         LinearLayout row = Ui.row(this);
         row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 44));
         LinearLayout texts = Ui.col(this);
         TextView name = Ui.text(this, title, 14, Ui.TEXT, true);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(name);
         TextView sub = Ui.text(this, subtitle, 12, Ui.MUTED, false);
-        sub.setSingleLine(true);
+        sub.setMaxLines(2);
         sub.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3596,6 +4363,14 @@ public class AiActivity extends Activity {
             }
         });
         row.addView(sw);
+        // Whole row toggles (audit P2-77): only the switch used
+        // to be tappable. The switch consumes its own taps, so
+        // row taps flip it exactly once via its listener.
+        Ui.addRipple(row, 8);
+        row.setClickable(true);
+        Ui.pressable(row);
+        row.setContentDescription(title + "，点按切换开关");
+        row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
         return row;
     }
 
@@ -3632,17 +4407,31 @@ public class AiActivity extends Activity {
         // Never stack two provider sheets (overlay freeze).
         if (modelSheetDialog != null && modelSheetDialog.isShowing()) return;
         final int gen = ++modelSheetGen;
+        modelStarViews.clear();
         LinearLayout content = Ui.col(this);
         Dialog dialog = showBottomSheet("选择模型", content);
         modelSheetDialog = dialog;
-        dialog.setOnDismissListener(d -> {
+        // chain, not plain set: the sheet's overlay
+        // unregistration must survive this callback.
+        Ui.chainOnDismiss(dialog, () -> {
             if (modelSheetDialog == dialog) modelSheetDialog = null;
             modelSheetGen++;
         });
         EditText search = Ui.input(this, "搜索模型或供应商", "");
         search.setPaddingRelative(Ui.dp(this, 16), Ui.dp(this, 12),
                 Ui.dp(this, 14), Ui.dp(this, 10));
-        content.addView(search);
+        LinearLayout searchRow = Ui.row(this);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchRow.addView(search, Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView clearModelSearch = Ui.iconBtn(this,
+                R.drawable.ic_close, "清除模型搜索");
+        clearModelSearch.setLayoutParams(Ui.lp(
+                Ui.dp(this, 44), Ui.dp(this, 44)));
+        clearModelSearch.setVisibility(View.GONE);
+        clearModelSearch.setOnClickListener(v -> search.setText(""));
+        searchRow.addView(clearModelSearch);
+        content.addView(searchRow);
         LinearLayout capsuleHolder = Ui.col(this);
         content.addView(capsuleHolder);
         LinearLayout list = Ui.col(this);
@@ -3729,12 +4518,37 @@ public class AiActivity extends Activity {
             if (allEntries[0] == null) return;
             final String q = query == null ? "" : query;
             final String providerFilter = modelSheetProviderFilter;
+            // Snapshot on the UI thread: star toggles mutate the
+            // live set there while filtering runs on exec.
+            final java.util.Set<String> favSnapshot =
+                    new java.util.HashSet<>(favoritesRef[0]);
             exec.execute(() -> {
                 List<ModelEntry> out = new ArrayList<>();
+                // 收藏 membership is recomputed from the live
+                // favorites set on every filter: a model starred
+                // or unstarred in this sheet joins/leaves the
+                // 收藏 section at the next search/capsule switch
+                // instead of waiting for a reopen. Provider
+                // entries are the single source; the prebuilt
+                // favSection copies are skipped here.
+                java.util.Set<String> favs = favSnapshot;
+                if (providerFilter.isEmpty()) {
+                    for (ModelEntry entry : allEntries[0]) {
+                        if (entry.favSection) continue;
+                        if (!favs.contains(safe(entry.provider.id)
+                                + "\u0001" + entry.model)) continue;
+                        if (!q.isEmpty()
+                                && !entry.lowerModel.contains(q)
+                                && !entry.lowerProvider.contains(q)) {
+                            continue;
+                        }
+                        out.add(new ModelEntry(entry.provider,
+                                entry.model, true, true));
+                    }
+                }
                 for (ModelEntry entry : allEntries[0]) {
-                    if (entry.favSection
-                            && !providerFilter.isEmpty()) continue;
-                    if (!entry.favSection && !providerFilter.isEmpty()
+                    if (entry.favSection) continue;
+                    if (!providerFilter.isEmpty()
                             && !providerFilter.equals(
                                     safe(entry.provider.id))) continue;
                     if (!q.isEmpty() && !entry.lowerModel.contains(q)
@@ -3749,6 +4563,7 @@ public class AiActivity extends Activity {
                     rendered[0] = 0;
                     lastHeader[0] = null;
                     moreBtn[0] = null;
+                    modelStarViews.clear();
                     list.removeAllViews();
                     renderPage.run();
                 });
@@ -3761,6 +4576,8 @@ public class AiActivity extends Activity {
             @Override public void onTextChanged(
                     CharSequence s, int a, int b, int c) {}
             @Override public void afterTextChanged(Editable s) {
+                clearModelSearch.setVisibility(s.length() == 0
+                        ? View.GONE : View.VISIBLE);
                 if (pendingModelSearch != null) {
                     streamHandler.removeCallbacks(pendingModelSearch);
                 }
@@ -3951,8 +4768,14 @@ public class AiActivity extends Activity {
         head.setLayoutParams(hp);
         TextView name = Ui.text(this, safe(provider.name).isEmpty() ? "供应商" : provider.name,
                 13, Ui.MUTED, true);
-        name.setSingleLine(true);
+        // Landscape21: provider name single-line ellipsized
+        // beside the badge/去设置 with no full-text path.
+        name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setContentDescription(name.getText());
+        name.setMinHeight(Ui.dp(this, 44));
+        name.setGravity(Gravity.CENTER_VERTICAL);
+        Ui.bindLongPressFullText(this, name, "完整供应商名");
         head.addView(name, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         String reason = providerBlockReason(provider);
         boolean noModels = provider.models == null || provider.models.isEmpty();
@@ -3990,9 +4813,12 @@ public class AiActivity extends Activity {
         LinearLayout row = Ui.row(this);
         row.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         row.setMinimumHeight(Ui.dp(this, 40));
-        row.setBackground(Ui.flatTint(this,
-                current ? Ui.BLUE_SOFT : Color.TRANSPARENT));
-        Ui.addRipple(row, 12);
+        // Selected = soft tint, unselected = flat hairline:
+        // the two shapes are named now (audit P2-122), and the
+        // ripple matches the shape instead of always rounding.
+        row.setBackground(current ? Ui.softTint(this, Ui.BLUE_SOFT)
+                : Ui.flatHairline(this));
+        Ui.addRipple(row, current ? Ui.R_CARD : 0);
         row.setClickable(true);
         if (!selectable) row.setAlpha(0.5f);
         ImageView icon = new ImageView(this);
@@ -4057,16 +4883,30 @@ public class AiActivity extends Activity {
                 favorite ? "取消收藏" : "收藏模型");
         star.setColorFilter(favorite ? Ui.YELLOW : Ui.FAINT);
         star.setLayoutParams(Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
+        modelStarViews.computeIfAbsent(favoriteKey,
+                k -> new ArrayList<>()).add(star);
         star.setOnClickListener(v -> {
             // Toggle in place; rebuilding the whole sheet for one
             // star was a visible stutter on long model lists.
+            // Every rendered copy of this model (收藏 section +
+            // provider section) updates together, same source.
             store.toggleFavoriteModel(safe(provider.id), model);
             boolean nowFavorite = !favorites.contains(favoriteKey);
             if (nowFavorite) favorites.add(favoriteKey);
             else favorites.remove(favoriteKey);
-            star.setImageResource(nowFavorite ? R.drawable.ic_star_filled : R.drawable.ic_star);
-            star.setColorFilter(nowFavorite ? Ui.YELLOW : Ui.FAINT);
-            star.setContentDescription(nowFavorite ? "取消收藏" : "收藏模型");
+            java.util.List<ImageView> copies =
+                    modelStarViews.get(favoriteKey);
+            if (copies != null) {
+                for (ImageView copy : copies) {
+                    copy.setImageResource(nowFavorite
+                            ? R.drawable.ic_star_filled
+                            : R.drawable.ic_star);
+                    copy.setColorFilter(nowFavorite
+                            ? Ui.YELLOW : Ui.FAINT);
+                    copy.setContentDescription(nowFavorite
+                            ? "取消收藏" : "收藏模型");
+                }
+            }
         });
         row.addView(star);
         if (current) {
@@ -4106,26 +4946,6 @@ public class AiActivity extends Activity {
         return row;
     }
 
-    private View disabledModelRow(String label, String sub, Dialog dialog) {
-        LinearLayout row = Ui.row(this);
-        row.setPadding(Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
-        row.setBackground(Ui.ripple(this, 12));
-        row.setClickable(true);
-        row.setAlpha(0.55f);
-        LinearLayout texts = Ui.col(this);
-        texts.addView(Ui.text(this, label, 14, Ui.MUTED, false));
-        TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
-        LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        sp.topMargin = Ui.dp(this, 4);
-        texts.addView(subView, sp);
-        row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        row.setOnClickListener(v -> {
-            dismissSafely(dialog);
-            openAiSettings();
-        });
-        return row;
-    }
 
     /** 一键 AI 自检: switch to 自检助手 and send the fixed prompt. */
     private void startSelfCheck() {
@@ -4174,7 +4994,7 @@ public class AiActivity extends Activity {
         return fallback;
     }
 
-    private void showSelfCheckExport() {
+    private void showSelfCheckExport(View anchor) {
         if (!BuildConfig.DEV_TOOLS) return;
         String report = latestSelfCheckReport();
         if (report.isEmpty()) {
@@ -4195,7 +5015,9 @@ public class AiActivity extends Activity {
                 }));
         items.add(new Ui.MenuItem(R.drawable.ic_save, "保存为 Markdown 文件",
                 "保存到下载/PyNova 文件夹", () -> saveSelfCheckMarkdown(md)));
-        Ui.showMenu(this, null, "自检报告", items, false);
+        // Landscape21: null anchor dropped this second-level
+        // menu to a bottom sheet far from the dots button.
+        Ui.showMenu(this, anchor, "自检报告", items, false);
     }
 
     private void saveSelfCheckMarkdown(String md) {
@@ -4270,7 +5092,8 @@ public class AiActivity extends Activity {
         if (items.isEmpty()) {
             items.add(Ui.MenuItem.disabled(R.drawable.ic_sparkle, "还没有助手", "去 AI 设置里添加"));
         }
-        items.add(new Ui.MenuItem(R.drawable.ic_gear, "管理助手", this::openAiSettings));
+        items.add(new Ui.MenuItem(R.drawable.ic_gear, "管理助手",
+                () -> openAiSettings("assistants")));
         Ui.showMenu(this, anchor, "选择助手", items, false);
     }
 
@@ -4403,6 +5226,38 @@ public class AiActivity extends Activity {
     }
 
     /** Persist the streaming reply so far (throttled unless forced). */
+    private static boolean isBlankText(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > ' ') return false;
+        }
+        return true;
+    }
+
+    /** line.trim().equals("|") without copying the line
+     *  (296 hot-path: per line of every stream paint). */
+    private static boolean isTrimmedPipe(String s) {
+        int a = 0, b = s.length();
+        while (a < b && s.charAt(a) <= ' ') a++;
+        while (b > a && s.charAt(b - 1) <= ' ') b--;
+        return b - a == 1 && s.charAt(a) == '|';
+    }
+
+    /** line.trim().startsWith("```") without copying the
+     *  line; trailing trim cannot affect a prefix test. */
+    private static boolean trimmedStartsWithFence(String s) {
+        int a = 0;
+        while (a < s.length() && s.charAt(a) <= ' ') a++;
+        return s.startsWith("```", a);
+    }
+
+    /** text.trim().equals("null") without copying text. */
+    private static boolean isTrimmedNull(String s) {
+        int a = 0, b = s.length();
+        while (a < b && s.charAt(a) <= ' ') a++;
+        while (b > a && s.charAt(b - 1) <= ' ') b--;
+        return b - a == 4 && s.regionMatches(a, "null", 0, 4);
+    }
+
     private void savePartialStream(boolean force) {
         if (conv == null || !generationBusy) return;
         // The shared stream buffers belong to activeConvId only:
@@ -4421,7 +5276,11 @@ public class AiActivity extends Activity {
         synchronized (streamBuf) { text = streamBuf.toString(); }
         String reasoning;
         synchronized (reasoningBuf) { reasoning = reasoningBuf.toString(); }
-        if (text.trim().isEmpty() && reasoning.trim().isEmpty()
+        // Blank test scanned in place (289 hot-path):
+        // trim() copied the whole streamed reply (and
+        // reasoning) on every partial save just to test
+        // emptiness. String.trim() strips chars <= ' '.
+        if (isBlankText(text) && isBlankText(reasoning)
                 && pendingToolCards.isEmpty()) return;
         try {
             JSONObject lastMsg = conv.messages.length() == 0 ? null
@@ -4504,11 +5363,47 @@ public class AiActivity extends Activity {
         return new File(getFilesDir(), "ai_draft_attachments");
     }
 
+    /** Manual "[0-9a-f]{64}.txt" test (291 hot-path):
+     *  String.matches() compiled a fresh Pattern on every
+     *  call, and the orphan sweep runs this per stored draft
+     *  file on every draft persist. Exact same acceptance. */
+    private static boolean isDraftHashName(String name) {
+        if (name == null || name.length() != 68
+                || !name.endsWith(".txt")) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = name.charAt(i);
+            if (!((c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    /** Hash name plus optional ".tmp-<something>" suffix, the
+     *  in-flight write form the orphan sweep also reclaims.
+     *  ".+" in the old regex required at least one char and
+     *  no line terminators; keep both conditions. */
+    private static boolean isDraftHashOrTmpName(String name) {
+        if (isDraftHashName(name)) return true;
+        if (name == null || name.length() <= 73
+                || !name.startsWith(".txt.tmp-", 64)) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = name.charAt(i);
+            if (!((c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f'))) return false;
+        }
+        for (int i = 73; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\u0085'
+                    || c == '\u2028' || c == '\u2029') return false;
+        }
+        return true;
+    }
+
     private String externalizeDraftBody(String body,
                                         java.util.Set<String> referenced) {
         if (body != null && body.startsWith("@draftfile:")) {
             String name = body.substring(11);
-            if (name.matches("[0-9a-f]{64}\\.txt")
+            if (isDraftHashName(name)
                     && new File(draftAttachmentDir(), name).isFile()) {
                 referenced.add(name);
                 return body;
@@ -4516,7 +5411,7 @@ public class AiActivity extends Activity {
             // A user literally typing that prefix is draft text,
             // not a reference: escape it so load can tell it apart
             // from a real ref whose file was deleted.
-            if (name.matches("[0-9a-f]{64}\\.txt")) {
+            if (isDraftHashName(name)) {
                 return "@drafttext:" + body;
             }
         }
@@ -4534,17 +5429,25 @@ public class AiActivity extends Activity {
             draftBodyFiles.remove(body);
         }
         try {
+            // Encode once (291 hot-path): the old body encoded
+            // the whole (>8k, possibly MB) draft twice -- once
+            // for the digest, once just for its byte length --
+            // and String.format'ed every digest byte.
+            byte[] bodyBytes = body.getBytes(
+                    java.nio.charset.StandardCharsets.UTF_8);
             byte[] digest = java.security.MessageDigest
-                    .getInstance("SHA-256").digest(body.getBytes(
-                            java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder();
-            for (byte b : digest) hex.append(String.format("%02x", b));
-            String name = hex + ".txt";
+                    .getInstance("SHA-256").digest(bodyBytes);
+            char[] hexChars = new char[64];
+            for (int i = 0; i < digest.length; i++) {
+                int v = digest[i] & 0xff;
+                hexChars[i * 2] = Character.forDigit(v >> 4, 16);
+                hexChars[i * 2 + 1] = Character.forDigit(v & 15, 16);
+            }
+            String name = new String(hexChars) + ".txt";
             File dir = draftAttachmentDir();
             if (!dir.exists()) dir.mkdirs();
             File f = new File(dir, name);
-            if (!f.isFile() || f.length() != body.getBytes(
-                    java.nio.charset.StandardCharsets.UTF_8).length) {
+            if (!f.isFile() || f.length() != bodyBytes.length) {
                 Io.write(f, body);
             } else {
                 // Grace period counts from last reference, not
@@ -4574,7 +5477,7 @@ public class AiActivity extends Activity {
             String v = d.optString(k, "");
             if (v.startsWith("@draftfile:")) {
                 String n = v.substring(11);
-                if (n.matches("[0-9a-f]{64}\\.txt")) referenced.add(n);
+                if (isDraftHashName(n)) referenced.add(n);
             }
         }
         JSONArray atts = d.optJSONArray("attachments");
@@ -4585,7 +5488,7 @@ public class AiActivity extends Activity {
             String v = a.optString(2, "");
             if (v.startsWith("@draftfile:")) {
                 String n = v.substring(11);
-                if (n.matches("[0-9a-f]{64}\\.txt")) referenced.add(n);
+                if (isDraftHashName(n)) referenced.add(n);
             }
         }
     }
@@ -4598,7 +5501,7 @@ public class AiActivity extends Activity {
         if (v.startsWith("@drafttext:")) return v.substring(11);
         if (!v.startsWith("@draftfile:")) return v;
         String name = v.substring(11);
-        if (!name.matches("[0-9a-f]{64}\\.txt")) return v;
+        if (!isDraftHashName(name)) return v;
         try {
             File bf = new File(draftAttachmentDir(), name);
             if (!bf.isFile()) return "";
@@ -4657,7 +5560,7 @@ public class AiActivity extends Activity {
                             String name = body.substring(11);
                             // Draft JSON is data, not a path oracle:
                             // only our own hash-named files, capped.
-                            if (!name.matches("[0-9a-f]{64}\\.txt")) continue;
+                            if (!isDraftHashName(name)) continue;
                             // Lazy: keep the reference, stat only.
                             // Bodies materialize in
                             // restoreComposerDraft for the opened
@@ -4744,8 +5647,7 @@ public class AiActivity extends Activity {
                     for (File f : stored) {
                         total += f.length();
                         if (!referenced.contains(f.getName())
-                                && f.getName().matches(
-                                        "[0-9a-f]{64}\\.txt(\\.tmp-.+)?")) {
+                                && isDraftHashOrTmpName(f.getName())) {
                             orphans.add(f);
                         }
                     }
@@ -4775,7 +5677,7 @@ public class AiActivity extends Activity {
                                  java.util.Set<String> referenced) {
         if (v != null && v.startsWith("@draftfile:")) {
             String n = v.substring(11);
-            if (n.matches("[0-9a-f]{64}\\.txt")) referenced.add(n);
+            if (isDraftHashName(n)) referenced.add(n);
         }
     }
 
@@ -4911,8 +5813,7 @@ public class AiActivity extends Activity {
                     // to delete, and a just-written body may be
                     // referenced by a snapshot still in flight.
                     if (!referenced.contains(f.getName())
-                            && f.getName().matches(
-                                    "[0-9a-f]{64}\\.txt(\\.tmp-.+)?")
+                            && isDraftHashOrTmpName(f.getName())
                             && f.lastModified() < grace) {
                         f.delete();
                     }
@@ -4924,6 +5825,7 @@ public class AiActivity extends Activity {
 
     private void dropComposerDraft(String id) {
         if (id == null) return;
+        if (id.equals(lastDraftSaveConvId)) lastDraftSaveConvId = null;
         textDrafts.remove(id);
         quoteDrafts.remove(id);
         attachmentDrafts.remove(id);
@@ -4933,10 +5835,36 @@ public class AiActivity extends Activity {
 
     private void saveComposerDraft() {
         if (conv == null || conv.id == null) return;
+        String draft = input == null ? "" : input.getText().toString();
+        String quote = pendingQuote == null ? "" : pendingQuote;
+        // Identical to the last persisted draft: maps,
+        // overflow copy and the IO rewrite would all
+        // reproduce the same bytes. (A failed background
+        // write is not retried until the draft changes --
+        // same trade-off as the generation guard dropping
+        // stale snapshots.)
+        if (conv.id.equals(lastDraftSaveConvId)
+                && draft.equals(lastDraftSaveText)
+                && quote.equals(lastDraftSaveQuote)
+                && lastDraftSaveAtts != null
+                && lastDraftSaveAtts.size() == pendingAttachments.size()) {
+            boolean sameAtts = true;
+            for (int i = 0; i < pendingAttachments.size(); i++) {
+                if (lastDraftSaveAtts.get(i)
+                        != pendingAttachments.get(i)) {
+                    sameAtts = false;
+                    break;
+                }
+            }
+            if (sameAtts) return;
+        }
+        lastDraftSaveConvId = conv.id;
+        lastDraftSaveText = draft;
+        lastDraftSaveQuote = quote;
+        lastDraftSaveAtts = new ArrayList<>(pendingAttachments);
         if (pendingAttachments.isEmpty()) attachmentDrafts.remove(conv.id);
         else attachmentDrafts.put(conv.id,
                 new ArrayList<>(pendingAttachments));
-        String draft = input == null ? "" : input.getText().toString();
         if (draft.isEmpty()) textDrafts.remove(conv.id);
         else textDrafts.put(conv.id, draft);
         if (pendingQuote == null || pendingQuote.isEmpty()) {
@@ -4959,7 +5887,7 @@ public class AiActivity extends Activity {
         if (a == null || a.length < 3 || a[2] == null
                 || !a[2].startsWith("@draftfile:")) return a;
         String name = a[2].substring(11);
-        if (!name.matches("[0-9a-f]{64}\\.txt")) return a;
+        if (!isDraftHashName(name)) return a;
         try {
             File bf = new File(draftAttachmentDir(), name);
             if (!bf.isFile() || bf.length() > 24L * 1024 * 1024) return a;
@@ -5048,7 +5976,9 @@ public class AiActivity extends Activity {
             Ui.toast(this, "主对话名字固定，不能改名");
             return;
         }
-        Ui.showInputDialog(this, "重命名会话", "会话标题", safe(target.title), "保存", value -> {
+        Ui.showInputDialog(this, "重命名会话", "会话标题", safe(target.title), "保存",
+                value -> value == null || value.trim().isEmpty()
+                        ? "会话标题不能为空" : null, value -> {
             String title = value == null ? "" : value.trim();
             if (title.isEmpty()) return;
             target.title = title;
@@ -5379,23 +6309,18 @@ public class AiActivity extends Activity {
             if (usageText != null) {
                 usageText.setText("发送 " + sent.length() + "/" + totalMsgs
                         + " 条（" + keepLabel + "）"
-                        + "\n点这里设置压缩保留条数");
+                        + "\n在 + 面板「压缩历史」里改保留条数");
             }
         } catch (Exception e) {
             if (usageText != null) {
-                usageText.setText("点这里设置压缩保留条数");
+                usageText.setText("在 + 面板「压缩历史」里改保留条数");
             }
         }
     }
 
-    /** Context compression setting: keep only the most recent N
-     *  messages when sending (full history stays on device). */
-    private void showContextKeepMenu(View anchor) {
-        showCompressDialog();
-    }
-
     private void refreshDrawerList() {
         if (drawerList == null) return;
+        drawerSnapshot = null;
         if (!store.conversationsReady()) {
             drawerList.removeAllViews();
             TextView loading = Ui.text(this, "加载历史对话…", 13, Ui.MUTED, false);
@@ -5423,11 +6348,7 @@ public class AiActivity extends Activity {
         List<AiStore.Conversation> filtered = new ArrayList<>();
         for (AiStore.Conversation c : all) {
             if (main != null && main.id != null && main.id.equals(c.id)) continue;
-            if (query.isEmpty()
-                    || safe(c.title).toLowerCase(Locale.ROOT).contains(query)
-                    || safe(c.model).toLowerCase(Locale.ROOT).contains(query)) {
-                filtered.add(c);
-            }
+            if (drawerMatches(c, query)) filtered.add(c);
         }
         boolean mainMatches = main != null && (query.isEmpty()
                 || "主对话".contains(query)
@@ -5460,11 +6381,22 @@ public class AiActivity extends Activity {
         // drawer click lag with long history. Render the first
         // page, expand on demand.
         int rendered = 0;
+        // Bucket in one pass: the old loop rescanned the whole
+        // filtered history once per group (4x) and recomputed
+        // groupOf for every conversation on every drawer open /
+        // search keystroke. Bucket order = filtered order, so
+        // labels, rows and the render cap are unchanged.
+        @SuppressWarnings("unchecked")
+        List<AiStore.Conversation>[] buckets =
+                new List[groups.length];
         for (int g = 0; g < groups.length; g++) {
-            List<AiStore.Conversation> inGroup = new ArrayList<>();
-            for (AiStore.Conversation c : filtered) {
-                if (groupOf(c.updatedAt) == g) inGroup.add(c);
-            }
+            buckets[g] = new ArrayList<>();
+        }
+        for (AiStore.Conversation c : filtered) {
+            buckets[groupOf(c.updatedAt)].add(c);
+        }
+        for (int g = 0; g < groups.length; g++) {
+            List<AiStore.Conversation> inGroup = buckets[g];
             if (inGroup.isEmpty() || rendered >= drawerRenderLimit) {
                 continue;
             }
@@ -5481,30 +6413,140 @@ public class AiActivity extends Activity {
                 rendered++;
             }
         }
+        drawerSnapshot = filtered;
+        drawerSnapshotRendered = rendered;
+        drawerSnapshotQuery = query;
+        drawerSnapshotConvId = conv == null ? null : conv.id;
+        drawerSnapshotMainMatches = mainMatches;
         if (filtered.size() > rendered) {
-            TextView more = Ui.text(this, "显示更多（已显示 "
-                    + rendered + " / " + filtered.size() + "）",
-                    13, Ui.BLUE_DARK, true);
-            more.setGravity(Gravity.CENTER);
-            more.setMinHeight(Ui.dp(this, 44));
-            more.setBackground(Ui.flatBg(this));
-            Ui.addRipple(more, 0);
-            more.setClickable(true);
-            more.setOnClickListener(v -> {
-                drawerRenderLimit += 60;
-                refreshDrawerList();
-            });
-            drawerList.addView(more);
+            drawerList.addView(makeDrawerMoreRow(rendered,
+                    filtered.size()));
         }
     }
 
+    private TextView makeDrawerMoreRow(int rendered, int total) {
+        TextView more = Ui.text(this, "显示更多（已显示 "
+                + rendered + " / " + total + "）",
+                13, Ui.BLUE_DARK, true);
+        more.setGravity(Gravity.CENTER);
+        more.setMinHeight(Ui.dp(this, 44));
+        more.setBackground(Ui.flatBg(this));
+        Ui.addRipple(more, 0);
+        more.setClickable(true);
+        more.setTag("drawerMore");
+        more.setOnClickListener(v -> appendDrawerMore());
+        return more;
+    }
+
+    /** Append the next drawer page in place. The full render
+     *  walks groups in updatedAt order, so its rendered rows
+     *  are exactly the first N of the filtered list and the
+     *  next page continues from there, adding a group label
+     *  only when the group changes. Any drift since the full
+     *  render (search text, current conversation, renamed /
+     *  deleted / reordered rows, more-row not last) falls
+     *  back to the old full rebuild with a grown limit. */
+    private void appendDrawerMore() {
+        drawerRenderLimit += 60;
+        String query = searchInput == null ? ""
+                : searchInput.getText().toString().trim()
+                        .toLowerCase(Locale.ROOT);
+        int childCount = drawerList == null ? 0
+                : drawerList.getChildCount();
+        boolean ok = drawerSnapshot != null && childCount > 0
+                && "drawerMore".equals(
+                        drawerList.getChildAt(childCount - 1).getTag())
+                && query.equals(drawerSnapshotQuery)
+                && java.util.Objects.equals(
+                        conv == null ? null : conv.id,
+                        drawerSnapshotConvId)
+                && drawerSnapshotRendered < drawerSnapshot.size();
+        if (ok) {
+            // Recompute the filtered list and require it to be
+            // row-for-row identical to the snapshot; titles /
+            // models / timestamps feed the row text and group.
+            AiStore.Conversation main = ensureMainConversation();
+            List<AiStore.Conversation> now = new ArrayList<>();
+            for (AiStore.Conversation c : sortedConversations()) {
+                if (main != null && main.id != null
+                        && main.id.equals(c.id)) continue;
+                if (drawerMatches(c, query)) now.add(c);
+            }
+            if (now.size() != drawerSnapshot.size()) {
+                ok = false;
+            } else {
+                for (int i = 0; i < now.size(); i++) {
+                    AiStore.Conversation a = now.get(i);
+                    AiStore.Conversation b = drawerSnapshot.get(i);
+                    if (!java.util.Objects.equals(a.id, b.id)
+                            || a.updatedAt != b.updatedAt
+                            || !safe(a.title).equals(safe(b.title))
+                            || !safe(a.model).equals(safe(b.model))) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            refreshDrawerList();
+            return;
+        }
+        drawerList.removeViewAt(childCount - 1);
+        String[] groups = {"今天", "昨天", "最近 30 天", "更早"};
+        int rendered = drawerSnapshotRendered;
+        int prevGroup = rendered > 0
+                ? groupOf(drawerSnapshot.get(rendered - 1).updatedAt)
+                : -1;
+        int end = Math.min(drawerSnapshot.size(), rendered + 60);
+        for (int i = rendered; i < end; i++) {
+            AiStore.Conversation c = drawerSnapshot.get(i);
+            int g = groupOf(c.updatedAt);
+            if (g != prevGroup) {
+                TextView label = Ui.text(this, groups[g], 12,
+                        Ui.MUTED, true);
+                LinearLayout.LayoutParams lp = Ui.lp(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.topMargin = Ui.dp(this,
+                        g == 0 && !drawerSnapshotMainMatches
+                                ? 8 : 16);
+                lp.bottomMargin = Ui.dp(this, 8);
+                lp.setMarginStart(Ui.dp(this, 4));
+                drawerList.addView(label, lp);
+                prevGroup = g;
+            }
+            drawerList.addView(drawerItem(c));
+        }
+        drawerSnapshotRendered = end;
+        if (drawerSnapshot.size() > end) {
+            drawerList.addView(makeDrawerMoreRow(end,
+                    drawerSnapshot.size()));
+        }
+    }
+
+    private long cachedTodayStart = -1;
+    private long cachedTodayAt = 0;
+
     private int groupOf(long time) {
+        long nowMs = System.currentTimeMillis();
+        if (cachedTodayStart > 0 && nowMs - cachedTodayAt < 3600_000L
+                && nowMs >= cachedTodayStart
+                && nowMs < cachedTodayStart + 24L * 3600_000L) {
+            long day = 24L * 60 * 60 * 1000;
+            if (time >= cachedTodayStart) return 0;
+            if (time >= cachedTodayStart - day) return 1;
+            if (time >= cachedTodayStart - 30 * day) return 2;
+            return 3;
+        }
         Calendar cal = Calendar.getInstance();
         cal.set(Calendar.HOUR_OF_DAY, 0);
         cal.set(Calendar.MINUTE, 0);
         cal.set(Calendar.SECOND, 0);
         cal.set(Calendar.MILLISECOND, 0);
         long todayStart = cal.getTimeInMillis();
+        cachedTodayStart = todayStart;
+        cachedTodayAt = nowMs;
         long day = 24L * 60 * 60 * 1000;
         if (time >= todayStart) return 0;
         if (time >= todayStart - day) return 1;
@@ -5515,11 +6557,18 @@ public class AiActivity extends Activity {
     private View drawerItem(AiStore.Conversation c) {
         boolean current = conv != null && c.id != null && c.id.equals(conv.id);
         LinearLayout row = Ui.row(this);
-        row.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        row.setMinimumHeight(Ui.dp(this, 40));
-        row.setBackground(Ui.flatTint(this,
-                current ? Ui.BLUE_SOFT : Color.TRANSPARENT));
-        Ui.addRipple(row, 12);
+        row.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
+        row.setMinimumHeight(Ui.dp(this, 44));
+        // Audit P2-75: same flat hairline row for every session;
+        // current = left marker + bold title, not a blue card.
+        row.setBackground(Ui.flatBg(this));
+        Ui.addRipple(row, 0);
+        View marker = new View(this);
+        marker.setBackgroundColor(current ? Ui.BLUE : Color.TRANSPARENT);
+        LinearLayout.LayoutParams mp = Ui.lp(Ui.dp(this, 3),
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        mp.setMarginEnd(Ui.dp(this, 7));
+        row.addView(marker, mp);
         row.setClickable(true);
         LinearLayout texts = Ui.col(this);
         boolean isMain = isMainConversation(c);
@@ -5528,7 +6577,7 @@ public class AiActivity extends Activity {
                 isMain ? "主对话"
                         : (safe(c.title).isEmpty() ? "新对话" : c.title), 15,
                 Ui.TEXT, current || isMain);
-        title.setSingleLine(true);
+        title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
         titleRow.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (isMain) {
@@ -5545,9 +6594,12 @@ public class AiActivity extends Activity {
         texts.addView(titleRow);
         String sub = isMain && (c.messages == null || c.messages.length() == 0)
                 ? "暂无消息" : formatTime(c.updatedAt);
-        if (c.model != null && !c.model.trim().isEmpty()) sub += " · " + c.model.trim();
+        // Trim once (296 hot-path): every drawer row trimmed
+        // the model name twice per drawer rebuild.
+        String modelTrim = c.model == null ? "" : c.model.trim();
+        if (!modelTrim.isEmpty()) sub += " · " + modelTrim;
         TextView subView = Ui.text(this, sub, 12, Ui.MUTED, false);
-        subView.setSingleLine(true);
+        subView.setMaxLines(2);
         subView.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -5599,33 +6651,187 @@ public class AiActivity extends Activity {
      */
     /** Initial render window: the compression keep-count also
      *  bounds rendering (Yue); unlimited keep still renders only
-     *  the latest 30 so long histories open without jank. Older
+     *  the latest 14 so long histories open without jank. Older
      *  messages load via 加载更早 / scroll-to-top. Context sent
      *  to the model is unaffected by the render window. */
     private int initialRenderWindow() {
         int keep = store == null ? 0 : store.contextKeepRecent();
-        return keep > 0 ? Math.min(30, Math.max(10, keep)) : 20; // MewHub-style windowed render: only latest slice mounted
+        // Measured on 26388: opening a 40-round chat built 576
+        // views synchronously in onCreate and starved the entry
+        // transition (max frame 146-210ms). 14 messages (~7
+        // rounds) still fills several screens; 加载更早 grows it.
+        return keep > 0 ? Math.min(20, Math.max(10, keep)) : 14;
     }
 
     private void loadEarlierMessages() {
         if (loadingEarlier || busy || generationBusy
                 || renderedStart <= 0 || scroll == null
                 || messagesView == null) return;
+        // At the cap, growing the window cannot show anything
+        // new: either the count cap is hit, or the char budget
+        // is capped and already the binding limit (rendered
+        // start sits after the count-window start). Say so
+        // instead of paying a full rebuild for no change.
+        int total = conv == null || conv.messages == null
+                ? 0 : conv.messages.length();
+        long budget = Math.min(MAX_RENDER_BUDGET, 48_000L
+                + Math.max(0, renderWindow - initialRenderWindow())
+                * 12_000L);
+        boolean budgetBound = renderedStart
+                > Math.max(0, total - renderWindow);
+        if (renderWindow >= MAX_RENDER_WINDOW
+                || (budget >= MAX_RENDER_BUDGET && budgetBound)) {
+            // Scroll listener re-enters per frame near the top:
+            // one notice per 3s, not one per scroll event.
+            long now = System.currentTimeMillis();
+            if (now - lastEarlierNoticeAt >= 3000) {
+                lastEarlierNoticeAt = now;
+                Ui.notice(this, "为保持流畅，最多同时显示最近 "
+                        + MAX_RENDER_WINDOW
+                        + " 条；更早的消息仍在对话里，没有删除");
+            }
+            return;
+        }
         loadingEarlier = true;
         int beforeHeight = messagesView.getHeight();
         int beforeScroll = scroll.getScrollY();
-        renderWindow += 10; // small batches, scroll anchored
+        int oldStart = renderedStart;
+        int newWindow = Math.min(MAX_RENDER_WINDOW,
+                renderWindow + 10); // small batches, scroll anchored
+        // Work out where a full render with the grown window
+        // would start (same count window + char budget walk
+        // as renderMessagesInternal), so the incremental
+        // segment below shows exactly what the full render
+        // would have shown.
+        int countStart = Math.max(0, total - newWindow);
+        long newBudget = Math.min(MAX_RENDER_BUDGET, 48_000L
+                + Math.max(0, newWindow - initialRenderWindow())
+                * 12_000L);
+        long used = 0;
+        int start = total;
+        while (start > countStart) {
+            JSONObject m = conv.messages.optJSONObject(start - 1);
+            long chars = AiStore.estimateMessageChars(m, 12_000L);
+            if (total - start >= 4 && used + chars > newBudget) break;
+            used += chars;
+            start--;
+        }
+        int newStart = Math.max(countStart, start);
+        renderWindow = newWindow;
+        if (newStart >= oldStart) {
+            // Budget still binds (huge messages): the grown
+            // window shows nothing new yet. Keep the larger
+            // window for the next tap instead of paying a
+            // full rebuild that changes no view.
+            renderedWindow = renderWindow;
+            loadingEarlier = false;
+            long now = System.currentTimeMillis();
+            if (now - lastEarlierNoticeAt >= 3000) {
+                lastEarlierNoticeAt = now;
+                Ui.notice(this, "更早的消息单条很长，再点一次继续加载");
+            }
+            return;
+        }
         // renderMessages() normally ends with scrollToBottom();
         // during lazy-load that posted fullScroll raced the
         // position restore below and bounced the user back to
         // the bottom (Yue video). Suppress it for this render.
         preserveScrollOnce = true;
-        renderMessages();
+        if (!renderEarlierIncremental(newStart, oldStart,
+                newBudget, countStart)) {
+            renderMessages();
+        }
         scroll.post(() -> {
             scroll.scrollTo(0, Math.max(0, beforeScroll
                     + messagesView.getHeight() - beforeHeight));
             loadingEarlier = false;
         });
+    }
+
+    /** Top-level message view add honoring the load-earlier
+     *  insert cursor; appends in every other render mode. */
+    private void addMessageView(View v) {
+        if (renderInsertAt >= 0) {
+            messagesView.addView(v, renderInsertAt++);
+        } else {
+            messagesView.addView(v);
+        }
+    }
+
+    /** Load-earlier incremental render (279, perf audit
+     *  P0-1 step 2): build only the newly revealed segment
+     *  [newStart, boundary) and insert it below the header,
+     *  instead of rebuilding the whole window. The segment
+     *  runs to the first real user message at/after the old
+     *  window start, and the old partial-turn views between
+     *  the header and that user bubble are replaced, so a
+     *  turn split by the old window start is re-merged into
+     *  one reply group (one header/action row, turn-global
+     *  tool folding) exactly as a full render would. Any
+     *  doubt about the existing views matching this
+     *  conversation returns false and the caller falls back
+     *  to the full render. */
+    private boolean renderEarlierIncremental(int newStart,
+            int oldStart, long newBudget, int countStart) {
+        if (conv == null || conv.messages == null
+                || messagesView == null || conv.id == null
+                || !conv.id.equals(renderedConvId)
+                || conv.messages.length() != renderedMsgCount
+                || messagesView.getChildCount() == 0) {
+            return false;
+        }
+        View header = messagesView.getChildAt(0);
+        if (!(header instanceof TextView)) return false;
+        int boundaryEnd = -1;
+        for (int i = oldStart; i < conv.messages.length(); i++) {
+            JSONObject msg = conv.messages.optJSONObject(i);
+            if (msg != null && "user".equals(msg.optString("role", ""))
+                    && !msg.optBoolean("_auto_continue", false)
+                    && !msg.optBoolean(
+                            AiClient.TOOL_IMAGE_MARKER, false)
+                    && !contentText(msg).startsWith(
+                            "（网络中断，上一条回复被截断）")) {
+                boundaryEnd = i;
+                break;
+            }
+        }
+        // No later user bubble: the last turn runs to the end
+        // of the window, replacing it gains nothing.
+        if (boundaryEnd < 0) return false;
+        String tag = "userMsg:" + boundaryEnd;
+        int removeEnd = -1;
+        for (int i = 1; i < messagesView.getChildCount(); i++) {
+            if (tag.equals(messagesView.getChildAt(i).getTag())) {
+                removeEnd = i;
+                break;
+            }
+        }
+        if (removeEnd <= 0) return false;
+        for (int i = removeEnd - 1; i >= 1; i--) {
+            messagesView.removeViewAt(i);
+        }
+        if (newStart == 0) {
+            messagesView.removeViewAt(0);
+            renderInsertAt = 0;
+        } else {
+            boolean atCap = renderWindow >= MAX_RENDER_WINDOW
+                    || (newBudget >= MAX_RENDER_BUDGET
+                    && newStart > countStart);
+            ((TextView) header).setText(atCap
+                    ? "已达同时显示上限（更早 " + newStart
+                    + " 条仍在对话里）"
+                    : "加载更早的消息（还有 " + newStart + " 条）");
+            renderInsertAt = 1;
+        }
+        renderEndExclusive = boundaryEnd;
+        try {
+            renderMessagesInternal(newStart, -2);
+        } finally {
+            renderInsertAt = -1;
+            renderEndExclusive = -1;
+        }
+        renderedStart = newStart;
+        return true;
     }
 
     private void renderMessagesIfUnchanged() {
@@ -5666,19 +6872,97 @@ public class AiActivity extends Activity {
     }
 
     private void renderMessages() {
+        renderMessagesInternal(-1, 0);
+    }
+
+    /** Terminal render after a generation ends (268, perf
+     *  audit P0-1 step 1): the views up to and including the
+     *  last user bubble are already correct, so only the
+     *  streaming card and anything after that bubble are
+     *  dropped and the new tail (assistant/tool/note
+     *  messages after it) is built with the exact same loop
+     *  as a full render. Long chats no longer rebuild the
+     *  whole 60-message window on every reply. Any doubt
+     *  about the existing views matching this conversation
+     *  falls back to the full render. */
+    private void renderTerminalIncremental() {
+        if (conv == null || conv.messages == null
+                || messagesView == null || streamCard == null
+                || streamCard.getParent() != messagesView
+                || conv.id == null
+                || !conv.id.equals(renderedConvId)) {
+            renderMessages();
+            return;
+        }
+        int lastUser = lastRealUserIndexBefore(conv.messages,
+                conv.messages.length());
+        int tail = conv.messages.length() - (lastUser + 1);
+        if (lastUser < 0 || tail <= 0
+                || tail > MAX_RENDER_WINDOW) {
+            renderMessages();
+            return;
+        }
+        String tag = "userMsg:" + lastUser;
+        int keep = -1;
+        for (int i = 0; i < messagesView.getChildCount(); i++) {
+            Object childTag = messagesView.getChildAt(i).getTag();
+            if (tag.equals(childTag)) {
+                keep = i + 1;
+            } else if (childTag instanceof String
+                    && ((String) childTag).startsWith("userMsg:")) {
+                // A later user bubble than the data says means
+                // indices shifted under the views: full render.
+                try {
+                    if (Integer.parseInt(((String) childTag)
+                            .substring("userMsg:".length()))
+                            > lastUser) {
+                        keep = -1;
+                        break;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (keep <= 0
+                || messagesView.indexOfChild(streamCard) < keep) {
+            renderMessages();
+            return;
+        }
+        renderMessagesInternal(lastUser + 1, keep);
+    }
+
+    /** tailFrom >= 0, keepChildren >= 0: incremental tail
+     *  render keeping the first keepChildren top-level views
+     *  (see above). tailFrom >= 0, keepChildren == -2:
+     *  load-earlier segment render, caller already removed
+     *  the old partial turn and set the insert cursor.
+     *  tailFrom < 0: full window render. */
+    private void renderMessagesInternal(int tailFrom,
+                                        int keepChildren) {
+        boolean tailRender = tailFrom >= 0 && keepChildren >= 0;
+        boolean earlierRender = tailFrom >= 0 && keepChildren == -2;
         stopStreamBlink();
-        messagesView.removeAllViews();
-        streamCard = null;
-        streamBody = null;
-        streamSeg = null;
-        streamSpeed = null;
-        streamBlocks.clear();
-        thinkCard = null;
-        lastThinkShown = "";
-        thinkShownHolder = new String[]{""};
-        thinkOpenHolder = new boolean[]{false};
-        thinkTitle = null;
-        thinkBody = null;
+        if (tailRender) {
+            while (messagesView.getChildCount() > keepChildren) {
+                messagesView.removeViewAt(
+                        messagesView.getChildCount() - 1);
+            }
+        } else if (!earlierRender) {
+            messagesView.removeAllViews();
+        }
+        if (!earlierRender) {
+            streamCard = null;
+            streamBody = null;
+            streamSeg = null;
+            streamSpeed = null;
+            streamBlocks.clear();
+            thinkCard = null;
+            lastThinkShown = "";
+            thinkShownHolder = new String[]{""};
+            thinkOpenHolder = new boolean[]{false};
+            thinkTitle = null;
+            thinkBody = null;
+        }
         JSONArray messages = conv == null ? new JSONArray() : conv.messages;
         // Char-budget window, not just a count window: 60 messages
         // can still be tens of MB of tool output / base64, and
@@ -5687,21 +6971,29 @@ public class AiActivity extends Activity {
         // Sizing is capped length estimates (no serialization, no
         // scanning image payloads); at least the newest few always
         // render, each huge one as a truncated preview below.
-        // First paint builds at most ~72k chars of views: 240k
+        // First paint builds at most ~48k chars of views: 240k
         // chars of Markdown/tool cards on the main thread was the
         // click/entry jank with long context. 加载更早 grows the
         // budget by 120k chars per tap (renderWindow += 60).
         if (renderWindow <= 0) renderWindow = initialRenderWindow();
-        int renderStart = Math.max(0, messages.length() - renderWindow);
+        if (renderWindow > MAX_RENDER_WINDOW) {
+            renderWindow = MAX_RENDER_WINDOW;
+        }
+        int countStart = Math.max(0, messages.length() - renderWindow);
+        int renderStart = (tailRender || earlierRender)
+                ? tailFrom : countStart;
+        long renderBudget = 0;
         // Char budget on top of the count window (the comment
         // above promised it; only the count existed): walk from
         // the newest message accumulating capped estimates and
         // start later when the budget is spent. At least the
         // newest 4 always render. 加载更早 (+10 window) grows
         // the budget by ~120k per tap.
-        {
-            long budget = 72_000L + Math.max(0,
-                    renderWindow - initialRenderWindow()) * 12_000L;
+        if (!tailRender && !earlierRender) {
+            long budget = Math.min(MAX_RENDER_BUDGET, 48_000L
+                    + Math.max(0,
+                    renderWindow - initialRenderWindow()) * 12_000L);
+            renderBudget = budget;
             long used = 0;
             int start = messages.length();
             while (start > renderStart) {
@@ -5714,10 +7006,19 @@ public class AiActivity extends Activity {
             }
             renderStart = Math.max(renderStart, start);
         }
-        renderedStart = renderStart;
-        if (renderStart > 0) {
-            TextView earlier = Ui.text(this,
-                    "加载更早的消息（还有 " + renderStart + " 条）",
+        // Tail render keeps the existing window start (and
+        // its 加载更早 header): the hidden count is unchanged.
+        if (!tailRender && !earlierRender) {
+            renderedStart = renderStart;
+        }
+        if (!tailRender && !earlierRender && renderStart > 0) {
+            boolean atCap = renderWindow >= MAX_RENDER_WINDOW
+                    || (renderBudget >= MAX_RENDER_BUDGET
+                    && renderStart > countStart);
+            TextView earlier = Ui.text(this, atCap
+                    ? "已达同时显示上限（更早 " + renderStart
+                    + " 条仍在对话里）"
+                    : "加载更早的消息（还有 " + renderStart + " 条）",
                     13, Ui.BLUE_DARK, true);
             earlier.setGravity(Gravity.CENTER);
             earlier.setMinHeight(Ui.dp(this, 44));
@@ -5751,7 +7052,8 @@ public class AiActivity extends Activity {
         }
         prefixCacheConvId = convId;
         prefixCacheLastId = lastId;
-        boolean hasVisible = false;
+        // The kept user bubble already counts as visible.
+        boolean hasVisible = tailRender || earlierRender;
         Map<String, ToolCard> cardsById = new HashMap<>();
         // One AI reply = one row: consecutive assistant/tool messages
         // (thinking, tool calls, body) merge under a single avatar +
@@ -5774,7 +7076,10 @@ public class AiActivity extends Activity {
                 lastRealUserIndexBefore(messages, renderStart);
         renderTableTurnOcc = 0;
         renderTableMsgIndex = -1;
-        for (int i = renderStart; i < messages.length(); i++) {
+        int loopEnd = earlierRender && renderEndExclusive >= 0
+                ? Math.min(renderEndExclusive, messages.length())
+                : messages.length();
+        for (int i = renderStart; i < loopEnd; i++) {
             JSONObject msg = messages.optJSONObject(i);
             if (msg == null) continue;
             String role = msg.optString("role", "");
@@ -5824,7 +7129,7 @@ public class AiActivity extends Activity {
                 hasVisible = true;
                 renderTableTurnUserIndex = i;
                 renderTableTurnOcc = 0;
-                messagesView.addView(userBubble(content, i, msg));
+                addMessageView(userBubble(content, i, msg));
             } else if ("assistant".equals(role) || "tool".equals(role)) {
                 if (replyBody == null) {
                     replyBody = startReplyGroup();
@@ -5854,9 +7159,14 @@ public class AiActivity extends Activity {
                         TextView interrupted = Ui.text(this,
                                 "上次生成中断 · 可继续追问", 11,
                                 warningColor(), false);
-                        interrupted.setSingleLine(true);
+                        // Landscape21: single-line ellipsize
+                        // cut this notice in narrow panes /
+                        // large fonts with no full text.
+                        interrupted.setMaxLines(2);
                         interrupted.setEllipsize(
                                 android.text.TextUtils.TruncateAt.END);
+                        interrupted.setContentDescription(
+                                "上次生成中断 · 可继续追问");
                         interrupted.setPadding(Ui.dp(this, 2),
                                 Ui.dp(this, 2), Ui.dp(this, 2),
                                 Ui.dp(this, 2));
@@ -5932,9 +7242,9 @@ public class AiActivity extends Activity {
                 renderTableTurnOcc = 0;
                 String note = content.substring(NOTE_PREFIX.length()).trim();
                 if (note.startsWith("出错了")) {
-                    messagesView.addView(errorCard(note, i == messages.length() - 1));
+                    addMessageView(errorCard(note, i == messages.length() - 1));
                 } else {
-                    messagesView.addView(noteView(note, Ui.MUTED));
+                    addMessageView(noteView(note, Ui.MUTED));
                 }
             }
         }
@@ -5943,7 +7253,10 @@ public class AiActivity extends Activity {
         if (!hasVisible) {
             View empty = emptyState();
             empty.setTag("emptyState");
-            messagesView.addView(empty);
+            addMessageView(empty);
+            renderedEmptySig = emptyStateSig();
+        } else {
+            renderedEmptySig = null;
         }
         renderedConvId = convId;
         renderedMsgCount = messages.length();
@@ -5965,15 +7278,16 @@ public class AiActivity extends Activity {
 
     /** Red-tinted error card with the concrete reason and a retry button. */
     private View errorCard(String note, boolean isLast) {
-        String reason = note.replaceFirst("^出错了[:：]?\\s*", "");
+        String reason = ERR_HEAD.matcher(note).replaceFirst("");
         LinearLayout card = Ui.col(this);
-        card.setBackground(Ui.flatTint(this, Ui.RED_SOFT));
+        card.setBackground(Ui.softTint(this, Ui.RED_SOFT));
         card.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         LinearLayout.LayoutParams cp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.topMargin = Ui.dp(this, 8);
         cp.bottomMargin = Ui.dp(this, 8);
-        cp.setMarginEnd(Ui.dp(this, 28));
+        // No card-style end inset (audit P2-123): the red soft
+        // tint alone marks the error, aligned with the stream.
         card.setLayoutParams(cp);
         LinearLayout head = Ui.row(this);
         ImageView icon = new ImageView(this);
@@ -6015,10 +7329,32 @@ public class AiActivity extends Activity {
         return card;
     }
 
+    private String emptyStateSig() {
+        AiStore.Assistant a = currentAssistant();
+        // vc294: split panes cross compact-height / column
+        // tiers without an orientation flip; the old
+        // landscape-only signature kept tall portrait cards
+        // in a short pane until the next resume.
+        return (a == null ? "" : a.id + "|" + a.name)
+                + "|" + Ui.isLandscape(this)
+                + "|" + Ui.isCompactHeight(this)
+                + "|" + Ui.columnCount(this);
+    }
+
+    private boolean emptyStateCurrent() {
+        return renderedEmptySig != null
+                && renderedEmptySig.equals(emptyStateSig())
+                && messagesView != null
+                && messagesView.getChildCount() == 1
+                && "emptyState".equals(
+                        messagesView.getChildAt(0).getTag());
+    }
+
     private View emptyState() {
         LinearLayout col = Ui.col(this);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
-        boolean compact = Ui.isLandscape(this);
+        boolean compact = Ui.isLandscape(this)
+                || Ui.isCompactHeight(this);
         col.setPadding(Ui.dp(this, 4), Ui.dp(this, compact ? 8 : 20),
                 Ui.dp(this, 4), Ui.dp(this, compact ? 8 : 12));
         AiStore.Assistant a = currentAssistant();
@@ -6046,17 +7382,21 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         gp.topMargin = Ui.dp(this, compact ? 12 : 24);
         grid.addView(quickRow(
-                quickCard(R.drawable.ic_code, "解释当前代码", "逐段讲清逻辑",
+                quickCard(R.drawable.ic_book, "解释当前代码",
+                        "点按直接发送 · 开工具读当前文件",
                         "请解释我当前打开的代码：先用工具读取当前文件，说明整体作用、关键逻辑，"
                                 + "以及需要注意的地方。"),
-                quickCard(R.drawable.ic_bulb, "修复最近报错", "定位原因并修复",
+                quickCard(R.drawable.ic_bug, "修复最近报错",
+                        "点按直接发送 · 会直接改文件修复",
                         "请帮我修复最近的报错：先用工具查看当前代码和最近的运行/报错信息，"
                                 + "定位原因后直接用 propose_edit 修改文件，不要口头问我。")));
         LinearLayout second = quickRow(
-                quickCard(R.drawable.ic_sparkle, "生成一个函数", "完整可运行代码",
+                quickCard(R.drawable.ic_fn, "生成一个函数",
+                        "点按直接发送 · 开工具看上下文",
                         "请根据我当前代码的上下文，生成一个有用的 Python 函数，"
                                 + "给出完整可运行的代码和用法示例；如果上下文不够，先问我想实现什么。"),
-                quickCard(R.drawable.ic_sparkle, "优化当前代码", "性能与可读性",
+                quickCard(R.drawable.ic_sparkle, "优化当前代码",
+                        "点按直接发送 · 会直接改文件优化",
                         "请优化我当前打开的代码：先用工具读取当前文件，从性能、可读性和健壮性"
                                 + "直接用 propose_edit 把改进写入文件，不要口头问我。"));
         LinearLayout.LayoutParams secondP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -6077,14 +7417,18 @@ public class AiActivity extends Activity {
     }
 
     private View quickCard(int iconRes, String title, String sub, String prompt) {
-        boolean compactCard = Ui.isLandscape(this);
+        boolean compactCard = Ui.isLandscape(this)
+                || Ui.isCompactHeight(this);
         LinearLayout card = compactCard ? Ui.row(this) : Ui.col(this);
         if (compactCard) card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setBackground(Ui.cardBg(this));
-        Ui.addRipple(card, 16);
+        // Flat hairline cell (audit P2-121/P2-123): empty-state
+        // shortcuts are plain tappable rows in a 2-col grid,
+        // not cards; square ripple matches the flat shape.
+        card.setBackground(Ui.flatHairline(this));
+        Ui.addRipple(card, 0);
         boolean compact = compactCard;
-        card.setPadding(Ui.dp(this, 16), Ui.dp(this, compact ? 10 : 12),
-                Ui.dp(this, 16), Ui.dp(this, compact ? 10 : 12));
+        card.setPadding(Ui.dp(this, 8), Ui.dp(this, compact ? 10 : 12),
+                Ui.dp(this, 8), Ui.dp(this, compact ? 10 : 12));
         card.setClickable(true);
         Ui.pressable(card);
         ImageView icon = new ImageView(this);
@@ -6121,6 +7465,7 @@ public class AiActivity extends Activity {
             sp.topMargin = Ui.dp(this, 4);
             card.addView(s, sp);
         }
+        card.setContentDescription(title + "，" + sub);
         card.setOnClickListener(v -> {
             toolsOn = true;
             refreshChips();
@@ -6133,8 +7478,13 @@ public class AiActivity extends Activity {
      *  count + first-line summary, tap opens the full detail. */
     private View attachmentCard(String name, String body) {
         LinearLayout card = Ui.row(this);
-        card.setBackground(Ui.cardBg(this));
-        Ui.addRipple(card, 16);
+        // Attachments keep a real boundary (audit P2-123:
+        // input + attachment are the two allowed boxes) --
+        // explicit surface + border, not the old cardBg
+        // hairline that read as neither row nor card.
+        card.setBackground(Ui.bgStroke(Ui.CARD, Ui.BORDER,
+                Ui.R_CARD, this));
+        Ui.addRipple(card, Ui.R_CARD);
         card.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
                 Ui.dp(this, 12), Ui.dp(this, 10));
         ImageView icon = new ImageView(this);
@@ -6147,14 +7497,15 @@ public class AiActivity extends Activity {
         card.addView(icon, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
         card.addView(Ui.spacer(this, 10, 1));
         LinearLayout texts = Ui.col(this);
-        int lines = body.split("\n", -1).length;
+        int lines = countNewlines(body) + 1;
         TextView attName = Ui.rawText(this, name, 14, Ui.TEXT, true);
-        attName.setSingleLine(true);
+        attName.setMaxLines(2);
         attName.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(attName);
-        String first = body.split("\n", 2)[0].trim();
+        String first = firstLine(body).trim();
         if (first.length() > 42) first = first.substring(0, 42) + "…";
-        TextView sub = Ui.text(this, lines + " 行 · " + first, 12, Ui.MUTED, false);
+        TextView sub = Ui.text(this, lines + " 行 · 点按查看，长按复制 · "
+                + first, 12, Ui.MUTED, false);
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -6164,6 +7515,7 @@ public class AiActivity extends Activity {
         card.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         card.setClickable(true);
         Ui.pressable(card);
+        card.setContentDescription("附件 " + name + "，点按查看全文，长按复制");
         card.setOnClickListener(v -> Ui.showDialog(this, name, body,
                 "复制", false, () -> copyText(body, "已复制")));
         card.setLongClickable(true);
@@ -6171,8 +7523,12 @@ public class AiActivity extends Activity {
             copyText(body, "已复制");
             return true;
         });
-        int cardW = Math.min(Ui.dp(this, 260), (int) (getResources()
-                .getDisplayMetrics().widthPixels * 0.78f));
+        // 298b: 260dp card in an 840dp+ tablet message
+        // column truncated names/previews for no reason.
+        int cardW = Math.min(Ui.dp(this,
+                        Ui.columnCount(this) >= 3 ? 380
+                                : Ui.twoColumn(this) ? 320 : 260),
+                (int) (Ui.windowWidthPx(this) * 0.78f));
         LinearLayout.LayoutParams cp = Ui.lp(cardW,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.topMargin = Ui.dp(this, 8);
@@ -6182,6 +7538,9 @@ public class AiActivity extends Activity {
 
     private View userBubble(String content, int index, JSONObject msg) {
         LinearLayout wrap = Ui.col(this);
+        // Terminal incremental render finds the last user
+        // bubble by this tag and rebuilds only what follows.
+        wrap.setTag("userMsg:" + index);
         wrap.setGravity(Gravity.END);
         LinearLayout.LayoutParams wp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -6212,8 +7571,9 @@ public class AiActivity extends Activity {
         String output = "";
         if (outAt >= 0) {
             display = content.substring(0, outAt).trim();
-            output = content.substring(outAt).replaceFirst(
-                    "^(运行输出|终端输出)：\\n", "").trim();
+            output = UB_OUTPUT_HEAD.matcher(
+                    content.substring(outAt)).replaceFirst("")
+                    .trim();
         }
         // Every fenced code block becomes a file card, whether it
         // came with terminal output or on its own (AI analysis,
@@ -6246,8 +7606,9 @@ public class AiActivity extends Activity {
         // Unclosed fence (truncated send): the tail is still code.
         int openAt = huge ? -1 : display.indexOf("```");
         if (openAt >= 0) {
-            String code = display.substring(openAt)
-                    .replaceFirst("^```[^ \\t\\n`]*[ \\t]*\\n?", "").trim();
+            String code = UB_OPEN_FENCE.matcher(
+                    display.substring(openAt)).replaceFirst("")
+                    .trim();
             display = display.substring(0, openAt);
             if (!code.isEmpty()) {
                 codeNo++;
@@ -6261,17 +7622,18 @@ public class AiActivity extends Activity {
         // Drop the now-dangling "当前代码：" style label lines and
         // collapse the blank lines the extraction left behind.
         if (!huge) {
-            display = display.replaceAll(
-                    "(?m)^[ \\t]*(当前代码|选中代码|代码|本章内容|附件)[ \\t]*[:：][ \\t]*$", "");
-            display = display.replaceAll(
-                    "(?m)^【/?附件[^】]*】[ \\t]*$", "");
-            display = display.replaceAll("\\n{3,}", "\n\n").trim();
+            display = UB_LABEL_LINE.matcher(display)
+                    .replaceAll("");
+            display = UB_ATTACH_LINE.matcher(display)
+                    .replaceAll("");
+            display = UB_BLANK_RUN.matcher(display)
+                    .replaceAll("\n\n").trim();
         }
         if (display.isEmpty() && !attachments.isEmpty()) display = "问 AI";
         final String displayText = display;
         if (!quoted.isEmpty()) {
             LinearLayout quoteCard = Ui.row(this);
-            quoteCard.setBackground(Ui.flatTint(this, Ui.BLUE_SOFT));
+            quoteCard.setBackground(Ui.softTint(this, Ui.BLUE_SOFT));
             quoteCard.setPaddingRelative(Ui.dp(this, 12), Ui.dp(this, 8),
                     Ui.dp(this, 10), Ui.dp(this, 8));
             View qBar = new View(this);
@@ -6286,6 +7648,15 @@ public class AiActivity extends Activity {
             qText.setLineSpacing(0, 1.3f);
             quoteCard.addView(qText, Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            // Sent quote used to be a dead truncated card
+            // (audit P2-80); tap reads the full quoted text.
+            final String quotedFull = quoted;
+            quoteCard.setClickable(true);
+            Ui.addRipple(quoteCard, 8);
+            Ui.pressable(quoteCard);
+            quoteCard.setContentDescription("查看引用全文");
+            quoteCard.setOnClickListener(v ->
+                    Ui.showInfoDialog(this, "引用全文", quotedFull));
             LinearLayout.LayoutParams qp = Ui.lp(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -6318,16 +7689,35 @@ public class AiActivity extends Activity {
                     int comma = url.indexOf(',');
                     if (comma < 0) continue;
                     try {
-                        android.graphics.Bitmap bitmap = decodeThumb(url);
-                        if (bitmap == null) continue;
                         ImageView image = new ImageView(this);
-                        image.setImageBitmap(bitmap);
+                        // Placeholder box until the background
+                        // decode lands (267); size relaxes to
+                        // wrap-content with the real bitmap.
+                        // 298b: 260dp box was small on tablet
+                        // and, at 260dp tall, most of a
+                        // phone-landscape screen. Tier both
+                        // axes; compact height caps the height.
+                        int imgCols298b = Ui.columnCount(this);
+                        image.setMinimumWidth(Ui.dp(this,
+                                imgCols298b >= 3 ? 240
+                                        : imgCols298b == 2 ? 210
+                                                : 180));
+                        image.setMinimumHeight(Ui.dp(this,
+                                Ui.isCompactHeight(this) ? 88
+                                        : 120));
                         // Fit the whole image: CENTER_CROP in a fixed
                         // box cut off the sides of wide screenshots.
                         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
                         image.setAdjustViewBounds(true);
-                        image.setMaxWidth(Ui.dp(this, 260));
-                        image.setMaxHeight(Ui.dp(this, 260));
+                        image.setMaxWidth(Ui.dp(this,
+                                imgCols298b >= 3 ? 420
+                                        : imgCols298b == 2 ? 340
+                                                : 260));
+                        image.setMaxHeight(Ui.dp(this,
+                                Ui.isCompactHeight(this) ? 190
+                                        : imgCols298b >= 3 ? 380
+                                                : imgCols298b == 2
+                                                        ? 320 : 260));
                         image.setBackground(Ui.bg(Ui.CARD, 12, this));
                         image.setClipToOutline(true);
                         LinearLayout.LayoutParams ip = Ui.lp(
@@ -6336,8 +7726,12 @@ public class AiActivity extends Activity {
                         ip.topMargin = Ui.dp(this, 8);
                         image.setClickable(true);
                         image.setContentDescription("查看大图");
-                        final android.graphics.Bitmap shown = bitmap;
-                        image.setOnClickListener(v -> showImageLarge(shown));
+                        final android.graphics.Bitmap[] shown =
+                                new android.graphics.Bitmap[1];
+                        image.setOnClickListener(v -> {
+                            if (shown[0] != null) showImageLarge(shown[0]);
+                        });
+                        loadThumbAsync(image, url, false, shown);
                         wrap.addView(image, ip);
                     } catch (Exception ignored) {
                     }
@@ -6365,10 +7759,21 @@ public class AiActivity extends Activity {
         }
         LinearLayout actions = Ui.row(this);
         actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        if (msg != null && msg.optBoolean("starred", false)) {
-            actions.addView(Ui.text(this, "已收藏", 11, Ui.BLUE_DARK, true));
-            actions.addView(Ui.spacer(this, 4, 1));
-        }
+        // Always present, GONE when unstarred: toggling the
+        // star then updates this row in place instead of
+        // rebuilding the whole message window (perf audit
+        // P0-1 remainder). Tag carries the message index.
+        TextView starLabel = Ui.text(this, "已收藏", 11,
+                Ui.BLUE_DARK, true);
+        starLabel.setTag("starLabel:" + index);
+        View starSpacer = Ui.spacer(this, 4, 1);
+        starSpacer.setTag("starSpacer:" + index);
+        boolean starred = msg != null
+                && msg.optBoolean("starred", false);
+        starLabel.setVisibility(starred ? View.VISIBLE : View.GONE);
+        starSpacer.setVisibility(starred ? View.VISIBLE : View.GONE);
+        actions.addView(starLabel);
+        actions.addView(starSpacer);
         actions.addView(iconAction(R.drawable.ic_copy, "复制",
                 () -> copyText(content, "已复制"), false));
         actions.addView(iconAction(R.drawable.ic_edit, "编辑",
@@ -6414,7 +7819,7 @@ public class AiActivity extends Activity {
         LinearLayout body = Ui.col(this);
         body.addView(aiHeaderRow());
         row.addView(body, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        messagesView.addView(row);
+        addMessageView(row);
         return body;
     }
 
@@ -6493,14 +7898,26 @@ public class AiActivity extends Activity {
                 () -> copyText(content, "已复制"), false));
         actions.addView(iconAction(R.drawable.ic_refresh, "重新生成",
                 () -> regenerateFrom(index), false));
-        actions.addView(iconAction(starred ? R.drawable.ic_star_filled : R.drawable.ic_star, starred ? "取消收藏" : "收藏",
-                () -> toggleStar(index), starred));
+        ImageView starIcon = iconAction(
+                starred ? R.drawable.ic_star_filled
+                        : R.drawable.ic_star,
+                starred ? "取消收藏" : "收藏",
+                () -> toggleStar(index), starred);
+        starIcon.setTag("starIcon:" + index);
+        actions.addView(starIcon);
         actions.addView(iconAction(R.drawable.ic_dots, "更多",
                 () -> showMessageSheet(index, false), false));
-        if (starred) {
-            actions.addView(Ui.spacer(this, 2, 1));
-            actions.addView(Ui.text(this, "已收藏", 11, Ui.BLUE_DARK, true));
-        }
+        // Always present, GONE when unstarred (see user row):
+        // star toggles update in place, no window rebuild.
+        View starSpacer = Ui.spacer(this, 2, 1);
+        starSpacer.setTag("starSpacer:" + index);
+        TextView starLabel = Ui.text(this, "已收藏", 11,
+                Ui.BLUE_DARK, true);
+        starLabel.setTag("starLabel:" + index);
+        starSpacer.setVisibility(starred ? View.VISIBLE : View.GONE);
+        starLabel.setVisibility(starred ? View.VISIBLE : View.GONE);
+        actions.addView(starSpacer);
+        actions.addView(starLabel);
         // Real provider usage only (include_usage accumulated per
         // round). Replies without returned usage show no token
         // counts at all; estimates are never shown as usage, and
@@ -6514,8 +7931,8 @@ public class AiActivity extends Activity {
         long outTokens = realUsage
                 ? firstMsg.optLong("completion_tokens", 0) : 0;
         body.addView(actions);
-        {
-            // Always show the row: real usage when the provider
+        if (store.showTokenRow()) {
+            // Real usage when the provider
             // returned it, otherwise a clearly-labelled estimate
             // (some gateways never return usage; hiding the row
             // looked broken).
@@ -6853,32 +8270,56 @@ public class AiActivity extends Activity {
         Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = Ui.col(this);
+        // Same floating layer as Ui bottom menus (audit P2-44):
+        // panel tint + panel border, top corners capped like
+        // Ui.showBottomMenu, dim 0.32, registered overlay, and
+        // the shared draggable handle (P2-43) instead of a
+        // borderless CARD sheet with a decorative bar.
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Ui.CARD);
-        float r = Ui.dp(this, 20);
+        bg.setColor(Ui.panelColor());
+        bg.setStroke(Math.max(1, Ui.dp(this, 1.5f)), Ui.panelBorder());
+        float r = Ui.dp(this, Math.min(Ui.R_SHEET, 16));
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         panel.setBackground(bg);
-        panel.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 20));
-        Ui.safeBottom(panel);
-        View handle = new View(this);
-        handle.setBackground(Ui.bg(Ui.BORDER, 999, this));
-        LinearLayout.LayoutParams handleP = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 4));
-        handleP.gravity = Gravity.CENTER_HORIZONTAL;
-        handleP.bottomMargin = Ui.dp(this, 12);
-        panel.addView(handle, handleP);
+        panel.setElevation(0); // no shadows app-wide
+        boolean compactSheet = Ui.isCompactHeight(this);
+        panel.setPadding(Ui.dp(this, 16), 0,
+                Ui.dp(this, 16), Ui.dp(this, compactSheet ? 10 : 20));
+        Ui.safeBottomOnly(panel);
+        // Header height unchanged: compact 16+0 = old 6+4+6,
+        // normal 24+4 = old 12+4+12.
+        LinearLayout.LayoutParams handleP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, compactSheet ? 16 : 24));
+        handleP.bottomMargin = Ui.dp(this, compactSheet ? 0 : 4);
+        View aiHandle297 = Ui.sheetHandle(this, panel,
+                dialog::dismiss, Ui.BORDER,
+                compactSheet ? 16 : 24);
+        panel.addView(aiHandle297, handleP);
+        final TextView[] aiTitle297 = {null};
         if (title != null && !title.isEmpty()) {
             TextView t = Ui.text(this, title, 16, Ui.TEXT, true);
+            aiTitle297[0] = t;
             LinearLayout.LayoutParams tp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            tp.bottomMargin = Ui.dp(this, 12);
+            tp.bottomMargin = Ui.dp(this, compactSheet ? 6 : 12);
             panel.addView(t, tp);
         }
-        final int cap = (int) (getResources().getDisplayMetrics().heightPixels * 0.74f);
+        // Compact sheet: landscape height is short, so cap by
+        // ratio there too instead of letting content fill it.
         ScrollView scrollView = new ScrollView(this) {
             @Override
             protected void onMeasure(int widthSpec, int heightSpec) {
+                // Cap per measure (vc294): a cap baked at open
+                // overflowed after rotating to landscape with
+                // the sheet up, and stayed short in portrait.
+                int cap294 = (int) (Ui.windowHeightPx(
+                        AiActivity.this)
+                        * (Ui.isLandscape(AiActivity.this)
+                                ? 0.82f : 0.74f));
                 super.onMeasure(widthSpec,
-                        MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
+                        MeasureSpec.makeMeasureSpec(cap294,
+                                MeasureSpec.AT_MOST));
             }
         };
         scrollView.setVerticalScrollBarEnabled(false);
@@ -6890,17 +8331,102 @@ public class AiActivity extends Activity {
         if (w != null) {
             w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
                     Color.TRANSPARENT));
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            w.setGravity(Gravity.BOTTOM);
-            w.setDimAmount(0.42f);
-            w.setNavigationBarColor(Ui.CARD);
+            // Centred, width-capped like Ui bottom menus: full
+            // width in landscape/tablet made the + panel (and
+            // every AI sheet) sprawl across the whole screen.
+            // Tablet cap matches Ui's sheet (720dp, vc291
+            // landscape audit: this sheet stayed 560dp while
+            // every other sheet widened); window width, not
+            // display width, for split-screen.
+            // 296b: very wide tablets match the dialog tier
+            // (880dp at >=1080dp); this sheet alone stayed
+            // 720dp while its paired content had room.
+            int sheetW = Math.min(Ui.windowWidthPx(this),
+                    Ui.dp(this, Ui.columnCount(this) >= 3 ? 880
+                            : Ui.twoColumn(this) ? 720 : 560));
+            w.setLayout(sheetW, ViewGroup.LayoutParams.WRAP_CONTENT);
+            // Width re-derives on layout like Ui's bottom menu
+            // (vc294): rotating with the sheet open kept the
+            // old orientation's width, clipped in portrait.
+            panel.addOnLayoutChangeListener(
+                    (ap294, al294, at294, ar294, ab294,
+                            aol294, aot294, aor294, aob294) -> {
+                        if (!dialog.isShowing()) return;
+                        Window winAi294 = dialog.getWindow();
+                        if (winAi294 == null) return;
+                        int wantAi294 = Math.min(
+                                Ui.windowWidthPx(this),
+                                Ui.dp(this,
+                                        Ui.columnCount(this) >= 3
+                                                ? 880
+                                                : Ui.twoColumn(this)
+                                                        ? 720 : 560));
+                        if (winAi294.getAttributes().width
+                                != wantAi294) {
+                            winAi294.setLayout(wantAi294,
+                                    ViewGroup.LayoutParams
+                                            .WRAP_CONTENT);
+                        }
+                        // Compact handle/title trim
+                        // re-derived (297): baked at open,
+                        // rotating to landscape kept the
+                        // tall header on a short window.
+                        boolean aiCompact297 =
+                                Ui.isCompactHeight(this);
+                        ViewGroup.LayoutParams aiHandleLp297 =
+                                aiHandle297.getLayoutParams();
+                        if (aiHandleLp297 instanceof
+                                LinearLayout.LayoutParams) {
+                            LinearLayout.LayoutParams aiHlp297 =
+                                    (LinearLayout.LayoutParams)
+                                            aiHandleLp297;
+                            int aiHandleH297 = Ui.dp(this,
+                                    aiCompact297 ? 16 : 24);
+                            int aiHandleGap297 = Ui.dp(this,
+                                    aiCompact297 ? 0 : 4);
+                            if (aiHlp297.height != aiHandleH297
+                                    || aiHlp297.bottomMargin
+                                            != aiHandleGap297) {
+                                aiHlp297.height = aiHandleH297;
+                                aiHandle297.setMinimumHeight(
+                                        aiHandleH297);
+                                aiHlp297.bottomMargin =
+                                        aiHandleGap297;
+                                aiHandle297.setLayoutParams(
+                                        aiHlp297);
+                            }
+                        }
+                        if (aiTitle297[0] != null) {
+                            ViewGroup.LayoutParams aiTitleLp297 =
+                                    aiTitle297[0].getLayoutParams();
+                            if (aiTitleLp297 instanceof
+                                    LinearLayout.LayoutParams) {
+                                LinearLayout.LayoutParams aiTlp297 =
+                                        (LinearLayout.LayoutParams)
+                                                aiTitleLp297;
+                                int aiTitleGap297 = Ui.dp(this,
+                                        aiCompact297 ? 6 : 12);
+                                if (aiTlp297.bottomMargin
+                                        != aiTitleGap297) {
+                                    aiTlp297.bottomMargin =
+                                            aiTitleGap297;
+                                    aiTitle297[0].setLayoutParams(
+                                            aiTlp297);
+                                }
+                            }
+                        }
+                    });
+            w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            w.setDimAmount(0.32f);
+            w.setElevation(0);
+            w.setNavigationBarColor(Ui.panelColor());
         }
         try {
             dialog.show();
         } catch (Exception e) {
             return dialog;
         }
+        Ui.registerDialogOverlay(dialog, panel, "ai_sheet");
         panel.post(() -> {
             if (!dialog.isShowing() || isFinishing() || isDestroyed()) return;
             panel.setTranslationY(panel.getHeight());
@@ -6930,6 +8456,9 @@ public class AiActivity extends Activity {
         TextView labelView = Ui.text(this, label, 15,
                 danger ? Ui.RED : Ui.TEXT, false);
         labelView.setMaxLines(2);
+        // Landscape19: maxLines without ellipsize hard-clipped
+        // the third line mid-glyph in narrow sheets.
+        labelView.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(labelView,
                 Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         row.setContentDescription(sub == null || sub.isEmpty()
@@ -6961,11 +8490,32 @@ public class AiActivity extends Activity {
         boolean starred = msg.optBoolean("starred", false);
         LinearLayout list = Ui.col(this);
         Dialog dialog = showBottomSheet(isUser ? "我的消息" : "AI 回复", list);
-        // Copy / regenerate / star already live on the message
-        // action row; the sheet keeps only quote + fork so the
-        // same function never appears twice.
+        // Audit P2-82: long-press sheet collects every common
+        // action; the inline row keeps only high-frequency icons.
+        list.addView(sheetItem(dialog, R.drawable.ic_copy, "复制",
+                "复制这条消息全文", false,
+                () -> copyText(content, "已复制")));
+        if (isUser) {
+            list.addView(sheetItem(dialog, R.drawable.ic_edit, "编辑重发",
+                    "改完从这条重新发送", false,
+                    () -> editUserMessage(index, content)));
+        } else {
+            list.addView(sheetItem(dialog, R.drawable.ic_refresh, "重新生成",
+                    "从这条回复重新生成", false,
+                    () -> regenerateFrom(index)));
+        }
+        list.addView(sheetItem(dialog,
+                starred ? R.drawable.ic_star_filled : R.drawable.ic_star,
+                starred ? "取消收藏" : "收藏",
+                "收藏的消息在更多菜单里集中看", false,
+                () -> toggleStar(index)));
         list.addView(sheetItem(dialog, R.drawable.ic_chat, "引用回复",
                 "引用这条消息继续追问", false, () -> setQuote(content)));
+        // Audit P3-130: translateMessage() was dead code with
+        // no entry; the long-press sheet is its home now.
+        list.addView(sheetItem(dialog, R.drawable.ic_globe, "翻译",
+                "中英互译，只给出译文", false,
+                () -> translateMessage(content)));
         list.addView(sheetItem(dialog, R.drawable.ic_fork, "从这里分叉新对话",
                 "复制这条及之前的上下文开新会话", false, () -> forkFrom(index)));
     }
@@ -6976,7 +8526,9 @@ public class AiActivity extends Activity {
             Ui.toast(this, "正在生成，先停止再编辑");
             return;
         }
-        Ui.showInputDialog(this, "编辑消息", "修改后重发", content, "重发", true, value -> {
+        Ui.showInputDialog(this, "编辑消息", "修改后重发", content, "重发", true,
+                value -> value == null || value.trim().isEmpty()
+                        ? "消息不能为空" : null, value -> {
             String edited = value == null ? "" : value.trim();
             if (edited.isEmpty()) return;
             String missing = missingConfig();
@@ -7044,6 +8596,32 @@ public class AiActivity extends Activity {
                 + "只给出译文，代码和专有名词保持不变：\n\n" + text);
     }
 
+    /** Flip the rendered star icon/label for one message in
+     *  place. The message may sit outside the render window
+     *  (unstarred from the 收藏 sheet): then nothing on
+     *  screen shows it and the next render reads the saved
+     *  flag, so no rebuild is needed either way. */
+    private void updateStarViews(int index, boolean starred) {
+        if (messagesView == null) return;
+        View icon = messagesView.findViewWithTag(
+                "starIcon:" + index);
+        if (icon instanceof ImageView) {
+            ImageView iv = (ImageView) icon;
+            iv.setImageResource(starred
+                    ? R.drawable.ic_star_filled
+                    : R.drawable.ic_star);
+            iv.setColorFilter(starred ? Ui.YELLOW : Ui.MUTED);
+            iv.setContentDescription(starred ? "取消收藏" : "收藏");
+        }
+        int vis = starred ? View.VISIBLE : View.GONE;
+        View label = messagesView.findViewWithTag(
+                "starLabel:" + index);
+        if (label != null) label.setVisibility(vis);
+        View spacer = messagesView.findViewWithTag(
+                "starSpacer:" + index);
+        if (spacer != null) spacer.setVisibility(vis);
+    }
+
     private void toggleStar(int index) {
         JSONObject msg = conv.messages.optJSONObject(index);
         if (msg == null) return;
@@ -7052,12 +8630,10 @@ public class AiActivity extends Activity {
             if (starred) msg.put("starred", true);
             else msg.remove("starred");
             saveConv();
-            int keepY = scroll == null ? 0 : scroll.getScrollY();
-            renderMessages();
-            if (scroll != null) {
-                scroll.post(() -> scroll.scrollTo(0, keepY));
-                scroll.postDelayed(() -> scroll.scrollTo(0, keepY), 80);
-            }
+            // In place: a star flip used to rebuild the whole
+            // 60-message window and then fight to restore the
+            // scroll position (perf audit P0-1 remainder).
+            updateStarViews(index, starred);
             Ui.toast(this, starred ? "已收藏" : "已取消收藏");
         } catch (Exception ignored) {
         }
@@ -7089,8 +8665,13 @@ public class AiActivity extends Activity {
                 snippet.setMaxLines(2);
                 snippet.setEllipsize(TextUtils.TruncateAt.END);
                 snippet.setLineSpacing(0, 1.3f);
+                snippet.setContentDescription(
+                        role + "：" + contentText(msg));
                 texts.addView(snippet);
                 TextView from = Ui.text(this, "来自「" + safe(c.title) + "」", 11, Ui.MUTED, false);
+                from.setSingleLine(true);
+                from.setEllipsize(TextUtils.TruncateAt.END);
+                from.setContentDescription(from.getText());
                 LinearLayout.LayoutParams fp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
                 fp.topMargin = Ui.dp(this, 4);
@@ -7133,7 +8714,7 @@ public class AiActivity extends Activity {
             JSONObject msg = conv.messages.optJSONObject(msgIndex);
             if (msg != null) msg.remove("starred");
             saveConv();
-            renderMessages();
+            updateStarViews(msgIndex, false);
             return;
         }
         AiStore.Conversation target = store.conversation(convId);
@@ -7343,26 +8924,69 @@ public class AiActivity extends Activity {
         holder.detail.setText(sb.toString());
     }
 
-    /** Live elapsed time on the running tool row (执行中 3s). */
+    /** Register a running tool row with the shared ticker. */
     private void tickToolCard(ToolCard holder) {
-        holder.ticker = () -> {
-            if (holder.done || holder.status == null || isDestroyed()
-                    || holder.status.getParent() == null) return;
+        if (holder == null || holder.done || holder.status == null) {
+            return;
+        }
+        if (!runningToolCards.contains(holder)) {
+            runningToolCards.add(holder);
+        }
+        if (!toolTickerRunning) {
+            toolTickerRunning = true;
+            streamHandler.postDelayed(toolTickerTask, 500);
+        }
+    }
+
+    /** Shared 500ms tick: refresh elapsed text + pulse on
+     *  every running tool row, prune finished/detached rows,
+     *  and stop when none are left. History rows register in
+     *  addToolCard and finish synchronously, so they are
+     *  removed in finishToolCard before any tick fires. */
+    private void tickRunningToolCards() {
+        if (isDestroyed()) {
+            runningToolCards.clear();
+            toolTickerRunning = false;
+            return;
+        }
+        long now = System.currentTimeMillis();
+        java.util.Iterator<ToolCard> it =
+                runningToolCards.iterator();
+        while (it.hasNext()) {
+            ToolCard holder = it.next();
+            // Rows marked done outside finishToolCard (partial
+            // tools) and rows whose views were dropped by a
+            // full re-render leave the list here. The 1.5s
+            // grace covers a row built before first attach.
+            if (holder.done || holder.status == null
+                    || holder.status.getParent() == null
+                    || (!holder.status.isAttachedToWindow()
+                            && now - holder.startedAt > 1500)) {
+                it.remove();
+                continue;
+            }
             long sec = Math.max(0,
-                    (System.currentTimeMillis() - holder.startedAt) / 1000);
+                    (now - holder.startedAt) / 1000);
             holder.status.setText("执行中 " + sec + "s");
             holder.status.animate()
-                    .alpha(holder.status.getAlpha() < 0.8f ? 1f : 0.55f)
+                    .alpha(holder.status.getAlpha() < 0.8f
+                            ? 1f : 0.55f)
                     .setDuration(480).start();
-            holder.status.postDelayed(holder.ticker, 500);
-        };
-        if (holder.status != null) {
-            holder.status.postDelayed(holder.ticker, 500);
+        }
+        if (runningToolCards.isEmpty()) {
+            toolTickerRunning = false;
+        } else {
+            streamHandler.postDelayed(toolTickerTask, 500);
         }
     }
 
     private void finishToolCard(ToolCard holder, String result, boolean ok) {
         pendingToolCards.remove(holder);
+        runningToolCards.remove(holder);
+        if (runningToolCards.isEmpty() && toolTickerRunning) {
+            streamHandler.removeCallbacks(toolTickerTask);
+            toolTickerRunning = false;
+        }
         holder.done = true;
         holder.hasResult = true;
         holder.ok = ok;
@@ -7419,29 +9043,30 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.setMarginEnd(Ui.dp(this, 8));
         col.setLayoutParams(cp);
-        android.graphics.Bitmap bitmap = null;
-        try {
-            bitmap = decodeThumb(dataUrl);
-        } catch (Exception ignored) {
-        }
-        if (bitmap != null) {
-            ImageView image = new ImageView(this);
-            image.setImageBitmap(bitmap);
-            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            image.setBackground(null);
-            image.setClipToOutline(true);
-            image.setClickable(true);
-            image.setContentDescription("查看大图");
-            final android.graphics.Bitmap shown = bitmap;
-            image.setOnClickListener(v -> showImageLarge(shown));
-            col.addView(image, Ui.lp(Ui.dp(this, 150), Ui.dp(this, 100)));
-        }
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setBackground(Ui.bg(Ui.CARD, 8, this));
+        image.setClipToOutline(true);
+        image.setClickable(true);
+        image.setContentDescription("查看大图");
+        final android.graphics.Bitmap[] shown =
+                new android.graphics.Bitmap[1];
+        image.setOnClickListener(v -> {
+            if (shown[0] != null) showImageLarge(shown[0]);
+        });
+        loadThumbAsync(image, dataUrl, false, shown);
+        // 298b: tool thumbs stayed 150x100 on tablets
+        // where the strip could show readable charts.
+        int thumbW298b = Ui.columnCount(this) >= 3 ? 220
+                : Ui.twoColumn(this) ? 188 : 150;
+        col.addView(image, Ui.lp(Ui.dp(this, thumbW298b),
+                Ui.dp(this, thumbW298b * 2 / 3)));
         TextView label = Ui.text(this,
                 name == null || name.isEmpty() ? "图片" : name,
                 11, Ui.MUTED, false);
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
-        label.setMaxWidth(Ui.dp(this, 190));
+        label.setMaxWidth(Ui.dp(this, thumbW298b));
         LinearLayout.LayoutParams lp = Ui.lp(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -7886,10 +9511,18 @@ public class AiActivity extends Activity {
     }
 
     private void renderRich(LinearLayout container, String content) {
-        String[] parts = content.split("```", -1);
-        for (int i = 0; i < parts.length; i++) {
+        // Manual fence walk (303 hot-path6): split("```")
+        // recompiled a regex per history message render.
+        // Segments are exactly split(..., -1)'s, trailing
+        // empty segment included.
+        int partFromH6 = 0;
+        for (int i = 0; ; i++) {
+            int fenceAtH6 = content.indexOf("```", partFromH6);
+            String partH6 = fenceAtH6 < 0
+                    ? content.substring(partFromH6)
+                    : content.substring(partFromH6, fenceAtH6);
             if (i % 2 == 1) {
-                String block = parts[i];
+                String block = partH6;
                 String lang = "code";
                 int nl = block.indexOf('\n');
                 if (nl >= 0) {
@@ -7901,12 +9534,15 @@ public class AiActivity extends Activity {
                 }
                 String code = block.endsWith("\n")
                         ? block.substring(0, block.length() - 1) : block;
-                if (!code.trim().isEmpty()) container.addView(codeBlock(lang, code));
+                if (!isBlankText(code)) container.addView(codeBlock(lang, code));
             } else {
-                String text = parts[i].trim();
-                if (text.isEmpty()) continue;
-                renderTextWithTables(container, text, i == 0);
+                String text = partH6.trim();
+                if (!text.isEmpty()) {
+                    renderTextWithTables(container, text, i == 0);
+                }
             }
+            if (fenceAtH6 < 0) break;
+            partFromH6 = fenceAtH6 + 3;
         }
         if (container.getChildCount() == 0) {
             container.addView(Ui.text(this, content, 15, Ui.TEXT, false));
@@ -7983,14 +9619,22 @@ public class AiActivity extends Activity {
         for (int li = 0; li < lines.length; li++) {
             String line = lines[li];
             if (li > 0) out.append("\n");
-            String trimmed = line.trim();
-            if (trimmed.startsWith("#")) {
+            // Trim bounds in place (289 hot-path): line.trim()
+            // copied every line of every block on every stream
+            // paint, though only heading/bullet lines use the
+            // trimmed form. String.trim() strips chars <= ' '.
+            int ta = 0, tb = line.length();
+            while (ta < tb && line.charAt(ta) <= ' ') ta++;
+            while (tb > ta && line.charAt(tb - 1) <= ' ') tb--;
+            if (ta < tb && line.charAt(ta) == '#') {
                 int hashes = 0;
-                while (hashes < trimmed.length() && trimmed.charAt(hashes) == '#') hashes++;
-                if (hashes <= 4 && hashes < trimmed.length()
-                        && trimmed.charAt(hashes) == ' ') {
+                while (ta + hashes < tb
+                        && line.charAt(ta + hashes) == '#') hashes++;
+                if (hashes <= 4 && ta + hashes < tb
+                        && line.charAt(ta + hashes) == ' ') {
                     int start = out.length();
-                    appendInline(out, trimmed.substring(hashes + 1));
+                    appendInline(out,
+                            line.substring(ta + hashes + 1, tb));
                     out.setSpan(new StyleSpan(Typeface.BOLD), start, out.length(),
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     out.setSpan(new RelativeSizeSpan(1.08f), start, out.length(),
@@ -7998,8 +9642,10 @@ public class AiActivity extends Activity {
                     continue;
                 }
             }
-            if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-                line = "• " + trimmed.substring(2);
+            if (tb - ta >= 2 && line.charAt(ta + 1) == ' '
+                    && (line.charAt(ta) == '-'
+                        || line.charAt(ta) == '*')) {
+                line = "• " + line.substring(ta + 2, tb);
             }
             appendInline(out, line);
         }
@@ -8009,8 +9655,13 @@ public class AiActivity extends Activity {
         if (text.indexOf('行') < 0 && !text.contains("line")) {
             return out;
         }
+        // Matcher reads the Spannable in place (301
+        // hot-path4): out.toString() copied the whole block
+        // on every stream paint whose text contains 行/line
+        // (most Chinese replies). setSpan below changes no
+        // chars or length, so match offsets stay exact.
         java.util.regex.Matcher lm =
-                LINE_REF_PATTERN.matcher(out.toString());
+                LINE_REF_PATTERN.matcher(out);
         while (lm.find()) {
             String num = lm.group(1) != null ? lm.group(1) : lm.group(2);
             final int lineNo;
@@ -8037,10 +9688,10 @@ public class AiActivity extends Activity {
         // Fast path: most reasoning has no null runs; skip the
         // regex scan over the whole (possibly 50k) text.
         if (!text.contains("nullnull")) {
-            return text.trim().equals("null") ? "" : text;
+            return isTrimmedNull(text) ? "" : text;
         }
         String t = NULL_RUN.matcher(text).replaceAll("");
-        if (t.trim().equals("null")) return "";
+        if (isTrimmedNull(t)) return "";
         return t;
     }
 
@@ -8057,6 +9708,29 @@ public class AiActivity extends Activity {
         }
         int i = 0;
         while (i < line.length()) {
+            // Bulk plain run (289 hot-path): chars that cannot
+            // start a link or markup (** ~~ * ` [ ! < h H w W)
+            // used to go through the full branch chain and a
+            // per-char SpannableStringBuilder.append. One
+            // ranged append per run; the special char itself
+            // still runs the exact logic below.
+            char c0 = line.charAt(i);
+            if (c0 != '*' && c0 != '`' && c0 != '~' && c0 != '['
+                    && c0 != '!' && c0 != '<' && c0 != 'h'
+                    && c0 != 'H' && c0 != 'w' && c0 != 'W') {
+                int j = i + 1;
+                while (j < line.length()) {
+                    char cj = line.charAt(j);
+                    if (cj == '*' || cj == '`' || cj == '~'
+                            || cj == '[' || cj == '!' || cj == '<'
+                            || cj == 'h' || cj == 'H' || cj == 'w'
+                            || cj == 'W') break;
+                    j++;
+                }
+                out.append(line, i, j);
+                i = j;
+                continue;
+            }
             // Links first: [label](url), <url>, bare https:// / www.
             LinkParse.Link link = LinkParse.matchAt(line, i);
             if (link != null && link.end > i) {
@@ -8271,8 +9945,9 @@ public class AiActivity extends Activity {
         while (i < lines.length) {
             if (isTableRow(lines[i]) && i + 1 < lines.length
                     && isTableSeparator(lines[i + 1])) {
-                if (buf.toString().trim().length() > 0) {
-                    addRichText(container, buf.toString().trim(), firstChunk);
+                String chunk = buf.toString().trim();
+                if (!chunk.isEmpty()) {
+                    addRichText(container, chunk, firstChunk);
                     firstChunk = false;
                     buf.setLength(0);
                 }
@@ -8299,8 +9974,9 @@ public class AiActivity extends Activity {
                 i++;
             }
         }
-        if (buf.toString().trim().length() > 0) {
-            addRichText(container, buf.toString().trim(), firstChunk);
+        String tail = buf.toString().trim();
+        if (!tail.isEmpty()) {
+            addRichText(container, tail, firstChunk);
         }
     }
 
@@ -8332,42 +10008,82 @@ public class AiActivity extends Activity {
     }
 
     private static boolean isTableRow(String line) {
-        String t = line == null ? "" : line.trim();
-        return t.startsWith("|") && t.endsWith("|") && t.length() > 2
-                && t.indexOf('|', 1) < t.length() - 1;
+        // Trim bounds in place (296 hot-path): this runs for
+        // every line of every stream paint (and again inside
+        // isTableSeparator), and line.trim() copied each line
+        // just to test its two ends. String.trim() strips
+        // chars <= ' ', so [a, b) is exactly the trimmed form.
+        if (line == null) return false;
+        int a = 0, b = line.length();
+        while (a < b && line.charAt(a) <= ' ') a++;
+        while (b > a && line.charAt(b - 1) <= ' ') b--;
+        if (b - a <= 2 || line.charAt(a) != '|'
+                || line.charAt(b - 1) != '|') return false;
+        int inner = line.indexOf('|', a + 1);
+        return inner >= 0 && inner < b - 1;
     }
 
     private static boolean isTableSeparator(String line) {
         if (!isTableRow(line)) return false;
-        for (String cell : parseTableRow(line)) {
-            // Hand scan instead of String.matches: no regex
-            // compile per cell on every streaming paint.
-            String c = cell.trim();
-            int i = 0, n = c.length();
-            if (i < n && c.charAt(i) == ':') i++;
+        // In-place cell scan (306 hot-path8): the old body
+        // materialised every cell (parseTableRow array +
+        // substrings) plus a trim() copy per cell just to
+        // test :?--+ :? on each streaming paint that probed
+        // a separator. Bounds below are exactly the trimmed
+        // line minus one leading/trailing pipe, split on
+        // '|', each cell trim-bounded (chars <= ' ').
+        int a = 0, b = line.length();
+        while (a < b && line.charAt(a) <= ' ') a++;
+        while (b > a && line.charAt(b - 1) <= ' ') b--;
+        if (a < b && line.charAt(a) == '|') a++;
+        if (b > a && line.charAt(b - 1) == '|') b--;
+        int from = a;
+        while (true) {
+            int at = line.indexOf('|', from);
+            int cellEnd = at < 0 || at > b ? b : at;
+            int i = from, n = cellEnd;
+            while (i < n && line.charAt(i) <= ' ') i++;
+            while (n > i && line.charAt(n - 1) <= ' ') n--;
+            if (i < n && line.charAt(i) == ':') i++;
             int dashes = 0;
-            while (i < n && c.charAt(i) == '-') { i++; dashes++; }
-            if (i < n && c.charAt(i) == ':') i++;
+            while (i < n && line.charAt(i) == '-') { i++; dashes++; }
+            if (i < n && line.charAt(i) == ':') i++;
             if (dashes < 2 || i != n) return false;
+            if (at < 0 || at >= b) return true;
+            from = at + 1;
         }
-        return true;
     }
 
     private static String[] parseTableRow(String line) {
-        String t = line.trim();
-        if (t.startsWith("|")) t = t.substring(1);
-        if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
-        // Hand split on '|': String.split compiles a Pattern
-        // per row per paint on long streaming tables.
-        java.util.List<String> cells = new ArrayList<>();
-        int from = 0;
-        while (true) {
-            int at = t.indexOf('|', from);
-            if (at < 0) { cells.add(t.substring(from)); break; }
-            cells.add(t.substring(from, at));
-            from = at + 1;
+        // Bounds + exact-size array (306 hot-path8): trim()
+        // copied the row, the two pipe strips copied it
+        // again, and an ArrayList + toArray finished the
+        // job -- per row per stream paint. [a, b) is the
+        // trimmed row minus one leading/trailing pipe
+        // (the b > a guard keeps "|" -> [""] and
+        // "||" -> [""] exactly as the strip sequence did);
+        // cells are the only substrings left.
+        int a = 0, b = line.length();
+        while (a < b && line.charAt(a) <= ' ') a++;
+        while (b > a && line.charAt(b - 1) <= ' ') b--;
+        if (a < b && line.charAt(a) == '|') a++;
+        if (b > a && line.charAt(b - 1) == '|') b--;
+        int cells = 1;
+        for (int i = a; i < b; i++) {
+            if (line.charAt(i) == '|') cells++;
         }
-        return cells.toArray(new String[0]);
+        String[] out = new String[cells];
+        int from = a;
+        for (int c = 0; c < cells; c++) {
+            int at = c == cells - 1 ? -1 : line.indexOf('|', from);
+            if (at < 0 || at > b) {
+                out[c] = line.substring(from, b);
+            } else {
+                out[c] = line.substring(from, at);
+                from = at + 1;
+            }
+        }
+        return out;
     }
 
     private View tableView(java.util.List<String[]> rows,
@@ -8381,7 +10097,7 @@ public class AiActivity extends Activity {
         state.expandOccInMsg = occInMsg;
         state.expandTurnOcc = turnOcc;
         LinearLayout grid = Ui.col(this);
-        grid.setBackground(Ui.flatTint(this, Ui.BG));
+        grid.setBackground(Ui.flatHairline(this));
         grid.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
                 Ui.dp(this, 4), Ui.dp(this, 4));
         state.grid = grid;
@@ -8603,7 +10319,7 @@ public class AiActivity extends Activity {
     private int[] exactTableWidths(java.util.List<String[]> rows,
                                    int cols) {
         int[] measured = new int[cols];
-        int max = Ui.dp(this, TABLE_COL_MAX_DP);
+        int max = Ui.dp(this, tableColMaxDp298b());
         TextView headerProbe = Ui.text(this, "", 13, Ui.TEXT, true);
         TextView bodyProbe = Ui.text(this, "", 13, Ui.TEXT, false);
         int saturated = 0;
@@ -8857,7 +10573,7 @@ public class AiActivity extends Activity {
         }
         int want = (int) Math.ceil(textPx) + Ui.dp(this, 19);
         int min = Ui.dp(this, TABLE_COL_MIN_DP);
-        int max = Ui.dp(this, TABLE_COL_MAX_DP);
+        int max = Ui.dp(this, tableColMaxDp298b());
         want = Math.max(min, Math.min(max, want));
         int step = Ui.dp(this, 4);
         if (step > 1) want = (want + step - 1) / step * step;
@@ -8976,7 +10692,11 @@ public class AiActivity extends Activity {
                     11, Ui.BLUE_DARK, false);
             chip.setSingleLine(true);
             chip.setEllipsize(TextUtils.TruncateAt.END);
-            chip.setMaxWidth(Ui.dp(this, 190));
+            // 298b: source hosts truncated at 190dp on
+            // wide screens; the strip scrolls anyway.
+            chip.setMaxWidth(Ui.dp(this,
+                    Ui.columnCount(this) >= 3 ? 320
+                            : Ui.twoColumn(this) ? 260 : 190));
             chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 5),
                     Ui.dp(this, 12), Ui.dp(this, 5));
             chip.setMinHeight(Ui.dp(this, 44));
@@ -9016,6 +10736,7 @@ public class AiActivity extends Activity {
                     + pendingQuote.substring(pendingQuote.length() - 760);
         }
         if (!restoringDraft) scheduleDraftSave();
+        updateSendButton();
         if (quoteRow == null) return;
         if (pendingQuote.isEmpty()) {
             quoteRow.setVisibility(View.GONE);
@@ -9086,7 +10807,8 @@ public class AiActivity extends Activity {
         String key = dataUrl.length() + ":"
                 + dataUrl.substring(Math.max(0, dataUrl.length() - 64))
                         .hashCode();
-        android.graphics.Bitmap cached = thumbCache.get(key);
+        android.graphics.Bitmap cached;
+        synchronized (thumbCache) { cached = thumbCache.get(key); }
         if (cached != null) return cached;
         int comma = dataUrl.indexOf(',');
         if (comma < 0) return null;
@@ -9107,8 +10829,90 @@ public class AiActivity extends Activity {
         opts.inSampleSize = sample;
         android.graphics.Bitmap bitmap = android.graphics.BitmapFactory
                 .decodeByteArray(bytes, 0, bytes.length, opts);
-        if (bitmap != null) thumbCache.put(key, bitmap);
+        if (bitmap != null) {
+            putThumbCache(key, bitmap);
+        }
         return bitmap;
+    }
+
+    /**
+     * Fill an ImageView from the thumbnail cache, decoding on
+     * THUMB_EXEC on a miss (267, perf audit P1-6). The view tag
+     * carries the cache key so a recycled/rebuilt row never
+     * receives another image's bitmap; holder[0] (when given)
+     * receives the bitmap for tap-to-view. Decode failure hides
+     * the placeholder instead of leaving an empty box.
+     */
+    private void loadThumbAsync(ImageView image, String body,
+                                boolean pendingBody,
+                                android.graphics.Bitmap[] holder) {
+        if (body == null || body.isEmpty()) {
+            image.setVisibility(View.GONE);
+            return;
+        }
+        String key = (pendingBody ? "chip:" : "") + body.length() + ":"
+                + body.substring(Math.max(0, body.length() - 64)).hashCode();
+        image.setTag(key);
+        android.graphics.Bitmap cached;
+        synchronized (thumbCache) { cached = thumbCache.get(key); }
+        if (cached != null) {
+            if (holder != null) holder[0] = cached;
+            image.setImageBitmap(cached);
+            return;
+        }
+        THUMB_EXEC.execute(() -> {
+            android.graphics.Bitmap bitmap = null;
+            try {
+                bitmap = pendingBody ? decodePendingThumb(body)
+                        : decodeThumb(body);
+            } catch (Exception ignored) {
+            }
+            final android.graphics.Bitmap decoded = bitmap;
+            runOnUiThread(() -> {
+                if (!key.equals(image.getTag())) return;
+                if (decoded == null) {
+                    image.setVisibility(View.GONE);
+                    return;
+                }
+                if (holder != null) holder[0] = decoded;
+                image.setImageBitmap(decoded);
+            });
+        });
+    }
+
+    /** Tap-to-view for a pending attachment: decode off the UI
+     *  thread, sampled to at most ~2048px on the long side
+     *  (was a synchronous full-size decode, audit P1-6). */
+    private void showFullImageAsync(String body) {
+        THUMB_EXEC.execute(() -> {
+            android.graphics.Bitmap full = null;
+            try {
+                byte[] bytes = android.util.Base64.decode(
+                        body, android.util.Base64.NO_WRAP);
+                android.graphics.BitmapFactory.Options bounds =
+                        new android.graphics.BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                android.graphics.BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.length, bounds);
+                int sample = 1;
+                while (Math.max(bounds.outWidth, bounds.outHeight)
+                        / (sample * 2) >= 2048) {
+                    sample *= 2;
+                }
+                android.graphics.BitmapFactory.Options opts =
+                        new android.graphics.BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                full = android.graphics.BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.length, opts);
+            } catch (Exception ignored) {
+            }
+            final android.graphics.Bitmap shown = full;
+            runOnUiThread(() -> {
+                if (shown != null && !isFinishing() && !isDestroyed()) {
+                    showImageLarge(shown);
+                }
+            });
+        });
     }
 
     /** Full-screen image viewer: pinch zoom, drag, double-tap. */
@@ -9131,6 +10935,19 @@ public class AiActivity extends Activity {
                 Ui.dp(this, 44), Ui.dp(this, 44), Gravity.TOP | Gravity.END);
         closeP.topMargin = Ui.dp(this, 20);
         closeP.setMarginEnd(Ui.dp(this, 16));
+        // 298b: fullscreen viewer ignored cutout / side nav
+        // bar, so in landscape the close button could sit
+        // under the camera cutout. Pad the root by the safe
+        // insets (image letterboxes inside, close follows).
+        root.setOnApplyWindowInsetsListener(
+                (insetRoot298b, insets298b) -> {
+                    int[] safe298b = Ui.safeInsetsOf(insets298b);
+                    insetRoot298b.setPadding(safe298b[0],
+                            Math.max(0, insets298b
+                                    .getSystemWindowInsetTop()),
+                            safe298b[1], safe298b[2]);
+                    return insets298b;
+                });
         close.setOnClickListener(v -> dialog.dismiss());
         root.addView(close, closeP);
         final float[] scale = {1f};
@@ -9186,10 +11003,21 @@ public class AiActivity extends Activity {
             } else if (event.getActionMasked()
                     == android.view.MotionEvent.ACTION_MOVE
                     && scale[0] > 1f && event.getPointerCount() == 1) {
-                image.setTranslationX(image.getTranslationX()
-                        + event.getX() - lastX[0]);
-                image.setTranslationY(image.getTranslationY()
-                        + event.getY() - lastY[0]);
+                // 298b: unclamped pan could drag the image
+                // fully off-screen with no way back except
+                // double-tap. Clamp to the zoom overflow.
+                float maxTx298b = Math.max(0f,
+                        (scale[0] - 1f) * image.getWidth() / 2f);
+                float maxTy298b = Math.max(0f,
+                        (scale[0] - 1f) * image.getHeight() / 2f);
+                image.setTranslationX(Math.max(-maxTx298b,
+                        Math.min(maxTx298b,
+                                image.getTranslationX()
+                                        + event.getX() - lastX[0])));
+                image.setTranslationY(Math.max(-maxTy298b,
+                        Math.min(maxTy298b,
+                                image.getTranslationY()
+                                        + event.getY() - lastY[0])));
                 lastX[0] = event.getX();
                 lastY[0] = event.getY();
             }
@@ -9365,9 +11193,8 @@ public class AiActivity extends Activity {
     }
 
     private void copyText(String text, String toast) {
-        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("PyNova AI", text));
-        Ui.toast(this, toast);
+        Ui.toast(this, Ui.copyToClipboard(this, "PyNova AI", text)
+                ? toast : "内容太长，复制失败（超过剪贴板上限）");
     }
 
     private void insertIntoEditor(String code) {
@@ -9581,7 +11408,7 @@ public class AiActivity extends Activity {
         } catch (Exception ignored) {
         }
         if (conv.title == null || conv.title.isEmpty() || "新对话".equals(conv.title)) {
-            String firstLine = text.trim().split("\n")[0].trim();
+            String firstLine = firstLine(text.trim()).trim();
             conv.title = firstLine.length() > 24
                     ? firstLine.substring(0, 24) + "…" : firstLine;
         }
@@ -9653,12 +11480,18 @@ public class AiActivity extends Activity {
                 continue;
             }
             String text = contentText(m);
-            return text.contains("自检") || text.contains("检测缺陷")
-                    || text.contains("全面检测") || text.contains("查缺陷")
-                    || text.toLowerCase(java.util.Locale.ROOT)
-                            .contains("self_check")
-                    || text.toLowerCase(java.util.Locale.ROOT)
-                            .contains("self-check");
+            if (text.contains("自检") || text.contains("检测缺陷")
+                    || text.contains("全面检测")
+                    || text.contains("查缺陷")) {
+                return true;
+            }
+            // One lowercased copy (307 hot-path10): the old
+            // tail lowercased the whole (possibly huge) user
+            // message twice when the first ASCII probe
+            // missed, which is every ordinary send.
+            String lowerH10 = text.toLowerCase(java.util.Locale.ROOT);
+            return lowerH10.contains("self_check")
+                    || lowerH10.contains("self-check");
         }
         return false;
     }
@@ -10043,7 +11876,7 @@ public class AiActivity extends Activity {
                         }
                         if (live) {
                             updateSendButton();
-                            renderMessages();
+                            renderTerminalIncremental();
                             refreshDrawerList();
                             notifyReplyDone(fullText);
                         }
@@ -10143,7 +11976,7 @@ public class AiActivity extends Activity {
                             updateSendButton();
                             addNote("出错了：" + msg.replaceFirst("^TOOLS_UNSUPPORTED:\\s*", ""),
                                     Ui.RED);
-                            renderMessages();
+                            renderTerminalIncremental();
                         }
                         returnToAiChatIfNavigatedAway();
                     });
@@ -10190,7 +12023,7 @@ public class AiActivity extends Activity {
                 updateSendButton();
                 addNote("出错了：" + (t == null ? "未知错误"
                         : String.valueOf(t.getMessage())), Ui.RED);
-                renderMessages();
+                renderTerminalIncremental();
             }
             returnToAiChatIfNavigatedAway();
         });
@@ -10250,7 +12083,7 @@ public class AiActivity extends Activity {
             streamSegStart = streamBuf.length();
         }
         if (streamSeg != null && streamBody != null) {
-            if (segment.trim().isEmpty()) {
+            if (isBlankText(segment)) {
                 streamBody.removeView(streamSeg);
             } else {
                 // Seal with strict (non-live) parsing so the frozen
@@ -10512,6 +12345,20 @@ public class AiActivity extends Activity {
         else streamHandler.postDelayed(paint, wait);
     }
 
+    /** Live reasoning segment text (bounded tail, cleaned):
+     *  the one slice both reasoning paints and the expand
+     *  toggle read, so they can never disagree (299). */
+    private String liveReasoningText() {
+        String tail299;
+        synchronized (reasoningBuf) {
+            int from299 = Math.max(reasoningSegStart,
+                    reasoningBuf.length() - 13000);
+            tail299 = reasoningBuf.substring(
+                    Math.min(from299, reasoningBuf.length()));
+        }
+        return cleanNullRuns(tail299);
+    }
+
     private void scheduleReasoningRender(int gen) {
         AiActivity target = uiTarget();
         if (target != this) {
@@ -10522,39 +12369,45 @@ public class AiActivity extends Activity {
             if (reasoningRenderPending) return;
             reasoningRenderPending = true;
         }
-        long wait = 120 - (System.currentTimeMillis() - lastReasoningRenderAt);
+        // Expanded thinking re-lays-out up to 13k chars per
+        // paint: 200ms there, 120ms folded (title ticker
+        // only). Perf audit P1-7. Visibility is read here
+        // (stream thread) only to pick the interval; the
+        // paint itself re-checks on the UI thread.
+        long interval = thinkBody != null
+                && thinkBody.getVisibility() == View.VISIBLE
+                ? 200 : 120;
+        long wait = interval
+                - (System.currentTimeMillis() - lastReasoningRenderAt);
         Runnable paint = () -> {
             synchronized (reasoningBuf) { reasoningRenderPending = false; }
             if (gen != sendGen || isFinishing() || isDestroyed()) return;
             lastReasoningRenderAt = System.currentTimeMillis();
             // Folded (default): the body is GONE, only the title
-            // ticker + speed line update. Copying/scanning the
-            // whole live segment every 120ms was O(n^2) for text
-            // nobody sees; expanding repaints from the holder,
-            // which showLiveThinking keeps current below.
+            // ticker + speed line update. Once the thinking row
+            // exists, copying up to 13k chars + cleanNullRuns
+            // scan every 120ms only refreshed the expand holder
+            // for text nobody sees (299 hot-path); the toggle
+            // now pulls the fresh segment from the buffer when
+            // the user actually expands (showLiveThinking).
+            // The first paint still goes through in full: it
+            // creates the row.
             if (thinkBody == null
                     || thinkBody.getVisibility() != View.VISIBLE) {
-                String tail;
-                synchronized (reasoningBuf) {
-                    int from = Math.max(reasoningSegStart,
-                            reasoningBuf.length() - 13000);
-                    tail = reasoningBuf.substring(
-                            Math.min(from, reasoningBuf.length()));
+                if (thinkCard != null) {
+                    updateStreamSpeed();
+                    if (nearBottom && !followSuspended) {
+                        followStreamScroll();
+                    }
+                    return;
                 }
                 try {
-                    showLiveThinking(gen, cleanNullRuns(tail));
+                    showLiveThinking(gen, liveReasoningText());
                 } catch (Throwable ignored) { }
                 return;
             }
-            String snapshot;
-            synchronized (reasoningBuf) {
-                int from = Math.max(reasoningSegStart,
-                        reasoningBuf.length() - 13000);
-                snapshot = reasoningBuf.substring(
-                        Math.min(from, reasoningBuf.length()));
-            }
             try {
-                showLiveThinking(gen, cleanNullRuns(snapshot));
+                showLiveThinking(gen, liveReasoningText());
             } catch (Throwable ignored) {
                 // Rendering must never kill the turn.
             }
@@ -10623,35 +12476,56 @@ public class AiActivity extends Activity {
                 ? streamFirstTokenAt : turnStartedAt;
         long elapsed = started > 0
                 ? System.currentTimeMillis() - started : 0;
+        int stepsH8 = Math.max(1, liveSteps);
+        long rateH8 = hasUsage && elapsed > 0 && out > 0
+                ? Math.round(out * 1000.0 / elapsed) : -1;
+        long waitH8 = -1;
+        if (streamLen == 0 && reasoningLen == 0
+                && turnStartedAt > 0) {
+            long waitSec = (System.currentTimeMillis()
+                    - turnStartedAt) / 1000;
+            if (waitSec >= 3) waitH8 = waitSec;
+        }
+        long cachedH8 = hasUsage && turnCachedTokens > 0
+                ? Math.min(turnCachedTokens, context) : -1;
+        if (speedViewH8 == streamSpeed
+                && speedStepsH8 == stepsH8
+                && speedRateH8 == rateH8
+                && speedHasUsageH8 == hasUsage
+                && speedContextH8 == context
+                && speedWaitH8 == waitH8
+                && speedCachedH8 == cachedH8) {
+            return;
+        }
         StringBuilder sb = new StringBuilder();
-        sb.append(Math.max(1, liveSteps)).append(" 步 · ");
-        if (hasUsage && elapsed > 0 && out > 0) {
-            sb.append(Math.round(out * 1000.0 / elapsed))
-                    .append(" tok/s · ");
+        sb.append(stepsH8).append(" 步 · ");
+        if (rateH8 >= 0) {
+            sb.append(rateH8).append(" tok/s · ");
         } else {
             sb.append("— tok/s · ");
         }
         sb.append("上下文 ").append(hasUsage
                 ? formatCount(context) : "—");
-        if (streamLen == 0 && reasoningLen == 0
-                && turnStartedAt > 0) {
-            long waitSec = (System.currentTimeMillis()
-                    - turnStartedAt) / 1000;
-            if (waitSec >= 3) {
-                sb.append(" · 等待模型返回 ").append(waitSec)
-                        .append("s");
-            }
+        if (waitH8 >= 0) {
+            sb.append(" · 等待模型返回 ").append(waitH8)
+                    .append("s");
         }
-        if (hasUsage && turnCachedTokens > 0) {
+        if (cachedH8 >= 0) {
             sb.append("（已缓存 ")
-                    .append(formatCount(Math.min(
-                            turnCachedTokens, context)))
+                    .append(formatCount(cachedH8))
                     .append("）");
         }
         String line = sb.toString();
         if (!line.contentEquals(streamSpeed.getText())) {
             streamSpeed.setText(line);
         }
+        speedViewH8 = streamSpeed;
+        speedStepsH8 = stepsH8;
+        speedRateH8 = rateH8;
+        speedHasUsageH8 = hasUsage;
+        speedContextH8 = context;
+        speedWaitH8 = waitH8;
+        speedCachedH8 = cachedH8;
     }
 
     /** Paint the latest streamed segment plus the cursor. */
@@ -10690,7 +12564,7 @@ public class AiActivity extends Activity {
             renderStreamBlocksLive(tail, segLen, 0);
             return;
         }
-        if (tail.trim().isEmpty()) {
+        if (isBlankText(tail)) {
             // Sealed text followed by nothing but whitespace: the
             // cursor belongs on the last sealed block, which the
             // tail-only diff must not touch. Rare (a long blank
@@ -10855,6 +12729,8 @@ public class AiActivity extends Activity {
         }
     }
 
+    private int streamBlockMarginPx = -1;
+
     private void applyStreamBlockMargin(View view, int index) {
         if (view == null) return;
         ViewGroup.LayoutParams raw = view.getLayoutParams();
@@ -10862,7 +12738,12 @@ public class AiActivity extends Activity {
         LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) raw;
         // Table grids carry their own margins from tableView.
         if (view instanceof HorizontalScrollView) return;
-        int top = index == 0 ? 0 : Ui.dp(this, 6);
+        // Margin px cached (293 hot-path): this runs for
+        // every block on every stream paint.
+        if (streamBlockMarginPx < 0) {
+            streamBlockMarginPx = Ui.dp(this, 6);
+        }
+        int top = index == 0 ? 0 : streamBlockMarginPx;
         if (p.topMargin != top) {
             p.topMargin = top;
             view.setLayoutParams(p);
@@ -11288,7 +13169,10 @@ public class AiActivity extends Activity {
                                                 int baseBlocks,
                                                 int snapshotBase) {
         List<StreamBlock> blocks = new ArrayList<>();
-        if (snapshot == null || snapshot.trim().isEmpty()) {
+        // isBlankText scans in place (296 hot-path):
+        // snapshot.trim() copied the whole unsealed tail
+        // (KBs) on every stream paint just to test emptiness.
+        if (snapshot == null || isBlankText(snapshot)) {
             StreamBlock placeholder = new StreamBlock();
             placeholder.placeholder = true;
             placeholder.key = "思考中…";
@@ -11311,13 +13195,13 @@ public class AiActivity extends Activity {
                     lastLine ? len : nl);
             int nextCursor = lastLine ? len + 1 : nl + 1;
             if (live && !inFence && lastLine
-                    && line.trim().equals("|")) {
+                    && isTrimmedPipe(line)) {
                 // Lone pipe starting the next row: don't flash a
                 // raw "|" line under the grid for one paint.
                 cursor = nextCursor;
                 continue;
             }
-            if (line.trim().startsWith("```")) {
+            if (trimmedStartsWithFence(line)) {
                 inFence = !inFence;
                 if (textRunStart < 0) textRunStart = cursor;
                 appendStreamLine(text, line);
@@ -11465,6 +13349,17 @@ public class AiActivity extends Activity {
         int base = Math.max(0, runStart) + lead;
         StreamBlock prev = null;
         int start = 0;
+        // Incremental fence parity (306 hot-path8):
+        // fenceParity(value, upto) rescanned from offset 0
+        // for every chunk (twice per chunk), so a long
+        // unsealed tail cost O(chunks x tail) indexOf scans
+        // per stream paint. Chunk bounds only move forward,
+        // so one greedy scan state (next search offset +
+        // parity) advanced to each bound reproduces
+        // fenceParity exactly, including its step-3
+        // alignment inside runs of backticks.
+        int fenceScanH8 = 0;
+        boolean fenceParityH8 = false;
         while (start < value.length()) {
             int end = streamChunkEnd(value, start);
             String chunk = value.substring(start, end).trim();
@@ -11472,8 +13367,28 @@ public class AiActivity extends Activity {
                 // Chunk cut inside a fence: re-wrap so the live
                 // renderer treats it as code. The final render
                 // re-parses in full, so display stays canonical.
-                boolean fenceBefore = fenceParity(value, start);
-                boolean fenceAfter = fenceParity(value, end);
+                while (true) {
+                    int atH8 = value.indexOf("```", fenceScanH8);
+                    if (atH8 < 0) {
+                        fenceScanH8 = value.length();
+                        break;
+                    }
+                    if (atH8 >= start) break;
+                    fenceParityH8 = !fenceParityH8;
+                    fenceScanH8 = atH8 + 3;
+                }
+                boolean fenceBefore = fenceParityH8;
+                while (true) {
+                    int atH8 = value.indexOf("```", fenceScanH8);
+                    if (atH8 < 0) {
+                        fenceScanH8 = value.length();
+                        break;
+                    }
+                    if (atH8 >= end) break;
+                    fenceParityH8 = !fenceParityH8;
+                    fenceScanH8 = atH8 + 3;
+                }
+                boolean fenceAfter = fenceParityH8;
                 if (fenceBefore && !chunk.startsWith("```")) {
                     chunk = "```\n" + chunk;
                 }
@@ -11494,17 +13409,6 @@ public class AiActivity extends Activity {
             while (start < value.length()
                     && value.charAt(start) == '\n') start++;
         }
-    }
-
-    private static boolean fenceParity(String value, int upto) {
-        int fences = 0, scan = 0;
-        while (true) {
-            int at = value.indexOf("```", scan);
-            if (at < 0 || at >= upto) break;
-            fences++;
-            scan = at + 3;
-        }
-        return fences % 2 == 1;
     }
 
     private static int streamChunkEnd(String value, int start) {
@@ -11558,10 +13462,19 @@ public class AiActivity extends Activity {
 
     /** Half-typed separator row, e.g. "| --- | -" (last line only). */
     private static boolean isPartialTableSeparator(String line) {
-        String t = line == null ? "" : line.trim();
-        if (!t.startsWith("|") || !t.contains("--")) return false;
-        for (int i = 0; i < t.length(); i++) {
-            char c = t.charAt(i);
+        // Trim bounds in place (296 hot-path), same semantics
+        // as the old line.trim() copy: leading/trailing chars
+        // <= ' ' are outside [a, b), inner chars must still be
+        // exactly | - : or space (an inner tab still fails).
+        if (line == null) return false;
+        int a = 0, b = line.length();
+        while (a < b && line.charAt(a) <= ' ') a++;
+        while (b > a && line.charAt(b - 1) <= ' ') b--;
+        if (a >= b || line.charAt(a) != '|') return false;
+        int dash = line.indexOf("--", a);
+        if (dash < 0 || dash > b - 2) return false;
+        for (int i = a; i < b; i++) {
+            char c = line.charAt(i);
             if (c != '|' && c != '-' && c != ':' && c != ' ') return false;
         }
         return true;
@@ -11576,19 +13489,44 @@ public class AiActivity extends Activity {
     private static boolean isStreamTableDataRow(String line,
                                                 boolean partialLast) {
         if (isTableRow(line)) return true;
-        if (!partialLast) return false;
-        String t = line == null ? "" : line.trim();
-        if (!t.startsWith("|") || t.length() < 2) return false;
-        return !isPartialTableSeparator(t)
-                && !t.replace("|", "").trim().isEmpty();
+        if (!partialLast || line == null) return false;
+        // Trim bounds in place (296 hot-path): the old body
+        // trim-copied the row, then replace("|","") copied it
+        // again and trim() a third time, per table row per
+        // paint. "Pipes removed, then trimmed, is non-empty"
+        // is exactly: some char in [a, b) is neither '|' nor
+        // <= ' '.
+        int a = 0, b = line.length();
+        while (a < b && line.charAt(a) <= ' ') a++;
+        while (b > a && line.charAt(b - 1) <= ' ') b--;
+        if (b - a < 2 || line.charAt(a) != '|') return false;
+        if (isPartialTableSeparator(line)) return false;
+        for (int i = a; i < b; i++) {
+            char c = line.charAt(i);
+            if (c != '|' && c > ' ') return true;
+        }
+        return false;
     }
 
     private SpannableStringBuilder renderStreamMarkdown(String content) {
         SpannableStringBuilder out = new SpannableStringBuilder();
-        String[] parts = content.split("```", -1);
-        for (int i = 0; i < parts.length; i++) {
+        // Manual fence walk (303 hot-path6): this runs on
+        // every stream paint of the changed block, and
+        // split("```") plus two replaceFirst calls recompiled
+        // three regexes per paint. Segments and the newline
+        // stripping below are exactly the old semantics:
+        // leading newlines dropped on parts after a fence,
+        // trailing newline run collapsed to one on parts
+        // before a fence (all-newline part before a fence
+        // becomes one newline; after a fence it becomes "").
+        int partFromH6 = 0;
+        for (int i = 0; ; i++) {
+            int fenceAtH6 = content.indexOf("```", partFromH6);
+            int partToH6 = fenceAtH6 < 0
+                    ? content.length() : fenceAtH6;
             if (i % 2 == 1) {
-                String block = parts[i];
+                String block = content.substring(
+                        partFromH6, partToH6);
                 int nl = block.indexOf('\n');
                 if (nl >= 0) {
                     String first = block.substring(0, nl).trim();
@@ -11611,11 +13549,57 @@ public class AiActivity extends Activity {
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
             } else {
-                String text = parts[i];
-                if (i > 0) text = text.replaceFirst("^\\n+", "");
-                if (i < parts.length - 1) text = text.replaceFirst("\\n+$", "\n");
-                if (!text.isEmpty()) out.append(parseInline(text));
+                int aH6 = partFromH6;
+                int bH6 = partToH6;
+                if (i > 0) {
+                    while (aH6 < bH6
+                            && content.charAt(aH6) == '\n') aH6++;
+                }
+                String textH6 = null;
+                if (fenceAtH6 >= 0) {
+                    // "$" also matches before a final line
+                    // terminator, so a part ending "\n\n\r"
+                    // collapsed to "\n\r" under the old regex;
+                    // keep that exact result.
+                    int effH6 = bH6;
+                    if (effH6 - aH6 >= 2
+                            && content.charAt(effH6 - 2) == '\r'
+                            && content.charAt(effH6 - 1) == '\n') {
+                        effH6 -= 2;
+                    } else if (effH6 > aH6) {
+                        char lastH6 = content.charAt(effH6 - 1);
+                        if (lastH6 == '\r' || lastH6 == '\u0085'
+                                || lastH6 == '\u2028'
+                                || lastH6 == '\u2029') {
+                            effH6--;
+                        }
+                    }
+                    int eH6 = effH6;
+                    while (eH6 > aH6
+                            && content.charAt(eH6 - 1) == '\n') {
+                        eH6--;
+                    }
+                    if (eH6 < effH6) {
+                        if (effH6 < bH6 && effH6 - eH6 > 1) {
+                            textH6 = content.substring(aH6,
+                                    eH6 + 1)
+                                    + content.substring(
+                                            effH6, bH6);
+                        } else if (effH6 == bH6) {
+                            // Keep one trailing newline.
+                            bH6 = eH6 + 1;
+                        }
+                    }
+                }
+                if (textH6 == null && bH6 > aH6) {
+                    textH6 = content.substring(aH6, bH6);
+                }
+                if (textH6 != null && !textH6.isEmpty()) {
+                    out.append(parseInline(textH6));
+                }
             }
+            if (fenceAtH6 < 0) break;
+            partFromH6 = fenceAtH6 + 3;
         }
         return out;
     }
@@ -11719,6 +13703,17 @@ public class AiActivity extends Activity {
             View.OnClickListener toggleLive = v -> toggleInPlace(card, () -> {
                 openHolder[0] = !openHolder[0];
                 if (openHolder[0]) {
+                    // Folded paints no longer keep the holder
+                    // current (299 hot-path): pull the fresh
+                    // segment on expand, but only while this
+                    // is still the live row -- a sealed row's
+                    // segment is final in the holder and
+                    // reasoningSegStart has moved past it.
+                    if (thinkCard == card) {
+                        shownHolder[0] =
+                                displayReasoning(liveReasoningText());
+                        lastThinkShown = shownHolder[0];
+                    }
                     liveBody.setText(boundedThinkText(shownHolder[0]));
                 }
                 liveBody.setVisibility(openHolder[0]
@@ -11732,7 +13727,7 @@ public class AiActivity extends Activity {
             if (index >= 0) streamBody.addView(thinkCard, index);
             else streamBody.addView(thinkCard);
             ensureStreamSpeedLast();
-            tickThinking(gen, card, thinkTitle);
+            tickThinking(gen, card, thinkTitle, -1);
         }
         // reasoning is already just the live segment (the caller
         // slices it out of the shared buffer).
@@ -11760,7 +13755,7 @@ public class AiActivity extends Activity {
     }
 
     private void tickThinking(int gen, LinearLayout card,
-                              TextView title) {
+                              TextView title, long lastSeconds) {
         if (title == null) return;
         long startedAt = thinkStartAt;
         title.postDelayed(() -> {
@@ -11770,8 +13765,13 @@ public class AiActivity extends Activity {
                     || isDestroyed() || title.getParent() == null) return;
             long seconds = Math.max(0,
                     (System.currentTimeMillis() - startedAt) / 1000);
-            title.setText("思考中… " + seconds + " 秒");
-            tickThinking(gen, card, title);
+            // Tick is 500ms but the label is whole seconds
+            // (296 hot-path): half the ticks re-set the same
+            // text and re-laid-out the thinking row.
+            if (seconds != lastSeconds) {
+                title.setText("思考中… " + seconds + " 秒");
+            }
+            tickThinking(gen, card, title, seconds);
         }, 500);
     }
 
@@ -11783,8 +13783,21 @@ public class AiActivity extends Activity {
     private void collapseThinking() {
         if (thinkCard == null || thinkDone) return;
         thinkDone = true;
+        // Final holder refresh (299 hot-path): folded paints
+        // no longer keep it current, so seal the complete
+        // segment into the holder before advancing the
+        // segment start -- expanding the sealed row later
+        // must show the whole reasoning, not the first
+        // paint. Atomic with the start advance so a token
+        // landing in between is in exactly one segment.
         synchronized (reasoningBuf) {
+            thinkShownHolder[0] =
+                    displayReasoning(liveReasoningText());
             reasoningSegStart = reasoningBuf.length();
+        }
+        if (thinkOpenHolder[0] && thinkBody != null) {
+            thinkBody.setText(
+                    boundedThinkText(thinkShownHolder[0]));
         }
         long seconds = thinkStartAt > 0
                 ? Math.max(1, (System.currentTimeMillis()
@@ -11970,7 +13983,7 @@ public class AiActivity extends Activity {
                 if ("system".equals(msg.optString("role", ""))
                         && contentStartsWith(msg, NOTE_PREFIX)) continue;
                 if (msg.optBoolean("_partial", false)
-                        && contentText(msg).trim().isEmpty()) continue;
+                        && isBlankText(contentText(msg))) continue;
                 sendableCount++;
             }
             JSONArray trimmedRefs = trimmedHistoryRefs();
@@ -12495,7 +14508,7 @@ public class AiActivity extends Activity {
         AiGenerationService.stop(getApplicationContext());
         if (!isFinishing() && !isDestroyed()) {
             updateSendButton();
-            renderMessages();
+            renderTerminalIncremental();
         }
         returnToAiChatIfNavigatedAway();
     }
@@ -13037,11 +15050,19 @@ public class AiActivity extends Activity {
             diffView.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
                     Ui.dp(this, 12), Ui.dp(this, 10));
             ScrollView diffScroll = new ScrollView(this);
-            diffScroll.setBackground(Ui.flatTint(this, Ui.BG));
+            diffScroll.setBackground(Ui.flatHairline(this));
             diffScroll.addView(diffView);
-            int lines = shown.split("\n", -1).length;
-            int height = Math.min(Ui.dp(this, 320),
-                    Math.max(Ui.dp(this, 90), Ui.dp(this, lines * 17 + 20)));
+            int lines = countNewlines(shown) + 1;
+            // Height follows the window (296): a fixed 320dp
+            // diff nested-scrolled inside the dialog body in
+            // phone landscape and wasted tablet height.
+            int height = Math.min(
+                    Math.min(Ui.dp(this, 440),
+                            (int) (Ui.windowHeightPx(this)
+                                    * (Ui.isCompactHeight(this)
+                                            ? 0.42f : 0.52f))),
+                    Math.max(Ui.dp(this, 90),
+                            Ui.dp(this, lines * 17 + 20)));
             LinearLayout.LayoutParams dp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, height);
             dp.topMargin = Ui.dp(this, 12);
             content.addView(diffScroll, dp);
@@ -13133,11 +15154,16 @@ public class AiActivity extends Activity {
             detailView.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
                     Ui.dp(this, 12), Ui.dp(this, 10));
             ScrollView detailScroll = new ScrollView(this);
-            detailScroll.setBackground(Ui.flatTint(this, Ui.BG));
+            detailScroll.setBackground(Ui.flatHairline(this));
             detailScroll.addView(detailView);
-            int lines = (detail == null ? "" : detail).split("\n", -1).length;
-            int height = Math.min(Ui.dp(this, 280),
-                    Math.max(Ui.dp(this, 72), Ui.dp(this, lines * 22 + 30)));
+            int lines = countNewlines(detail == null ? "" : detail) + 1;
+            int height = Math.min(
+                    Math.min(Ui.dp(this, 400),
+                            (int) (Ui.windowHeightPx(this)
+                                    * (Ui.isCompactHeight(this)
+                                            ? 0.42f : 0.52f))),
+                    Math.max(Ui.dp(this, 72),
+                            Ui.dp(this, lines * 22 + 30)));
             content.addView(detailScroll,
                     Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, height));
             String category = BuiltinTools.categoryOf(tool);
@@ -13343,27 +15369,45 @@ public class AiActivity extends Activity {
         });
     }
 
+    private int fabNearPx = -1;
+    private int fabResumePx = -1;
+
     private void updateFab() {
         if (scroll == null || fab == null) return;
         View child = scroll.getChildCount() > 0 ? scroll.getChildAt(0) : null;
         if (child == null) return;
+        // Density-fixed thresholds (292): two dp() calls per
+        // scroll frame; computed once per activity.
+        if (fabNearPx < 0) {
+            fabNearPx = Ui.dp(this, 240);
+            fabResumePx = Ui.dp(this, 24);
+        }
         int distance = child.getHeight() - (scroll.getScrollY() + scroll.getHeight());
-        nearBottom = distance < Ui.dp(this, 240);
+        nearBottom = distance < fabNearPx;
         // Only the user's own scroll back to the bottom (or the
         // FAB) resumes auto-follow; merely being near the bottom
         // after an expand must not re-arm it.
-        if (distance < Ui.dp(this, 24) && userTouchingScroll) {
+        if (distance < fabResumePx && userTouchingScroll) {
             followSuspended = false;
         }
         boolean show = !nearBottom;
+        // Scroll events fire per frame: only touch the view /
+        // animator on an actual show<->hide flip. Re-cancelling
+        // and re-setting every frame wasted the scroll frame,
+        // and re-starting the fade-out on every event near the
+        // bottom kept pushing its end back.
+        if (show == fabShown) return;
+        fabShown = show;
         if (show) {
             fab.animate().cancel();
             fab.setTranslationX(0f);
             fab.setVisibility(View.VISIBLE);
             fab.setAlpha(1f);
-        } else if (!show && fab.getVisibility() == View.VISIBLE) {
+        } else if (fab.getVisibility() == View.VISIBLE) {
             fab.animate().alpha(0f).setDuration(160)
-                    .withEndAction(() -> fab.setVisibility(View.GONE)).start();
+                    .withEndAction(() -> {
+                        if (!fabShown) fab.setVisibility(View.GONE);
+                    }).start();
         }
     }
 
@@ -13485,39 +15529,106 @@ public class AiActivity extends Activity {
                 : flat;
     }
 
-    /** Compact counts: 9,642 / 9.8万 / 1.2亿. */
+    /** Compact counts: 9,642 / 9.8万 / 1.2亿. Integer
+     *  arithmetic (293 hot-path): updateStreamSpeed calls
+     *  this twice per stream paint / blink tick and
+     *  String.format re-parsed its pattern each time.
+     *  Rounding is HALF_UP exactly like %.0f/%.1f/%.2f. */
     private static String formatCount(long n) {
-        if (n < 10000) return String.format(Locale.US, "%,d", n);
-        if (n < 100000000L) {
+        if (n < 0) {
+            // Counts are never negative; keep the exact old
+            // formatting for that unreachable case.
+            if (n >= -9999) return String.format(Locale.US, "%,d", n);
             double v = n / 10000.0;
-            return (v >= 100 ? String.format(Locale.US, "%.0f", v)
-                    : trimZero(String.format(Locale.US, "%.1f", v))) + "万";
+            return trimZero(String.format(Locale.US, "%.1f", v)) + "万";
         }
-        double v = n / 100000000.0;
-        return trimZero(String.format(Locale.US, "%.2f", v)) + "亿";
+        if (n < 10000) {
+            if (n < 1000 && n > -1000) return Long.toString(n);
+            String digits = Long.toString(Math.abs(n));
+            StringBuilder sb = new StringBuilder();
+            if (n < 0) sb.append('-');
+            int first = digits.length() % 3;
+            if (first > 0) sb.append(digits, 0, first);
+            for (int i = first; i < digits.length(); i += 3) {
+                if (sb.length() > (n < 0 ? 1 : 0)) sb.append(',');
+                sb.append(digits, i, i + 3);
+            }
+            return sb.toString();
+        }
+        if (n < 100000000L) {
+            if (n >= 1000000L) {
+                return ((n + 5000) / 10000) + "万";
+            }
+            long tenths = (n + 500) / 1000;
+            return tenths % 10 == 0
+                    ? (tenths / 10) + "万"
+                    : (tenths / 10) + "." + (tenths % 10) + "万";
+        }
+        long hundredths = (n + 500000) / 1000000;
+        long frac = hundredths % 100;
+        if (frac == 0) return (hundredths / 100) + "亿";
+        if (frac % 10 == 0) {
+            return (hundredths / 100) + "." + (frac / 10) + "亿";
+        }
+        return (hundredths / 100) + "."
+                + (frac < 10 ? "0" : "") + frac + "亿";
+    }
+
+    /** split("\\n", -1).length - 1 without allocating every
+     *  line (291 hot-path: attachment/diff/detail cards only
+     *  need the count, on bodies that can be 100k+ chars). */
+    private static int countNewlines(String s) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '\n') n++;
+        }
+        return n;
+    }
+
+    /** split("\\n", ...)[0] without the array (291 hot-path). */
+    private static String firstLine(String s) {
+        int nl = s.indexOf('\n');
+        return nl < 0 ? s : s.substring(0, nl);
     }
 
     private static String trimZero(String v) {
-        if (v.contains(".")) {
-            v = v.replaceAll("0+$", "").replaceAll("\\.$", "");
-        }
-        return v;
+        // Manual (291 hot-path): two regex replaceAll calls
+        // (two Pattern compiles) per usage-count render.
+        int dot = v.indexOf('.');
+        if (dot < 0) return v;
+        int end = v.length();
+        while (end > dot + 1 && v.charAt(end - 1) == '0') end--;
+        if (end == dot + 1) end = dot;
+        return end == v.length() ? v : v.substring(0, end);
     }
+
+    // ThreadLocal formatters (291 hot-path): formatTime runs
+    // per drawer row on every drawer open/search keystroke
+    // and constructed a SimpleDateFormat (pattern compile)
+    // plus a Date per row. Same patterns/locale/output.
+    private static final ThreadLocal<SimpleDateFormat> FMT_HM =
+            ThreadLocal.withInitial(() ->
+                    new SimpleDateFormat("HH:mm", Locale.CHINA));
+    private static final ThreadLocal<SimpleDateFormat> FMT_MD_HM =
+            ThreadLocal.withInitial(() ->
+                    new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA));
+    private static final ThreadLocal<SimpleDateFormat> FMT_YMD =
+            ThreadLocal.withInitial(() ->
+                    new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA));
 
     private String formatTime(long time) {
         if (time <= 0) return "";
         int group = groupOf(time);
         if (group == 0) {
-            return new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(time));
+            return FMT_HM.get().format(time);
         }
         if (group == 1) {
-            return "昨天 " + new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(time));
+            return "昨天 " + FMT_HM.get().format(time);
         }
         Calendar now = Calendar.getInstance();
         Calendar then = Calendar.getInstance();
         then.setTimeInMillis(time);
-        String pattern = now.get(Calendar.YEAR) == then.get(Calendar.YEAR)
-                ? "MM-dd HH:mm" : "yyyy-MM-dd";
-        return new SimpleDateFormat(pattern, Locale.CHINA).format(new Date(time));
+        return (now.get(Calendar.YEAR) == then.get(Calendar.YEAR)
+                ? FMT_MD_HM.get() : FMT_YMD.get()).format(time);
     }
 }

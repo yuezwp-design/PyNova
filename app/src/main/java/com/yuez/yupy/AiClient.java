@@ -995,7 +995,7 @@ public final class AiClient {
                 base64 = base64.substring(comma + 1).trim();
             }
         }
-        base64 = base64.replaceAll("\\s+", "");
+        base64 = stripWhitespace302(base64);
         if (!isPlausibleBase64(base64)) return;
         int used = 0;
         for (ToolImage existing : out) used += existing.base64.length();
@@ -1010,6 +1010,35 @@ public final class AiClient {
         out.add(new ToolImage(name, mime, base64));
     }
 
+    /** s.replaceAll("\\s+", "") without the regex engine
+     *  over a possibly multi-MB payload (302 hot-path
+     *  batch 5): \\s is [ \t\n\u000B\f\r]; the common
+     *  no-whitespace payload returns as-is, no copy. */
+    private static String stripWhitespace302(String s) {
+        int firstWs302 = -1;
+        for (int i302 = 0; i302 < s.length(); i302++) {
+            char c302 = s.charAt(i302);
+            if (c302 == ' ' || c302 == '\t' || c302 == '\n'
+                    || c302 == '\u000B' || c302 == '\f'
+                    || c302 == '\r') {
+                firstWs302 = i302;
+                break;
+            }
+        }
+        if (firstWs302 < 0) return s;
+        StringBuilder clean302 = new StringBuilder(s.length());
+        clean302.append(s, 0, firstWs302);
+        for (int i302 = firstWs302 + 1; i302 < s.length(); i302++) {
+            char c302 = s.charAt(i302);
+            if (!(c302 == ' ' || c302 == '\t' || c302 == '\n'
+                    || c302 == '\u000B' || c302 == '\f'
+                    || c302 == '\r')) {
+                clean302.append(c302);
+            }
+        }
+        return clean302.toString();
+    }
+
     private static boolean isPlausibleBase64(String s) {
         if (s == null || s.length() < 64) return false;
         for (int i = 0; i < s.length(); i++) {
@@ -1021,6 +1050,13 @@ public final class AiClient {
         }
         return true;
     }
+
+    // Compiled once (302): the defensive sweep recompiled
+    // this per tool result carrying a base64 payload.
+    private static final java.util.regex.Pattern
+            BASE64_SWEEP_P302 = java.util.regex.Pattern.compile(
+                    "(\"base64\"\\s*:\\s*\")"
+                            + "[A-Za-z0-9+/=_\\-\\s]{200,}(\")");
 
     /**
      * Tool result with every image base64 payload replaced by a
@@ -1056,8 +1092,7 @@ public final class AiClient {
             }
         }
         if (result.contains("\"base64\"")) {
-            return result.replaceAll(
-                    "(\"base64\"\\s*:\\s*\")[A-Za-z0-9+/=_\\-\\s]{200,}(\")",
+            return BASE64_SWEEP_P302.matcher(result).replaceAll(
                     "$1[图片已回传]$2");
         }
         return result;
@@ -2185,23 +2220,72 @@ public final class AiClient {
         }
     }
 
-    private static String readBoundedLine(BufferedReader reader)
-            throws Exception {
-        StringBuilder line = new StringBuilder();
-        int ch;
-        boolean any = false;
-        while ((ch = reader.read()) >= 0) {
-            any = true;
-            if (ch == '\n') break;
-            if (ch != '\r') {
-                line.append((char) ch);
-                if (line.length() > 8_000_000) {
-                    throw new java.io.IOException(
-                            "响应单行过大，已中止读取");
+    /**
+     * Block line reader for the SSE stream (300 hot-path
+     * batch 3): BufferedReader.read() is synchronized per
+     * char, so a long stream paid one locked virtual call
+     * per character. This fills an 8k char block per read
+     * and appends whole runs between \r/\n. Semantics are
+     * the old readBoundedLine's exactly: \r dropped
+     * anywhere, \n ends the line, EOF returns the partial
+     * line if any char was seen (even a lone \r), null at
+     * clean EOF, and a line over 8M chars throws.
+     */
+    private static final class LineReader300 {
+        private final BufferedReader reader;
+        private final char[] buf = new char[8192];
+        private int pos;
+        private int len;
+        // Reused across lines (302 hot-path batch 5): a
+        // fresh StringBuilder (16-char array, grown by
+        // copying) was allocated per SSE chunk. Sequential
+        // single-thread use only, as before; an oversized
+        // line's capacity is dropped instead of retained
+        // for the rest of the stream.
+        private StringBuilder line302 = new StringBuilder(256);
+
+        LineReader300(BufferedReader reader) {
+            this.reader = reader;
+        }
+
+        String readLine300() throws Exception {
+            if (line302.capacity() > 65536) {
+                line302 = new StringBuilder(256);
+            }
+            line302.setLength(0);
+            StringBuilder line = line302;
+            boolean any = pos < len;
+            while (true) {
+                if (pos >= len) {
+                    len = reader.read(buf);
+                    pos = 0;
+                    if (len < 0) {
+                        len = 0;
+                        return any ? line.toString() : null;
+                    }
+                    if (len == 0) continue;
+                    any = true;
+                }
+                int runStart = pos;
+                while (pos < len) {
+                    char c = buf[pos];
+                    if (c == '\n' || c == '\r') break;
+                    pos++;
+                }
+                if (pos > runStart) {
+                    line.append(buf, runStart, pos - runStart);
+                    if (line.length() > 8_000_000) {
+                        throw new java.io.IOException(
+                                "响应单行过大，已中止读取");
+                    }
+                }
+                if (pos < len) {
+                    char c = buf[pos++];
+                    if (c == '\n') return line.toString();
+                    // \r: dropped, keep scanning this line.
                 }
             }
         }
-        return any ? line.toString() : null;
     }
 
     private RoundResult readStream(HttpURLConnection conn, Callback cb) throws Exception {
@@ -2213,14 +2297,24 @@ public final class AiClient {
         boolean sawSse = false;
         boolean sawDone = false;
         boolean streamError = false;
+        boolean anthropic300 = false;
+        boolean responses300 = false;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 conn.getInputStream(), StandardCharsets.UTF_8), 8192)) {
             String line;
+            LineReader300 lineReader300 = new LineReader300(reader);
+            // Protocol kind is fixed by the request that opened
+            // this stream (300 batch 3): anthropicApi()/
+            // responseApi() re-lowercased the protocol string
+            // on every chunk.
+            anthropic300 = anthropicApi();
+            responses300 = !anthropic300 && provider != null
+                    && provider.responseApi;
             long streamChars = 0;
             StringBuilder pendingData = new StringBuilder();
             boolean fromPending = false;
             boolean firstLine = true;
-            while ((line = readBoundedLine(reader)) != null) {
+            while ((line = lineReader300.readLine300()) != null) {
                 streamChars += line.length() + 1L;
                 if (streamChars > MAX_STREAM_CHARS) {
                     throw new java.io.IOException(
@@ -2232,17 +2326,39 @@ public final class AiClient {
                 }
                 if (cancelled) throw new CancelledException(content.toString());
                 if (!sawSse) raw.append(line).append('\n');
-                String trimmed = Io.stripBom(line.trim());
-                fromPending = false;
-                if (trimmed.isEmpty()) {
-                    if (pendingData.length() == 0) continue;
-                    trimmed = "data:" + pendingData.toString();
-                    pendingData.setLength(0);
-                    fromPending = true;
+                String data;
+                if (line.startsWith("data:")) {
+                    // Fast path (300 batch 3): the common SSE
+                    // line needed no trim+BOM-strip copy of the
+                    // whole line before the same substring+trim.
+                    fromPending = false;
+                    sawSse = true;
+                    // One substring, not substring+trim copies
+                    // (302): trim bounds are chars <= ' '.
+                    int ds302 = 5;
+                    int de302 = line.length();
+                    while (ds302 < de302
+                            && line.charAt(ds302) <= ' ') {
+                        ds302++;
+                    }
+                    while (de302 > ds302
+                            && line.charAt(de302 - 1) <= ' ') {
+                        de302--;
+                    }
+                    data = line.substring(ds302, de302);
+                } else {
+                    String trimmed = Io.stripBom(line.trim());
+                    fromPending = false;
+                    if (trimmed.isEmpty()) {
+                        if (pendingData.length() == 0) continue;
+                        trimmed = "data:" + pendingData.toString();
+                        pendingData.setLength(0);
+                        fromPending = true;
+                    }
+                    if (!trimmed.startsWith("data:")) continue;
+                    sawSse = true;
+                    data = trimmed.substring(5).trim();
                 }
-                if (!trimmed.startsWith("data:")) continue;
-                sawSse = true;
-                String data = trimmed.substring(5).trim();
                 if (data.equals("[DONE]")) { if (pendingData.length() > 0) streamError = true; sawDone = true; break; }
                 if (data.isEmpty()) continue;
                 JSONObject chunk;
@@ -2282,13 +2398,13 @@ public final class AiClient {
                     }
                     continue;
                 }
-                if (anthropicApi()) {
+                if (anthropic300) {
                     parseAnthropicEvent(chunk, result, content, reasoningAll,
                             callsByIndex, cb);
                     if (result.terminal) break;
                     continue;
                 }
-                if (responseApi()) {
+                if (responses300) {
                     parseResponsesEvent(chunk, result, content, reasoningAll,
                             callsByIndex, cb);
                     if (result.terminal) break;
@@ -2372,11 +2488,11 @@ public final class AiClient {
             }
         }
         if (badCall) result.toolCalls.clear();
-        if (sawSse && (responseApi() || anthropicApi())
+        if (sawSse && (responses300 || anthropic300)
                 && !result.terminal) result.incomplete = true;
         result.dropped = (result.incomplete && !result.fatalError)
                 || (sawSse && (streamError || badCall
-                || (!sawDone && !responseApi() && !anthropicApi()
+                || (!sawDone && !responses300 && !anthropic300
                         && (content.length() > 0
                                 || !callsByIndex.isEmpty()))));
         if (result.dropped && !result.toolCalls.isEmpty()
@@ -3335,8 +3451,18 @@ public final class AiClient {
     /** optString returns the literal "null" for JSON null; never
      *  let that leak into streamed reasoning/content. */
     static String optText(JSONObject o, String key) {
-        if (o == null || o.isNull(key)) return "";
-        String v = o.optString(key, "");
+        if (o == null) return "";
+        // One map lookup (302): isNull + optString hashed
+        // the key twice, four reasoning keys per SSE chunk.
+        // optString is opt() + toString() with "" fallback;
+        // JSONObject.NULL stringifies to "null", which the
+        // old body also mapped to "".
+        Object raw302 = o.opt(key);
+        if (raw302 == null || raw302 == JSONObject.NULL) {
+            return "";
+        }
+        String v = raw302 instanceof String
+                ? (String) raw302 : raw302.toString();
         return "null".equals(v) ? "" : v;
     }
 

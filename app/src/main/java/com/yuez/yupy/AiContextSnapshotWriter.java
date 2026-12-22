@@ -105,6 +105,7 @@ final class AiContextSnapshotWriter {
                 drain = pendingFields;
                 drainCtx = pendingCtx;
                 pendingFields = null;
+                pendingCtx = null;
                 pendingScheduled = false;
             }
             if (drain != null && drainCtx != null) {
