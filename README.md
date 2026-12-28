@@ -47,6 +47,3 @@ Download: [GitHub Releases](https://github.com/yuezwp-design/PyNova/releases)
 - Pip: preinstalled libraries plus 328 optional native packs; pure-Python wheels install from the selected source.
 - Built-in browser automation (`pynova_browser`, system WebView), examples and lessons, AI assistant, themes and fonts.
 - No ads; code and configuration stay on device. Same signing key as before — install over the old version, no uninstall needed.
-## License
-
-GPL-3.0 — see [LICENSE](LICENSE).

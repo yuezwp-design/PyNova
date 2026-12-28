@@ -60,6 +60,22 @@ public class AboutActivity extends Activity {
                 "PyNova 是一个能在手机上写和运行 Python 的 App：带语法高亮和代码补全的编辑器、"
                         + "可交互的解释器、控制台、终端、多文件项目，还能安装纯 Python 包。"
                         + "你的代码在独立进程里运行，死循环也能用停止按钮停掉，不会拖死 App。");
+        View whatsNew = section(R.drawable.ic_package, "3.0.0 新功能",
+                "· 打包成 App：六种模板新建工程，改 main.py、加布局，"
+                        + "在手机上直接打包出可安装的 APK 并分享。首次打包需下载模板（约 23MB）；"
+                        + "打包出的 App 只带 Python 标准库和 pynova_ui：numpy、requests、flask 等 PyNova 预置库和 Pip 后装的库包都不会打进去，工程里 import 了这些库时点打包会先列出来提醒，可继续或取消。\n"
+                        + "· 工具箱：断点调试、性能分析、API 测试、数据库、正则、JSON、"
+                        + "图片（含验证码 OCR，需在 Pip 页下载模型包）、脚本加密分享。\n"
+                        + "· 桌面小组件：把 .py 绑到桌面，点一下直接运行。\n"
+                        + "· AI 一键修报错：运行报错后让已配置的 AI 给修复代码，"
+                        + "应用前看差异并自动备份原文件（需先配置 AI 接口）。\n"
+                        + "· 文件管理 .py 菜单：选中 .py 的更多菜单可加密分享（多选批量）、"
+                        + "打包成 App、添加到桌面小组件、断点调试、性能分析；"
+                        + "外部文件会先导入内部再处理。\n"
+                        + "· pynova_browser 新增 page.on('response')、context.request、"
+                        + "page.mouse.click、locator.bounding_box()、page.route 回调拦截；"
+                        + "它是系统 WebView 自动化，不是真 Chromium。\n"
+                        + "· Pip 页新增平替/内置桥接库介绍，含用途、API、示例和限制说明。");
         View support = section(R.drawable.ic_check, "支持范围",
                 ("armeabi-v7a".equals(BuildConfig.APP_ABI)
                         ? "32 位兼容版（armeabi-v7a），Python 3.11；GitHub 原生库包为 64 位版，本版不可用，纯 Python 包可正常安装。已预置 36 个包（含依赖）："
@@ -75,13 +91,13 @@ public class AboutActivity extends Activity {
                         + "AI 接口全部由你在本机配置，API Key 用系统 Keystore 加密只存本机，聊天记录只存本机，"
                         + "内容只发给你自己配置的接口。App 不收集账号信息，不内置广告和第三方统计。你运行的代码能访问什么，取决于代码本身，请只运行你信任的代码。");
         View openSource = section(R.drawable.ic_book, "开源",
-                "PyNova 已开源（MIT 许可），源码地址：\n"
+                "PyNova 已开源（GPL-3.0 许可），源码地址：\n"
                         + "https://github.com/yuezwp-design/PyNova\n\n"
                         + "Python 解释器由 Chaquopy 提供（MIT 许可），CPython 遵循 Python Software Foundation 许可。");
         openSource.setClickable(true);
         Ui.addRipple(openSource, 0);
-        openSource.setContentDescription(
-                "开源地址 https://github.com/yuezwp-design/PyNova，点击打开");
+        openSource.setContentDescription(I18n.t(this, 
+                "开源地址 https://github.com/yuezwp-design/PyNova，点击打开"));
         openSource.setOnClickListener(v -> {
             try {
                 startActivity(new android.content.Intent(
@@ -108,6 +124,7 @@ public class AboutActivity extends Activity {
             sections.add(support);
         } else {
             sections.add(intro);
+            sections.add(whatsNew);
             sections.add(support);
             sections.add(privacySection);
         }
@@ -243,7 +260,7 @@ public class AboutActivity extends Activity {
         // pair wrapped to uneven heights; one line each.
         group.setSingleLine(true);
         group.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        group.setContentDescription("官方群聊");
+        group.setContentDescription(I18n.t(this, "官方群聊"));
         group.setClickable(true);
         Ui.addRipple(group, 0);
         group.setGravity(Gravity.CENTER);
@@ -254,7 +271,7 @@ public class AboutActivity extends Activity {
         TextView copy = Ui.text(this, "复制群号", 14, Ui.MUTED, true);
         copy.setSingleLine(true);
         copy.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        copy.setContentDescription("复制群号");
+        copy.setContentDescription(I18n.t(this, "复制群号"));
         copy.setClickable(true);
         Ui.addRipple(copy, 0);
         copy.setGravity(Gravity.CENTER);
@@ -389,13 +406,13 @@ public class AboutActivity extends Activity {
         sp.topMargin = Ui.dp(this, 8);
         box.addView(status, sp);
         btn.setOnClickListener(v -> {
-            btn.setText("检查中…");
+            btn.setText(I18n.t(this, "检查中…"));
             btn.setEnabled(false);
             // Landscape22: disabled but full-strength, so
             // it still looked tappable while checking.
             btn.setAlpha(0.35f);
             UpdateCheck.check((latest, url, failed) -> runOnUiThread(() -> {
-                btn.setText("检查");
+                btn.setText(I18n.t(this, "检查"));
                 btn.setEnabled(true);
                 btn.setAlpha(1f);
                 String text;

@@ -11,8 +11,8 @@ android {
         applicationId "com.yuez.yupy"
         minSdk 24
         targetSdk 34
-        versionCode 328
-        versionName "2.0.4"
+        versionCode 412
+        versionName "3.0.0"
     }
     flavorDimensions "edition"
     productFlavors {
@@ -59,6 +59,7 @@ dependencies {
     // ddddocr bridge: official ONNX Runtime Android AAR;
     // Python side is the onnxruntime shim in src/main/python.
     implementation "com.microsoft.onnxruntime:onnxruntime-android:1.23.2"
+    implementation "com.android.tools.build:apksig:8.13.0"
 }
 
 chaquopy {
@@ -115,7 +116,7 @@ chaquopy {
             // (3.8-3.11 do); 32-bit edition uses 3.11, and
             // matplotlib 3.6.0 (only cp311 v7a wheel).
             version = "3.11"
-            buildPython("python3.11")
+            buildPython("/home/hatch/workspace/tools/python311/python/bin/python3.11")
             pip {
                 // All 35 embedded distributions pinned (direct +
                 // transitive) to the versions in PipCore

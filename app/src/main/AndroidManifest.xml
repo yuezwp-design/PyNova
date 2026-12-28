@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <application
         android:name=".YuPyApp"
@@ -56,6 +60,13 @@
                 <data android:mimeType="application/x-python" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <intent-filter android:label="用 PyNova 打开">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/x-python" />
+                <data android:mimeType="application/x-python" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
         <activity android:name=".DirectoryActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".ProjectsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
@@ -72,8 +83,33 @@
         <activity android:name=".OutlineActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".ImportAnalysisActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".GuiActivity" android:exported="false" android:process=":run" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".FingerprintActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" />
+        <activity android:name=".BrowserActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".HtmlPreviewActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".PackagingActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ToolsActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".WidgetConfigActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+        <receiver android:name=".ScriptWidgetProvider" android:exported="true" android:label="PyNova 脚本">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/script_widget_info" />
+        </receiver>
+        <provider android:name=".SimpleFileProvider" android:authorities="com.yuez.yupy.files" android:exported="false" android:grantUriPermissions="true" />
         <activity android:name=".AboutActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize" />
+        <service android:name=".AutoService" android:exported="true" android:process=":run"
+            android:label="PyNova 自动操作"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
         <service android:name=".AiGenerationService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".RunnerService" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" android:process=":run" />
     </application>
