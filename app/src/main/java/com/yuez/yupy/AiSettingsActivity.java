@@ -575,7 +575,7 @@ public class AiSettingsActivity extends Activity {
                 item.enabled = checked;
                 store.saveExtension(EXT_KINDS[tab], item);
             });
-            toggle.setContentDescription(item.name + "开关");
+            toggle.setContentDescription(I18n.t(this, item.name + "开关"));
             row.addView(toggle);
         }
         Ui.addRipple(row, 0);
@@ -801,7 +801,7 @@ public class AiSettingsActivity extends Activity {
                         + "以及敏感读取（项目外文件、剪贴板、历史会话、访问网址）都会被拒绝。\n"
                         + "询问用户（默认）：每次写/执行/敏感读取前弹确认卡，你同意才做；改文件看 diff 确认。\n"
                         + "完全权限：直接执行不询问。危险命令（删系统目录、mkfs、写块设备、关机重启等）"
-                        + "任何等级都拒绝。打开页面、运行当前文件按全局等级。",
+                        + "任何等级都拒绝。打开页面等 App 动作、敏感读取也可按类别细调。",
                 13, Ui.MUTED, false);
         intro.setLineSpacing(0, 1.45f);
         LinearLayout.LayoutParams introP = matchWrap();
@@ -827,6 +827,10 @@ public class AiSettingsActivity extends Activity {
                 {AiStore.CAT_TERMINAL, "终端", "执行 sh 命令、运行当前文件"},
                 {AiStore.CAT_PIP, "Pip", "安装、卸载 Python 包"},
                 {AiStore.CAT_SETTINGS, "设置", "修改主题、字号、Pip 源等设置"},
+                {AiStore.CAT_SENSITIVE, "敏感读取",
+                        "项目外文件、剪贴板、历史会话、访问网址"},
+                {AiStore.CAT_APP, "App 动作",
+                        "打开页面、写剪贴板、外部 MCP 工具"},
         };
         for (int i = 0; i < catInfo.length; i++) {
             String category = catInfo[i][0];
@@ -1182,13 +1186,16 @@ public class AiSettingsActivity extends Activity {
     private void forwardTap(HorizontalScrollView scroll,
                             View.OnClickListener action) {
         float[] down = new float[2];
+        // Real click listener too, so accessibility activation
+        // (performClick) reaches the row action, not just touch.
+        scroll.setOnClickListener(action);
         scroll.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
                 down[0] = e.getX(); down[1] = e.getY();
             } else if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP
                     && Math.abs(e.getX() - down[0]) < Ui.dp(this, 10)
                     && Math.abs(e.getY() - down[1]) < Ui.dp(this, 10)) {
-                action.onClick(v);
+                v.performClick();
                 return true;
             }
             return false;
@@ -1271,7 +1278,7 @@ public class AiSettingsActivity extends Activity {
         Ui.addRipple(plus, 8);
         Runnable update = () -> {
             int v = steps[idx[0]];
-            value.setText(v == 0 ? "不限" : v + " 条");
+            value.setText(I18n.t(this, v == 0 ? "不限" : v + " 条"));
             minus.setTextColor(idx[0] == 0 ? Ui.FAINT : Ui.BLUE_DARK);
             plus.setTextColor(idx[0] == steps.length - 1
                     ? Ui.FAINT : Ui.BLUE_DARK);
@@ -1601,8 +1608,8 @@ public class AiSettingsActivity extends Activity {
         providerHasKey = !providerIsNew && !apiKeyOf(editingProvider).isEmpty();
         pendingClearKey = false;
 
-        titleView.setText(providerIsNew ? "添加供应商" : safe(editingProvider.name));
-        subtitleView.setText(protocolLabel(formProtocol) + " · 配置只存本机");
+        titleView.setText(I18n.t(this, providerIsNew ? "添加供应商" : safe(editingProvider.name)));
+        subtitleView.setText(I18n.t(this, protocolLabel(formProtocol) + " · 配置只存本机"));
         setTopAction("保存", () -> {
             if (saveProviderForm()) { Ui.notice(this, "已保存"); autoFetchModels(); }
         });
@@ -1754,7 +1761,7 @@ public class AiSettingsActivity extends Activity {
             fApiKey.setTypeface(Typeface.DEFAULT);
             if (sel >= 0) fApiKey.setSelection(Math.min(sel, fApiKey.getText().length()));
             eyeBtn.setImageResource(showing ? R.drawable.ic_eye : R.drawable.ic_eye_off);
-            eyeBtn.setContentDescription(showing ? "显示 Key" : "隐藏 Key");
+            eyeBtn.setContentDescription(I18n.t(this, showing ? "显示 Key" : "隐藏 Key"));
         });
         keyRow.addView(eyeBtn);
         ImageView copyKeyBtn = Ui.iconBtn(this, R.drawable.ic_copy, "复制 Key");
@@ -1824,7 +1831,7 @@ public class AiSettingsActivity extends Activity {
 
         LinearLayout balanceGroup = group();
         TextView balanceBtn = flatButton("获取账户余额", false);
-        balanceBtn.setContentDescription("向接口查询余额，部分供应商不支持");
+        balanceBtn.setContentDescription(I18n.t(this, "向接口查询余额，部分供应商不支持"));
         balanceBtn.setOnClickListener(v -> fetchBalance());
         balanceGroup.addView(balanceBtn, matchWrap());
         balanceView = Ui.text(this, "", 13, Ui.MUTED, false);
@@ -1850,10 +1857,10 @@ public class AiSettingsActivity extends Activity {
 
     private void fetchBalance() {
         balanceView.setVisibility(View.VISIBLE);
-        if (busy) { balanceView.setText("正在处理其他请求，稍后再试"); return; }
-        if (!saveProviderForm()) { balanceView.setText("先补全供应商配置再获取余额"); return; }
+        if (busy) { balanceView.setText(I18n.t(this, "正在处理其他请求，稍后再试")); return; }
+        if (!saveProviderForm()) { balanceView.setText(I18n.t(this, "先补全供应商配置再获取余额")); return; }
         busy = true;
-        balanceView.setText("正在获取余额…");
+        balanceView.setText(I18n.t(this, "正在获取余额…"));
         final Provider provider = editingProvider;
         exec.execute(() -> {
             try {
@@ -2008,15 +2015,15 @@ public class AiSettingsActivity extends Activity {
     private void refreshKeyRow() {
         if (fApiKey == null || clearKeyBtn == null) return;
         if (pendingClearKey) {
-            fApiKey.setHint("保存后删除已存 Key");
-            clearKeyBtn.setText("撤销删除");
+            fApiKey.setHint(I18n.t(this, "保存后删除已存 Key"));
+            clearKeyBtn.setText(I18n.t(this, "撤销删除"));
             clearKeyBtn.setVisibility(View.VISIBLE);
         } else if (providerHasKey) {
-            fApiKey.setHint("粘贴你的 API Key");
-            clearKeyBtn.setText("删除已存 Key");
+            fApiKey.setHint(I18n.t(this, "粘贴你的 API Key"));
+            clearKeyBtn.setText(I18n.t(this, "删除已存 Key"));
             clearKeyBtn.setVisibility(View.VISIBLE);
         } else {
-            fApiKey.setHint("粘贴你的 API Key");
+            fApiKey.setHint(I18n.t(this, "粘贴你的 API Key"));
             clearKeyBtn.setVisibility(View.GONE);
         }
     }
@@ -2040,7 +2047,7 @@ public class AiSettingsActivity extends Activity {
                             fChatPath.setText(protocolDefaultPath(formProtocol));
                         }
                         fChatPath.setHint(protocolDefaultPath(formProtocol));
-                        subtitleView.setText(protocolLabel(formProtocol) + " · 配置只存本机");
+                        subtitleView.setText(I18n.t(this, protocolLabel(formProtocol) + " · 配置只存本机"));
                     }));
         }
         Ui.showMenu(this, anchor, "接口类型", items, false);
@@ -2173,8 +2180,8 @@ public class AiSettingsActivity extends Activity {
             }
             modelRowsRendered = to;
             if (modelCountView != null) {
-                modelCountView.setText("共 " + workingModels.size()
-                        + " 个模型，已显示 " + to + " 个");
+                modelCountView.setText(I18n.t(this, "共 " + workingModels.size()
+                        + " 个模型，已显示 " + to + " 个"));
             }
             if (to < workingModels.size()) {
                 addModelMoreButton(workingModels.size());
@@ -2415,7 +2422,7 @@ public class AiSettingsActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         searchRow.addView(Ui.spacer(this, 8, 1));
         TextView refreshBtn = flatButton( "刷新", false);
-        refreshBtn.setContentDescription("重新拉取最新模型列表");
+        refreshBtn.setContentDescription(I18n.t(this, "重新拉取最新模型列表"));
         searchRow.addView(refreshBtn);
         content.addView(searchRow, matchWrap());
         final TextView fetchStatus = Ui.text(this, "", 12, Ui.MUTED, false);
@@ -2553,9 +2560,9 @@ public class AiSettingsActivity extends Activity {
                                 : R.drawable.ic_square);
                         boxRef.setColorFilter(nowChecked ? Ui.BLUE : Ui.FAINT);
                         if (confirmRef[0] != null) {
-                            confirmRef[0].setText(selected.isEmpty()
+                            confirmRef[0].setText(I18n.t(this, selected.isEmpty()
                                     ? "完成"
-                                    : "添加 " + selected.size() + " 个模型");
+                                    : "添加 " + selected.size() + " 个模型"));
                         }
                     });
                 }
@@ -2595,8 +2602,8 @@ public class AiSettingsActivity extends Activity {
         // called with the query computed once per tap.
         Runnable syncConfirm = () -> {
             if (confirmRef[0] != null) {
-                confirmRef[0].setText(selected.isEmpty()
-                        ? "完成" : "添加 " + selected.size() + " 个模型");
+                confirmRef[0].setText(I18n.t(this, selected.isEmpty()
+                        ? "完成" : "添加 " + selected.size() + " 个模型"));
             }
         };
         ImageView selectAllIcon = new ImageView(this);
@@ -2608,7 +2615,7 @@ public class AiSettingsActivity extends Activity {
         // to the 全选 action once it exists below.
         int saiPad = Ui.dp(this, 12);
         selectAllIcon.setPadding(saiPad, saiPad, saiPad, saiPad);
-        selectAllIcon.setContentDescription("全选");
+        selectAllIcon.setContentDescription(I18n.t(this, "全选"));
         selectRow.addView(selectAllIcon, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         TextView selectAll = Ui.text(this, "全选", 13, Ui.BLUE_DARK, true);
         selectAll.setMinimumHeight(Ui.dp(this, 44));
@@ -2755,8 +2762,8 @@ public class AiSettingsActivity extends Activity {
             if (!workingModels.contains(model)) selected.add(model);
             manual.setText("");
             if (confirmRef[0] != null) {
-                confirmRef[0].setText(selected.isEmpty() ? "完成"
-                        : "添加 " + selected.size() + " 个模型");
+                confirmRef[0].setText(I18n.t(this, selected.isEmpty() ? "完成"
+                        : "添加 " + selected.size() + " 个模型"));
             }
             rowsShown[0] = MODEL_PAGE_SIZE;
             renderRows.run();
@@ -2809,11 +2816,11 @@ public class AiSettingsActivity extends Activity {
         final Runnable[] fetchRef = new Runnable[1];
         fetchRef[0] = () -> {
             if (!saveProviderForm()) {
-                fetchStatus.setText("先把供应商配置填好再拉取");
+                fetchStatus.setText(I18n.t(this, "先把供应商配置填好再拉取"));
                 return;
             }
             final Provider provider = editingProvider;
-            fetchStatus.setText("正在拉取并核实可用模型…");
+            fetchStatus.setText(I18n.t(this, "正在拉取并核实可用模型…"));
             refreshBtn.setEnabled(false);
             refreshBtn.setAlpha(0.5f);
             exec.execute(() -> {
@@ -2844,10 +2851,10 @@ public class AiSettingsActivity extends Activity {
                                 new java.text.SimpleDateFormat("HH:mm:ss",
                                         Locale.getDefault());
                         fetchStatus.setTextColor(Ui.MUTED);
-                        fetchStatus.setText("接口可用 " + fetched.size()
+                        fetchStatus.setText(I18n.t(this, "接口可用 " + fetched.size()
                                 + " 个，勾选添加；已添加 "
                                 + workingModels.size() + " 个 "
-                                + fmt.format(new java.util.Date()));
+                                + fmt.format(new java.util.Date())));
                         renderRows.run();
                     });
                 } catch (Exception e) {
@@ -2856,8 +2863,8 @@ public class AiSettingsActivity extends Activity {
                         refreshBtn.setEnabled(true);
                         refreshBtn.setAlpha(1f);
                         if (isFinishing() || isDestroyed()) return;
-                        fetchStatus.setText("拉取失败：" + reason
-                                + "（已添加模型不受影响，可点刷新重试）");
+                        fetchStatus.setText(I18n.t(this, "拉取失败：" + reason
+                                + "（已添加模型不受影响，可点刷新重试）"));
                         fetchStatus.setTextColor(Ui.RED);
                         Ui.notice(this, "拉取模型失败：" + reason);
                         renderRows.run();
@@ -3468,9 +3475,9 @@ public class AiSettingsActivity extends Activity {
             editingAssistant.systemPrompt = "";
             editingAssistant.builtin = false;
         }
-        titleView.setText(assistantIsNew ? "新建助手" : safe(editingAssistant.name));
-        subtitleView.setText(editingAssistant.builtin
-                ? "内置助手 · 提示词可改，名称不可改" : "名称与系统提示词");
+        titleView.setText(I18n.t(this, assistantIsNew ? "新建助手" : safe(editingAssistant.name)));
+        subtitleView.setText(I18n.t(this, editingAssistant.builtin
+                ? "内置助手 · 提示词可改，名称不可改" : "名称与系统提示词"));
 
         LinearLayout avatarRow = Ui.row(this);
         avatarRow.setGravity(Gravity.CENTER);
@@ -3872,7 +3879,7 @@ public class AiSettingsActivity extends Activity {
             editingMcp.enabled = true;
         }
         mcpFormEnabled = editingMcp.enabled;
-        titleView.setText(mcpIsNew ? "添加 MCP 服务器" : safe(editingMcp.name));
+        titleView.setText(I18n.t(this, mcpIsNew ? "添加 MCP 服务器" : safe(editingMcp.name)));
         subtitleView.setText(I18n.t(this, "HTTP MCP · 配置只存本机"));
 
         LinearLayout box = group();
@@ -3904,7 +3911,7 @@ public class AiSettingsActivity extends Activity {
                     : InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD));
             mAuth.setTypeface(Typeface.DEFAULT);
             if (sel >= 0) mAuth.setSelection(Math.min(sel, mAuth.getText().length()));
-            showAuth.setText(showing ? "显示" : "隐藏");
+            showAuth.setText(I18n.t(this, showing ? "显示" : "隐藏"));
         });
         authRow.addView(showAuth);
         box.addView(authRow, matchWrap());

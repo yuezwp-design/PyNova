@@ -652,6 +652,9 @@ public final class AiClient {
             String id, int marker) {
         if (id == null || id.isEmpty()) return;
         Integer old = out.get(id);
+        // vc386: a gateway returning a huge model list must not
+        // turn into an unbounded UI list.
+        if (old == null && out.size() >= 2000) return;
         if (old == null || marker > old) out.put(id, marker);
     }
 
@@ -1549,6 +1552,13 @@ public final class AiClient {
         boolean dropped;
         String streamErrorMessage = "";
         boolean incomplete;
+        /** Why a dropped round was cut: "length" (token limit),
+         *  "badcall" (tool arguments incomplete) or "" (stream
+         *  drop). The auto-continue prompt must name the real
+         *  cause: telling the model "network dropped" after a
+         *  length cut or a malformed tool call misleads it
+         *  (vc360 mock audit). */
+        String dropReason = "";
         boolean terminal;
         boolean fatalError;
         String reasoningSource = "";
@@ -1587,6 +1597,55 @@ public final class AiClient {
             }
         }
         return false;
+    }
+
+    /**
+     * One round with transient-failure retries (connection drop,
+     * 408/429/5xx) and backoff. A round that already streamed
+     * visible content is never replayed (duplication); mid-stream
+     * drops are handled by auto-continue in chat() instead.
+     * Cancellation during backoff surfaces as CancelledException
+     * so every caller settles the same way (vc360: the nudge
+     * round after a silent tool result bypassed this and one
+     * gateway hiccup killed the whole turn).
+     */
+    private RoundResult requestWithRetries(JSONArray work,
+            JSONArray tools, Callback cb) throws Exception {
+        for (int attempt = 0; ; attempt++) {
+            streamedThisRound = 0;
+            try {
+                return requestRound(work, tools, cb);
+            } catch (CancelledException
+                    | ToolsUnsupportedException e) {
+                throw e;
+            } catch (Exception e) {
+                // Walk causes: a wrapped timeout must get the
+                // same retry-once treatment, not four 90s waits.
+                boolean timeout = false;
+                for (Throwable t = e; t != null; t = t.getCause()) {
+                    if (t instanceof java.net.SocketTimeoutException) {
+                        timeout = true;
+                        break;
+                    }
+                }
+                if (cancelled || streamedThisRound > 0
+                        || attempt >= 3 || !retryable(e)
+                        || (timeout && attempt >= 1)) {
+                    // First-byte timeouts retry once, then
+                    // surface a clear error in-chat instead
+                    // of four silent 45s waits.
+                    if (timeout) throw new Exception(
+                            "AI 接口长时间没有返回内容"
+                            + "（已自动重试一次），"
+                            + "可能是模型思考太久或网关卡住，"
+                            + "换个模型或稍后重试。");
+                    throw e;
+                }
+                sleepCancellable(attempt == 0 ? 1500
+                        : attempt == 1 ? 4000 : 9000);
+                if (cancelled) throw new CancelledException("");
+            }
+        }
     }
 
     public void chat(JSONArray messages, JSONArray toolsOrNull,
@@ -1631,47 +1690,14 @@ public final class AiClient {
                     return;
                 }
                 JSONArray promptSnapshot = work;
-                RoundResult r = null;
-                // Transient failures (connection drop, 408/429/5xx)
-                // retry with backoff instead of killing the turn:
-                // gateways and mobile networks hiccup constantly
-                // during long tool chains, and one hiccup used to
-                // end the whole generation ("容易中断"). A round
-                // that already streamed visible content is never
-                // replayed (duplication); mid-stream drops are
-                // handled by auto-continue below instead.
-                for (int attempt = 0; ; attempt++) {
-                    streamedThisRound = 0;
-                    try {
-                        r = requestRound(work,
-                                useTools ? toolsOrNull : null, cb);
-                        break;
-                    } catch (CancelledException
-                            | ToolsUnsupportedException e) {
-                        throw e;
-                    } catch (Exception e) {
-                        boolean timeout = e instanceof
-                                java.net.SocketTimeoutException;
-                        if (cancelled || streamedThisRound > 0
-                                || attempt >= 3 || !retryable(e)
-                                || (timeout && attempt >= 1)) {
-                            // First-byte timeouts retry once, then
-                            // surface a clear error in-chat instead
-                            // of four silent 45s waits.
-                            if (timeout) throw new Exception(
-                                    "AI 接口长时间没有返回内容"
-                                    + "（已自动重试一次），"
-                                    + "可能是模型思考太久或网关卡住，"
-                                    + "换个模型或稍后重试。");
-                            throw e;
-                        }
-                        sleepCancellable(attempt == 0 ? 1500
-                                : attempt == 1 ? 4000 : 9000);
-                        if (cancelled) {
-                            finishCancelled(cb, fullText, work, "");
-                            return;
-                        }
-                    }
+                RoundResult r;
+                try {
+                    r = requestWithRetries(work,
+                            useTools ? toolsOrNull : null, cb);
+                } catch (CancelledException cancelledRound) {
+                    finishCancelled(cb, fullText, work,
+                            cancelledRound.partial);
+                    return;
                 }
                 if (r.fatalError) {
                     fullText.append(r.content);
@@ -1693,7 +1719,8 @@ public final class AiClient {
                     fullText.append(r.content);
                     JSONObject partialMsg = new JSONObject();
                     partialMsg.put("role", "assistant");
-                    partialMsg.put("content", r.content);
+                    partialMsg.put("content", r.content.isEmpty()
+                            ? "（上一条回复未完整输出）" : r.content);
                     if (!r.reasoning.isEmpty()) {
                         partialMsg.put("reasoning_content", r.reasoning);
                     }
@@ -1704,9 +1731,18 @@ public final class AiClient {
                     work.put(partialMsg);
                     JSONObject cont = new JSONObject();
                     cont.put("role", "user");
-                    cont.put("content", "（网络中断，上一条回复被截断）"
-                            + "请从截断处继续，不要重复已输出的内容，"
-                            + "也不要提及这次中断。");
+                    cont.put("content", "badcall".equals(r.dropReason)
+                            ? "（上一条工具调用参数不完整，未执行）"
+                                    + "请重新发起完整的工具调用，"
+                                    + "参数必须是完整合法的 JSON；"
+                                    + "不要重复已输出的内容。"
+                            : "length".equals(r.dropReason)
+                            ? "（上一条回复因长度上限被截断）"
+                                    + "请从截断处继续，不要重复已输出的内容，"
+                                    + "也不要提及这次截断。"
+                            : "（网络中断，上一条回复被截断）"
+                                    + "请从截断处继续，不要重复已输出的内容，"
+                                    + "也不要提及这次中断。");
                     cont.put("_auto_continue", true);
                     work.put(cont);
                     reportUsage(r, promptSnapshot, cb);
@@ -1765,8 +1801,16 @@ public final class AiClient {
                                 + "请根据结果继续处理：分析失败原因，"
                                 + "修正后重试或换方法；实在无法完成就说明原因"
                                 + "和下一步。不要空回复。");
+                        // Synthetic prompt: never render as a
+                        // fake user bubble (vc360 mock audit
+                        // showed it verbatim in the history).
+                        nudge.put("_auto_continue", true);
                         work.put(nudge);
-                        RoundResult retry = requestRound(work,
+                        // Same transient retry as a normal round
+                        // (vc360 mock audit): a single 500 on the
+                        // nudge used to kill the whole turn even
+                        // though every tool had already succeeded.
+                        RoundResult retry = requestWithRetries(work,
                                 useTools ? toolsOrNull : null, cb);
                         fullText.append(retry.content);
                         JSONObject retryAssistant = new JSONObject();
@@ -1919,6 +1963,7 @@ public final class AiClient {
                         nudge.put("content", "工具调用轮次已达上限。"
                                 + "请根据已有工具结果汇报进展：完成了什么、"
                                 + "失败在哪、下一步建议。不要再调用工具。");
+                        nudge.put("_auto_continue", true);
                         work.put(nudge);
                         RoundResult last = requestRound(work, null, cb);
                         fullText.append(last.content);
@@ -1930,7 +1975,18 @@ public final class AiClient {
                         }
                         work.put(lastAssistant);
                         reportUsage(last, work, cb);
-                    } catch (Exception ignored) {
+                    } catch (Exception summaryFailed) {
+                        // Never end silently at the cap (vc360):
+                        // the user must see the turn stopped here
+                        // and why there is no summary.
+                        String capNote = "\n\n（工具调用轮次已达上限，"
+                                + "汇报生成失败："
+                                + friendlyError(summaryFailed) + "）";
+                        fullText.append(capNote);
+                        JSONObject capAssistant = new JSONObject();
+                        capAssistant.put("role", "assistant");
+                        capAssistant.put("content", capNote.trim());
+                        work.put(capAssistant);
                     }
                     cb.onDone(fullText.toString(), work);
                     return;
@@ -2364,6 +2420,13 @@ public final class AiClient {
                 JSONObject chunk;
                 try {
                     chunk = new JSONObject(data);
+                    // vc374: a standalone-valid line supersedes
+                    // any half-joined pending event; leaving
+                    // it dispatched a stale duplicate at the
+                    // blank line / flagged [DONE] as error.
+                    if (pendingData.length() > 0 && !fromPending) {
+                        pendingData.setLength(0);
+                    }
                 } catch (Exception ignored) {
                     if (fromPending) {
                         // Bad event dispatched at blank line: drop
@@ -2396,7 +2459,10 @@ public final class AiClient {
                         throw new java.io.IOException(
                                 result.streamErrorMessage);
                     }
-                    continue;
+                    // vc374: fatal error chunk ends the round;
+                    // continuing waited out the 120s idle
+                    // timeout on a keep-alive gateway.
+                    break;
                 }
                 if (anthropic300) {
                     parseAnthropicEvent(chunk, result, content, reasoningAll,
@@ -2487,7 +2553,12 @@ public final class AiClient {
                 catch (Exception bad) { badCall = true; break; }
             }
         }
-        if (badCall) result.toolCalls.clear();
+        if (badCall) {
+            result.toolCalls.clear();
+            result.dropReason = "badcall";
+        } else if (result.incomplete) {
+            result.dropReason = "length";
+        }
         if (sawSse && (responses300 || anthropic300)
                 && !result.terminal) result.incomplete = true;
         result.dropped = (result.incomplete && !result.fatalError)
@@ -3312,6 +3383,24 @@ public final class AiClient {
             b = new StringBuilder(fn.optString("arguments", ""));
             TOOL_ARG_BUILDERS.put(fn, b);
         }
+        // vc375: some gateways stream cumulative arguments
+        // (full-so-far each fragment, like the repeated name
+        // fixed in vc374); appending spliced
+        // {"path":{"path":"a.py"} and the call was dropped as
+        // bad JSON. A piece that starts with everything so
+        // far replaces it; an exact repeat is a no-op. The
+        // length gate keeps normal deltas O(1).
+        if (b.length() > 0 && piece.length() >= b.length()
+                && piece.startsWith(b.toString())) {
+            if (piece.length() > 4_000_000) {
+                try { fn.put("_args_too_large", true); }
+                catch (Exception ignored) { }
+                return;
+            }
+            b.setLength(0);
+            b.append(piece);
+            return;
+        }
         if (b.length() + piece.length() <= 4_000_000) {
             b.append(piece);
         } else {
@@ -3373,7 +3462,18 @@ public final class AiClient {
                     JSONObject fn = call.optJSONObject("function");
                     String name = fnFragment.optString("name", "");
                     if (!name.isEmpty()) {
-                        fn.put("name", fn.optString("name", "") + name);
+                        String cur374 = fn.optString("name", "");
+                        // vc374: some gateways repeat the full
+                        // name in every fragment instead of
+                        // streaming it once; appending made
+                        // read_fileread_file and the tool
+                        // lookup failed.
+                        if (cur374.isEmpty()) {
+                            fn.put("name", name);
+                        } else if (!name.equals(cur374)
+                                && !cur374.endsWith(name)) {
+                            fn.put("name", cur374 + name);
+                        }
                     }
                     String args = fnFragment.optString("arguments", "");
                     if (!args.isEmpty()) appendToolArguments(fn, args);
@@ -3510,22 +3610,40 @@ public final class AiClient {
 
     public static String friendlyError(Exception e) {
         String m = messageOf(e);
-        String low = m.toLowerCase(java.util.Locale.ROOT);
+        // vc395: classify on the whole cause chain -- a
+        // wrapped UnknownHost/SSL/timeout used to fall
+        // through to the generic message.
+        StringBuilder chain = new StringBuilder(m);
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            chain.append(' ').append(t.getClass().getSimpleName());
+            if (t.getMessage() != null) {
+                chain.append(' ').append(t.getMessage());
+            }
+            if (t.getCause() == t) break;
+        }
+        String low = chain.toString()
+                .toLowerCase(java.util.Locale.ROOT);
         if (low.contains("cleartext")) {
             return "接口是 http 明文地址，系统拦截了明文流量；"
                     + "更新到最新版 PyNova 后可直接使用，或把 Base URL 改成 https。";
         }
-        if (e instanceof java.net.UnknownHostException
-                || low.contains("unable to resolve host")) {
+        if (low.contains("unknownhostexception")
+                || low.contains("unable to resolve host")
+                || low.contains("no address associated")) {
             return "找不到这个地址，检查 Base URL 的域名/IP 是否写对、网络是否通。";
         }
-        if (e instanceof java.net.SocketTimeoutException
+        if (low.contains("sockettimeoutexception")
                 || low.contains("timed out") || low.contains("timeout")) {
             return "连接超时，接口没响应；检查地址、端口和网络，或稍后重试。";
         }
-        if (e instanceof java.net.ConnectException
+        if (low.contains("connectexception")
                 || low.contains("connection refused")
-                || low.contains("failed to connect")) {
+                || low.contains("failed to connect")
+                || low.contains("connection reset")
+                || low.contains("broken pipe")
+                || low.contains("software caused connection abort")
+                || low.contains("eofexception")
+                || low.contains("unexpected end of stream")) {
             return "连不上这个地址（连接被拒绝），检查 IP/端口对不对、"
                     + "网关服务有没有启动、手机和网关是否在同一网络。";
         }
@@ -3533,6 +3651,15 @@ public final class AiClient {
                 || low.contains("handshake")) {
             return "https 证书校验失败；如果是自签证书或局域网网关，"
                     + "可以改用 http 地址。";
+        }
+        if (low.contains("malformedurlexception")
+                || low.contains("no protocol")
+                || low.contains("unknown protocol")) {
+            return "Base URL 格式不对，检查是否带 http:// 或 https:// 前缀。";
+        }
+        if (low.contains("too many redirects")
+                || low.contains("protocolexception")) {
+            return "接口重定向异常，检查 Base URL 是否写对。";
         }
         if (low.contains("no route to host") || low.contains("network is unreachable")) {
             return "网络不通，检查手机网络和网关是否在同一局域网。";

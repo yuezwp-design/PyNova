@@ -135,8 +135,31 @@ public class AiActivity extends Activity {
     // onDestroy cancelled the client and shutdownNow() killed the
     // executor, so a multi-page self-check died mid-chain and
     // never returned to the chat.
-    private static final ExecutorService GEN_EXEC =
-            Executors.newCachedThreadPool();
+    // vc378: cached pool grew a thread per concurrent submit
+    // (permit-blocked turns included); cap threads, queue rest.
+    private static final ExecutorService GEN_EXEC = makeGenExec();
+
+    // vc384: a full queue used to throw RejectedExecutionException
+    // at the submit site (crash). Drop the task and tell the user
+    // instead; generation submits are busy-guarded, so this only
+    // fires under a flood of queued background work.
+    private static ExecutorService makeGenExec() {
+        java.util.concurrent.ThreadPoolExecutor e =
+                new java.util.concurrent.ThreadPoolExecutor(0, 8, 60L,
+                        java.util.concurrent.TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>(64),
+                        r -> { Thread t = new Thread(r, "pynova-gen");
+                            t.setDaemon(true); return t; });
+        e.setRejectedExecutionHandler((r, pool) -> {
+            AiActivity a = liveAiActivity == null
+                    ? null : liveAiActivity.get();
+            if (a != null) {
+                a.runOnUiThread(() -> Ui.notice(a,
+                        "后台任务队列已满，这次操作未执行，请稍后再试"));
+            }
+        });
+        return e;
+    }
     // One generation body at a time: stop clears busy at once, but
     // a builtin tool may still be running on the old turn's thread;
     // without this the next turn's tools ran concurrently with it.
@@ -366,6 +389,7 @@ public class AiActivity extends Activity {
     private EditText searchInput;
     private final Runnable drawerSearchTask = this::refreshDrawerList;
     private LinearLayout drawerList;
+    private ScrollView drawerListScroll;
     private int drawerRenderLimit = 60;
     // Snapshot of the last full drawer render, so "显示更多"
     // can append the next page instead of rebuilding every
@@ -397,7 +421,76 @@ public class AiActivity extends Activity {
                     model.toLowerCase(Locale.ROOT)};
             drawerLowerCache.put(c, e);
         }
-        return e[2].contains(query) || e[3].contains(query);
+        if (e[2].contains(query) || e[3].contains(query)) return true;
+        // vc376: drawer search only matched title/model, so a
+        // conversation whose title never mentioned the topic was
+        // unfindable. Body scan is bounded per conversation and
+        // cached against (message count, updatedAt).
+        return drawerBodyContains(c, query);
+    }
+
+    private final WeakHashMap<AiStore.Conversation, Object[]>
+            drawerBodyCache = new WeakHashMap<>();
+
+    private boolean drawerBodyContains(AiStore.Conversation c,
+                                       String query) {
+        if (c.messages == null) return false;
+        Object[] e = drawerBodyCache.get(c);
+        if (e == null || (Integer) e[0] != c.messages.length()
+                || (Long) e[1] != c.updatedAt) {
+            e = new Object[]{c.messages.length(), c.updatedAt,
+                    conversationBodyTextLower(c)};
+            drawerBodyCache.put(c, e);
+        }
+        return ((String) e[2]).contains(query);
+    }
+
+    /** Bounded body search: user/assistant text (string or
+     *  text-part array), at most ~120k chars scanned per
+     *  conversation so a huge history cannot stall the drawer. */
+    static boolean conversationBodyContains(
+            AiStore.Conversation c, String queryLower) {
+        if (c == null || c.messages == null
+                || queryLower == null || queryLower.isEmpty()) {
+            return false;
+        }
+        return conversationBodyTextLower(c).contains(queryLower);
+    }
+
+    static String conversationBodyTextLower(
+            AiStore.Conversation c) {
+        StringBuilder sb = new StringBuilder();
+        if (c == null || c.messages == null) return "";
+        int budget = 120000;
+        for (int i = 0; i < c.messages.length() && budget > 0; i++) {
+            org.json.JSONObject m = c.messages.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role");
+            if (!"user".equals(role) && !"assistant".equals(role)) {
+                continue;
+            }
+            Object content = m.opt("content");
+            if (content instanceof String) {
+                String s = (String) content;
+                int take = Math.min(s.length(), budget);
+                budget -= take;
+                sb.append(s.substring(0, take)
+                        .toLowerCase(Locale.ROOT)).append('\n');
+            } else if (content instanceof org.json.JSONArray) {
+                org.json.JSONArray parts =
+                        (org.json.JSONArray) content;
+                for (int j = 0; j < parts.length() && budget > 0; j++) {
+                    org.json.JSONObject part = parts.optJSONObject(j);
+                    if (part == null) continue;
+                    String s = part.optString("text");
+                    int take = Math.min(s.length(), budget);
+                    budget -= take;
+                    sb.append(s.substring(0, take)
+                            .toLowerCase(Locale.ROOT)).append('\n');
+                }
+            }
+        }
+        return sb.toString();
     }
     private TextView usageText;
     // Turn usage is process-wide session state like the buffers:
@@ -1258,7 +1351,13 @@ public class AiActivity extends Activity {
             titleView.setCompoundDrawables(null, null, chev, null);
             titleView.setCompoundDrawablePadding(Ui.dp(this, 2));
         }
-        titles.addView(titleView);
+        // vc355: wrap-content so the dropdown chevron sits
+        // right after the assistant name; full-width parked
+        // it at the far edge of the title block, detached.
+        // Long names still ellipsize at the block's width.
+        titles.addView(titleView, Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         subtitleView = Ui.text(this, "", 12, Ui.MUTED, false);
         subtitleView.setVisibility(View.GONE);
         // Short form only (e.g. 询问用户·3项完全 ›): one line,
@@ -1282,11 +1381,11 @@ public class AiActivity extends Activity {
         Ui.addRipple(titles, 8);
         // RikkaHub-style: tapping the assistant header switches
         // assistant; long-press shows model + permission detail.
-        titles.setContentDescription("切换助手，长按看当前助手与模型详情");
+        titles.setContentDescription(I18n.t(this, "切换助手，长按看当前助手与模型详情"));
         titles.setOnClickListener(v -> showAssistantMenu(v));
         // Avatar is part of the same header affordance.
         headerAvatar.setClickable(true);
-        headerAvatar.setContentDescription("切换助手");
+        headerAvatar.setContentDescription(I18n.t(this, "切换助手"));
         Ui.addRipple(headerAvatar, 18);
         headerAvatar.setOnClickListener(v -> showAssistantMenu(titles));
         titles.setOnLongClickListener(v -> {
@@ -1392,7 +1491,7 @@ public class AiActivity extends Activity {
         fabIcon.setBackground(insetCircle(
                 Ui.bgStroke(Ui.CARD, Ui.BORDER, 999, this)));
         Ui.clipRounded(fabIcon, 999);
-        fabIcon.setContentDescription("回到底部");
+        fabIcon.setContentDescription(I18n.t(this, "回到底部"));
         fabIcon.setClickable(true);
         Ui.addRipple(fabIcon, 999);
         Ui.pressable(fabIcon);
@@ -1461,7 +1560,7 @@ public class AiActivity extends Activity {
         attachmentBar.addView(attachmentCount);
         attachmentClear = Ui.text(this, "清空", 12, Ui.MUTED, true);
         attachmentClear.setGravity(Gravity.CENTER);
-        attachmentClear.setContentDescription("清空全部附件");
+        attachmentClear.setContentDescription(I18n.t(this, "清空全部附件"));
         attachmentClear.setClickable(true);
         Ui.addRipple(attachmentClear, 8);
         Ui.pressable(attachmentClear);
@@ -1501,7 +1600,7 @@ public class AiActivity extends Activity {
         quoteRow.addView(quoteText, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         quoteText.setClickable(true);
-        quoteText.setContentDescription("查看引用全文");
+        quoteText.setContentDescription(I18n.t(this, "查看引用全文"));
         quoteText.setOnClickListener(v -> {
             if (pendingQuote != null && !pendingQuote.isEmpty()) {
                 Ui.showInfoDialog(this, "引用全文", pendingQuote);
@@ -1572,7 +1671,7 @@ public class AiActivity extends Activity {
         ImageView plusBtn = new ImageView(this);
         plusBtn.setImageResource(R.drawable.ic_plus);
         plusBtn.setColorFilter(Ui.MUTED);
-        plusBtn.setContentDescription("更多功能");
+        plusBtn.setContentDescription(I18n.t(this, "更多功能"));
         int pp = Ui.dp(this, 12);
         plusBtn.setPadding(pp, pp, pp, pp);
         plusBtn.setBackground(null);
@@ -1640,7 +1739,7 @@ public class AiActivity extends Activity {
         expandBtn296 = expandBtn;
         expandBtn.setImageResource(R.drawable.ic_expand);
         expandBtn.setColorFilter(Ui.MUTED);
-        expandBtn.setContentDescription("全屏编辑");
+        expandBtn.setContentDescription(I18n.t(this, "全屏编辑"));
         int ep = Ui.dp(this, 13);
         expandBtn.setPadding(ep, ep, ep, ep);
         expandBtn.setBackground(null);
@@ -1654,7 +1753,7 @@ public class AiActivity extends Activity {
         controls.addView(expandBtn, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
         controls.addView(Ui.spacer(this, 4, 1));
         sendBtn = new ImageView(this);
-        sendBtn.setContentDescription("发送");
+        sendBtn.setContentDescription(I18n.t(this, "发送"));
         int sp = Ui.dp(this, 14);
         sendBtn.setPadding(sp, sp, sp, sp);
         sendBtn.setClickable(true);
@@ -1770,7 +1869,11 @@ public class AiActivity extends Activity {
                     Ui.isNarrow(this) ? 72 : 112));
         }
         if (expandBtn296 != null) {
-            expandBtn296.setVisibility(Ui.isNarrow(this)
+            // vc338: 360dp exactly is not isNarrow (<360), yet
+            // plus+model+thinking+web+expand+send squeezed the
+            // model chip to "m..." on device. <=400dp hides
+            // expand (still in + panel) like narrow does.
+            expandBtn296.setVisibility(widthDp <= 400
                     ? View.GONE : View.VISIBLE);
         }
         // Header avatar narrow-hiding was baked at build
@@ -1780,7 +1883,9 @@ public class AiActivity extends Activity {
         // start squeezed into a narrow split pane kept it
         // crowding the title.
         if (headerAvatar != null) {
-            headerAvatar.setVisibility(Ui.isNarrow(this)
+            // vc338: same 360dp squeeze truncated the assistant
+            // title to "Coder 代码..."; avatar yields <=400dp.
+            headerAvatar.setVisibility(widthDp <= 400
                     ? View.GONE : View.VISIBLE);
         }
         if (drawer != null) {
@@ -1804,6 +1909,11 @@ public class AiActivity extends Activity {
             fp.setMarginEnd(side + (I18n.rtl(this)
                     ? aiInsetLeft : aiInsetRight));
             fab.setLayoutParams(fp);
+        }
+        // vc338: thinking-chip short label depends on width;
+        // rotation must re-label, not keep the portrait text.
+        if (modelChip != null && thinkingChip != null && store != null) {
+            refreshChips();
         }
     }
 
@@ -1859,7 +1969,7 @@ public class AiActivity extends Activity {
         head.addView(closeBtn);
         drawer.addView(head);
 
-        searchInput = Ui.input(this, "搜索标题或模型", "");
+        searchInput = Ui.input(this, "搜索标题、模型或消息内容", ""); // vc377
         searchInput.setFocusable(false);
         searchInput.setFocusableInTouchMode(false);
         searchInput.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
@@ -1882,7 +1992,8 @@ public class AiActivity extends Activity {
         // the drawer copy duplicated it and ate list height.
 
         ScrollView listScroll = new ScrollView(this);
-        listScroll.setVerticalScrollBarEnabled(false);
+        drawerListScroll = listScroll;
+        Ui.vFade(listScroll);
         drawerList = Ui.col(this);
         drawerList.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 12));
         listScroll.addView(drawerList);
@@ -2217,14 +2328,14 @@ public class AiActivity extends Activity {
         AiStore.Assistant a = currentAssistant();
         String assistantName = a != null && a.name != null && !a.name.isEmpty()
                 ? a.name : "AI 助手";
-        titleView.setText(assistantName);
+        titleView.setText(I18n.t(this, assistantName));
         if (headerAvatar != null) {
-            headerAvatar.setText(assistantName.trim().substring(0, 1)
-                    .toUpperCase(java.util.Locale.US));
+            headerAvatar.setText(I18n.t(this, assistantName).trim()
+                    .substring(0, 1).toUpperCase(java.util.Locale.US));
             // Keep the action in the description: refresh
             // used to overwrite 切换助手 with the bare name.
-            headerAvatar.setContentDescription(
-                    assistantName + "，切换助手");
+            headerAvatar.setContentDescription(I18n.t(this, 
+                    assistantName + "，切换助手"));
         }
         AiStore.Provider p = currentProvider();
         String model = currentModel();
@@ -2240,11 +2351,11 @@ public class AiActivity extends Activity {
         // Full text in the description: ui_audit treats ellipsis
         // + full-text description + clickable title block as
         // intentional, and screen readers get the whole line.
-        subtitleView.setContentDescription(subtitleFull);
+        subtitleView.setContentDescription(I18n.t(this, subtitleFull));
         String missing = missingConfig();
         banner.setVisibility(missing.isEmpty() ? View.GONE : View.VISIBLE);
         if (!missing.isEmpty()) {
-            bannerText.setText(missing + "，在 AI 设置里添加供应商、Key 并选择模型后即可聊天。");
+            bannerText.setText(I18n.t(this, missing + "，在 AI 设置里添加供应商、Key 并选择模型后即可聊天。"));
         }
         refreshChips();
     }
@@ -2310,35 +2421,37 @@ public class AiActivity extends Activity {
 
     private void refreshChips() {
         String model = currentModel();
-        modelChip.setText(model.isEmpty() ? "选择模型 ▾"
-                : shortModelName(model) + " ▾");
+        modelChip.setText(I18n.t(this, model.isEmpty() ? "选择模型 ▾"
+                : shortModelName(model) + " ▾"));
         // Description contains the chip's full raw text so the
         // ellipsized model name is still fully accessible.
-        modelChip.setContentDescription(model.isEmpty()
-                ? "选择模型 ▾" : model + " ▾（当前模型，点开选择模型，长按看全名）");
+        modelChip.setContentDescription(I18n.t(this, model.isEmpty()
+                ? "选择模型 ▾" : model + " ▾（当前模型，点开选择模型，长按看全名）"));
         if (thinkingChip != null) {
             int depth = store.thinkingDepth();
             // Audit P1-14: when the current model's 推理 capability
             // is off, AiClient sends no reasoning params at all,
             // so the chip must not look like the tier is in effect.
             boolean reasoning = reasoningEnabledForCurrentModel();
-            thinkingChip.setText(reasoning ? "思考·"
+            boolean tightComposer = getResources()
+                    .getConfiguration().screenWidthDp <= 400;
+            thinkingChip.setText(I18n.t(this, reasoning ? "思考·"
                     + (depth < 25 ? "浅" : depth < 60 ? "中" : "深")
-                    : "思考·未开启");
-            thinkingChip.setContentDescription(reasoning
+                    : tightComposer ? "思考·关" : "思考·未开启"));
+            thinkingChip.setContentDescription(I18n.t(this, reasoning
                     ? "思考深度，当前"
                             + (depth < 25 ? "浅" : depth < 60 ? "中" : "深")
                             + "，点开调整"
-                    : "思考深度：当前模型未开启推理，点开看说明");
+                    : "思考深度：当前模型未开启推理，点开看说明"));
         }
         if (webChip != null) {
             boolean on = store.webSearchOn();
-            webChip.setText(on ? "联网 开" : "联网");
+            webChip.setText(I18n.t(this, on ? "联网 开" : "联网"));
             // Landscape19: description stayed the initial
             // "联网" even while search was on.
-            webChip.setContentDescription(on
+            webChip.setContentDescription(I18n.t(this, on
                     ? "联网搜索已开启，点按关闭"
-                    : "联网搜索已关闭，点按开启");
+                    : "联网搜索已关闭，点按开启"));
             webChip.setTextColor(on ? Ui.BLUE : Ui.MUTED);
             webChip.setTypeface(on
                     ? android.graphics.Typeface.DEFAULT_BOLD
@@ -2404,7 +2517,7 @@ public class AiActivity extends Activity {
             sendBtn.setImageResource(R.drawable.ic_stop);
             sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
             sendBtn.setBackground(insetCircle(Ui.bg(Ui.RED, 999, this)));
-            sendBtn.setContentDescription("停止生成");
+            sendBtn.setContentDescription(I18n.t(this, "停止生成"));
             sendBtn.setEnabled(true);
             sendBtn.setClickable(true);
             sendBtn.setAlpha(1f);
@@ -2416,14 +2529,14 @@ public class AiActivity extends Activity {
             if (canSend) {
                 sendBtn.setColorFilter(Ui.dark ? 0xFF17181C : Color.WHITE);
                 sendBtn.setBackground(insetCircle(Ui.bg(Ui.BLUE, 999, this)));
-                sendBtn.setContentDescription("发送");
+                sendBtn.setContentDescription(I18n.t(this, "发送"));
                 sendBtn.setEnabled(true);
                 sendBtn.setClickable(true);
                 sendBtn.setAlpha(1f);
             } else {
                 sendBtn.setColorFilter(Ui.FAINT);
                 sendBtn.setBackground(insetCircle(Ui.bg(Ui.TRACK, 999, this)));
-                sendBtn.setContentDescription("发送（输入为空）");
+                sendBtn.setContentDescription(I18n.t(this, "发送（输入为空）"));
                 sendBtn.setEnabled(false);
                 sendBtn.setClickable(false);
                 sendBtn.setAlpha(0.55f);
@@ -2558,7 +2671,7 @@ public class AiActivity extends Activity {
         final String initialText = input.getText().toString();
         editor.setText(initialText);
         editor.setSelection(editor.getText().length());
-        editor.setHint("输入问题，可多轮追问…");
+        editor.setHint(I18n.t(this, "输入问题，可多轮追问…"));
         editor.setTextSize(15);
         editor.setTextColor(Ui.TEXT);
         editor.setHintTextColor(Ui.FAINT);
@@ -3214,7 +3327,7 @@ public class AiActivity extends Activity {
             android.widget.Switch toggle = new android.widget.Switch(this);
             Ui.styleSwitch(toggle);
             toggle.setChecked(item.enabled);
-            toggle.setContentDescription(item.name + "开关");
+            toggle.setContentDescription(I18n.t(this, item.name + "开关"));
             toggle.setOnCheckedChangeListener((b, checked) -> {
                 item.enabled = checked;
                 store.saveExtension(EXT_KINDS[tab], item);
@@ -3355,14 +3468,14 @@ public class AiActivity extends Activity {
         LinearLayout tiers = Ui.row(this);
         TextView[] tierViews = new TextView[3];
         Runnable update = () -> {
-            value.setText(reasoning
+            value.setText(I18n.t(this, reasoning
                     ? "思考深度 · " + tierLabels[curTier[0]]
-                    : "思考深度 · 当前模型未开启推理");
+                    : "思考深度 · 当前模型未开启推理"));
             for (int i = 0; i < 3; i++) {
                 Ui.styleChip(this, tierViews[i], i == curTier[0]);
-                tierViews[i].setContentDescription("思考深度"
+                tierViews[i].setContentDescription(I18n.t(this, "思考深度"
                         + tierLabels[i]
-                        + (i == curTier[0] ? "，当前" : ""));
+                        + (i == curTier[0] ? "，当前" : "")));
             }
         };
         for (int i = 0; i < 3; i++) {
@@ -3445,7 +3558,7 @@ public class AiActivity extends Activity {
         Ui.addRipple(plus, 8);
         Runnable update = () -> {
             int v = steps[idx[0]];
-            value.setText(v == 0 ? "不限" : v + " 条");
+            value.setText(I18n.t(this, v == 0 ? "不限" : v + " 条"));
             minus.setTextColor(idx[0] == 0 ? Ui.FAINT : Ui.BLUE_DARK);
             plus.setTextColor(idx[0] == steps.length - 1
                     ? Ui.FAINT : Ui.BLUE_DARK);
@@ -3501,9 +3614,9 @@ public class AiActivity extends Activity {
         if (attachmentCount != null) {
             attachmentCount.setText(pendingAttachments.size()
                     + "/" + MAX_ATTACHMENTS);
-            attachmentCount.setContentDescription("附件 "
+            attachmentCount.setContentDescription(I18n.t(this, "附件 "
                     + pendingAttachments.size() + " 个，最多 "
-                    + MAX_ATTACHMENTS + " 个");
+                    + MAX_ATTACHMENTS + " 个"));
         }
         if (attachmentClear != null) {
             attachmentClear.setVisibility(pendingAttachments.size() > 1
@@ -3528,7 +3641,7 @@ public class AiActivity extends Activity {
                     thumb.setBackground(Ui.bg(Ui.CARD, 6, this));
                     thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     thumb.setClickable(true);
-                    thumb.setContentDescription("查看大图");
+                    thumb.setContentDescription(I18n.t(this, "查看大图"));
                     // Landscape19: 36dp tap target; pad inside
                     // a 44dp target, visual stays 36dp.
                     int thumbPadL19 = Ui.dp(this, 4);
@@ -3583,9 +3696,22 @@ public class AiActivity extends Activity {
         }
     }
 
+    /** vc375: thumbnail cache key from sampled content
+     *  (head/middle/tail slices verbatim), not length +
+     *  hashCode of the last 64 chars -- two different images
+     *  sharing a tail (same encoder padding) showed each
+     *  other's thumbnail. */
+    static String thumbKey375(String prefix, String body) {
+        int n = body.length();
+        int mid = Math.max(0, n / 2 - 64);
+        return prefix + n + ":"
+                + body.substring(0, Math.min(n, 128)) + ":"
+                + body.substring(mid, Math.min(n, mid + 128)) + ":"
+                + body.substring(Math.max(0, n - 128));
+    }
+
     private android.graphics.Bitmap decodePendingThumb(String body) {
-        String key = "chip:" + body.length() + ":"
-                + body.substring(Math.max(0, body.length() - 64)).hashCode();
+        String key = thumbKey375("chip:", body);
         android.graphics.Bitmap cached;
         synchronized (thumbCache) { cached = thumbCache.get(key); }
         if (cached != null) return cached;
@@ -3922,6 +4048,9 @@ public class AiActivity extends Activity {
                     } else if (state[0] == 1) added++;
                     else duplicates++;
                     continue;
+                }
+                if (bytes.length == 0) {
+                    throw new Exception("文件是空的");
                 }
                 if (looksBinary(bytes)) {
                     throw new Exception("不支持二进制附件，请发文本或图片文件");
@@ -4369,7 +4498,7 @@ public class AiActivity extends Activity {
         Ui.addRipple(row, 8);
         row.setClickable(true);
         Ui.pressable(row);
-        row.setContentDescription(title + "，点按切换开关");
+        row.setContentDescription(I18n.t(this, title + "，点按切换开关"));
         row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
         return row;
     }
@@ -4861,8 +4990,8 @@ public class AiActivity extends Activity {
         ctxTag.setSingleLine(true);
         ctxTag.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
                 Ui.dp(this, 8), Ui.dp(this, 4));
-        ctxTag.setContentDescription("上下文 "
-                + modelContextTokens(provider, model));
+        ctxTag.setContentDescription(I18n.t(this, "上下文 "
+                + modelContextTokens(provider, model)));
         ctxTag.setBackground(Ui.bg(Ui.BG, Ui.R_SELECT, this));
         tagRow.addView(ctxTag);
         // Short tags fit one line; a horizontal scroller clipped
@@ -4903,8 +5032,8 @@ public class AiActivity extends Activity {
                             : R.drawable.ic_star);
                     copy.setColorFilter(nowFavorite
                             ? Ui.YELLOW : Ui.FAINT);
-                    copy.setContentDescription(nowFavorite
-                            ? "取消收藏" : "收藏模型");
+                    copy.setContentDescription(I18n.t(this, nowFavorite
+                            ? "取消收藏" : "收藏模型"));
                 }
             }
         });
@@ -5175,7 +5304,7 @@ public class AiActivity extends Activity {
 
     private void showSubtitle(String text) {
         if (subtitleView == null) return;
-        subtitleView.setText(text == null ? "" : text);
+        subtitleView.setText(text == null ? "" : I18n.t(this, text));
         subtitleView.setVisibility(text == null || text.isEmpty()
                 ? View.GONE : View.VISIBLE);
     }
@@ -6307,13 +6436,13 @@ public class AiActivity extends Activity {
                     + contextLabelText(currentContextTokens())
                     + " 上下文封顶";
             if (usageText != null) {
-                usageText.setText("发送 " + sent.length() + "/" + totalMsgs
+                usageText.setText(I18n.t(this, "发送 " + sent.length() + "/" + totalMsgs
                         + " 条（" + keepLabel + "）"
-                        + "\n在 + 面板「压缩历史」里改保留条数");
+                        + "\n在 + 面板「压缩历史」里改保留条数"));
             }
         } catch (Exception e) {
             if (usageText != null) {
-                usageText.setText("在 + 面板「压缩历史」里改保留条数");
+                usageText.setText(I18n.t(this, "在 + 面板「压缩历史」里改保留条数"));
             }
         }
     }
@@ -6374,6 +6503,7 @@ public class AiActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             p.topMargin = Ui.dp(this, 36);
             drawerList.addView(empty, p);
+            adjustDrawerListHeight();
             return;
         }
         String[] groups = {"今天", "昨天", "最近 30 天", "更早"};
@@ -6422,6 +6552,21 @@ public class AiActivity extends Activity {
             drawerList.addView(makeDrawerMoreRow(rendered,
                     filtered.size()));
         }
+        adjustDrawerListHeight();
+    }
+
+    /** vc357: with a handful of conversations the weighted
+     *  list scroll pushed 上下文压缩/清空 to the drawer bottom
+     *  leaving a huge blank between list and block. Short
+     *  lists wrap so the block sits right under the list;
+     *  long lists keep the weighted scroll. */
+    private void adjustDrawerListHeight() {
+        if (drawerListScroll == null || drawerList == null) return;
+        boolean shortList = drawerList.getChildCount() <= 9;
+        drawerListScroll.setLayoutParams(shortList
+                ? Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT)
+                : Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
     }
 
     private TextView makeDrawerMoreRow(int rendered, int total) {
@@ -6817,10 +6962,10 @@ public class AiActivity extends Activity {
             boolean atCap = renderWindow >= MAX_RENDER_WINDOW
                     || (newBudget >= MAX_RENDER_BUDGET
                     && newStart > countStart);
-            ((TextView) header).setText(atCap
+            ((TextView) header).setText(I18n.t(this, atCap
                     ? "已达同时显示上限（更早 " + newStart
                     + " 条仍在对话里）"
-                    : "加载更早的消息（还有 " + newStart + " 条）");
+                    : "加载更早的消息（还有 " + newStart + " 条）"));
             renderInsertAt = 1;
         }
         renderEndExclusive = boundaryEnd;
@@ -7090,7 +7235,12 @@ public class AiActivity extends Activity {
                             // marker existed still showed the
                             // synthetic prompt as a user bubble.
                             || content.startsWith(
-                                    "（网络中断，上一条回复被截断）"))) {
+                                    "（网络中断，上一条回复被截断）")
+                            // Legacy synthetic nudges saved
+                            // before they carried the marker.
+                            || content.startsWith("工具已经返回结果")
+                            || content.startsWith(
+                                    "工具调用轮次已达上限"))) {
                 // Synthetic auto-continue prompt: keep the reply
                 // group open, never a fake user bubble.
                 if (replyBody == null) {
@@ -7165,8 +7315,8 @@ public class AiActivity extends Activity {
                         interrupted.setMaxLines(2);
                         interrupted.setEllipsize(
                                 android.text.TextUtils.TruncateAt.END);
-                        interrupted.setContentDescription(
-                                "上次生成中断 · 可继续追问");
+                        interrupted.setContentDescription(I18n.t(this, 
+                                "上次生成中断 · 可继续追问"));
                         interrupted.setPadding(Ui.dp(this, 2),
                                 Ui.dp(this, 2), Ui.dp(this, 2),
                                 Ui.dp(this, 2));
@@ -7186,7 +7336,7 @@ public class AiActivity extends Activity {
                             if (toolName.trim().isEmpty()) continue;
                             ToolCard pc = addToolCard(replyBody,
                                     toolName.trim(), "", null);
-                            pc.status.setText("已中断");
+                            pc.status.setText(I18n.t(this, "已中断"));
                             pc.status.setTextColor(warningColor());
                             pc.done = true;
                         }
@@ -7201,7 +7351,7 @@ public class AiActivity extends Activity {
                                     : call.optString("name", "");
                             String args = fn != null ? fn.optString("arguments", "") : "";
                             ToolCard card = addToolCard(replyBody, name, args, null);
-                            card.status.setText("已调用");
+                            card.status.setText(I18n.t(this, "已调用"));
                             card.status.setTextColor(Ui.MUTED);
                             String id = call.optString("id", "");
                             if (!id.isEmpty()) cardsById.put(id, card);
@@ -7515,7 +7665,7 @@ public class AiActivity extends Activity {
         card.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         card.setClickable(true);
         Ui.pressable(card);
-        card.setContentDescription("附件 " + name + "，点按查看全文，长按复制");
+        card.setContentDescription(I18n.t(this, "附件 " + name + "，点按查看全文，长按复制"));
         card.setOnClickListener(v -> Ui.showDialog(this, name, body,
                 "复制", false, () -> copyText(body, "已复制")));
         card.setLongClickable(true);
@@ -7654,7 +7804,7 @@ public class AiActivity extends Activity {
             quoteCard.setClickable(true);
             Ui.addRipple(quoteCard, 8);
             Ui.pressable(quoteCard);
-            quoteCard.setContentDescription("查看引用全文");
+            quoteCard.setContentDescription(I18n.t(this, "查看引用全文"));
             quoteCard.setOnClickListener(v ->
                     Ui.showInfoDialog(this, "引用全文", quotedFull));
             LinearLayout.LayoutParams qp = Ui.lp(
@@ -7725,7 +7875,7 @@ public class AiActivity extends Activity {
                                 ViewGroup.LayoutParams.WRAP_CONTENT);
                         ip.topMargin = Ui.dp(this, 8);
                         image.setClickable(true);
-                        image.setContentDescription("查看大图");
+                        image.setContentDescription(I18n.t(this, "查看大图"));
                         final android.graphics.Bitmap[] shown =
                                 new android.graphics.Bitmap[1];
                         image.setOnClickListener(v -> {
@@ -7750,7 +7900,7 @@ public class AiActivity extends Activity {
                 expanded[0] = !expanded[0];
                 bubble.setText(expanded[0] ? displayText
                         : displayText.substring(0, 600) + "…");
-                toggle.setText(expanded[0] ? "收起" : "展开全文");
+                toggle.setText(I18n.t(this, expanded[0] ? "收起" : "展开全文"));
             }));
             wrap.addView(toggle);
         }
@@ -7971,7 +8121,7 @@ public class AiActivity extends Activity {
             }
             TextView usage = Ui.text(this, sb.toString(), 11,
                     Ui.FAINT, false);
-            usage.setContentDescription("本条步数、速度与上下文 token，点开看用量");
+            usage.setContentDescription(I18n.t(this, "本条步数、速度与上下文 token，点开看用量"));
             final long uContext = context, uCached = cached;
             final long uIn = inTokens;
             final long uOut = outTokens, uSteps = steps, uElapsed = elapsed;
@@ -8241,7 +8391,7 @@ public class AiActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(Ui.divider(this));
-        card.setContentDescription(title + "，点开看完整思考");
+        card.setContentDescription(I18n.t(this, title + "，点开看完整思考"));
         final boolean[] thinkOpen = {expanded};
         View.OnClickListener toggleThink = v -> toggleInPlace(card, () -> {
             thinkOpen[0] = !thinkOpen[0];
@@ -8587,13 +8737,57 @@ public class AiActivity extends Activity {
     }
 
     private void translateMessage(String content) {
-        if (busy || generationBusy) {
-            Ui.toast(this, "正在生成，等它完成再翻译");
-            return;
+        if (content == null || content.trim().isEmpty()) {
+            Ui.toast(this, "没有可翻译的内容"); return;
         }
         String text = content.length() > 8000 ? content.substring(0, 8000) : content;
-        sendUserText("请把下面这段内容翻译成中文（如果已经是中文则译成英文），"
-                + "只给出译文，代码和专有名词保持不变：\n\n" + text);
+        LinearLayout list = Ui.col(this);
+        TextView out = Ui.text(this, "翻译中…", 15, Ui.TEXT, false);
+        out.setTextIsSelectable(true); out.setLineSpacing(0, 1.4f);
+        list.addView(out);
+        Dialog dialog = showBottomSheet("翻译", list);
+        AiStore.Provider provider = currentProvider();
+        String model = currentModel();
+        if (provider == null || model.isEmpty()
+                || !new AiClient(store, provider, model).configured()) {
+            out.setText(I18n.t(this, "先配置 AI 供应商和模型")); return;
+        }
+        new Thread(() -> {
+            try {
+                JSONArray payload = new JSONArray();
+                JSONObject user = new JSONObject();
+                user.put("role", "user");
+                user.put("content", "请把下面这段内容翻译成中文（如果已经是中文则译成英文），"
+                        + "只给出译文，代码和专有名词保持不变：\n\n" + text);
+                payload.put(user);
+                StringBuilder acc = new StringBuilder();
+                new AiClient(store, provider, model).chat(payload, null, null,
+                        new AiClient.Callback() {
+                            @Override public void onToken(String t) {
+                                acc.append(t);
+                                runOnUiThread(() -> out.setText(acc.toString()));
+                            }
+                            @Override public void onToolCall(String n, String a) {}
+                            @Override public void onToolResult(String n, String r, boolean ok) {}
+                            @Override public void onUsage(int pr, int co, int ca, boolean est) {}
+                            @Override public void onDone(String full, JSONArray u) {
+                                runOnUiThread(() -> {
+                                    out.setText(full == null || full.isEmpty()
+                                            ? acc.toString() : full);
+                                    TextView copy = Ui.button(AiActivity.this, "复制译文", true);
+                                    copy.setOnClickListener(v -> copyText(
+                                            out.getText().toString(), "已复制译文"));
+                                    list.addView(copy);
+                                });
+                            }
+                            @Override public void onError(String m) {
+                                runOnUiThread(() -> out.setText("翻译失败：" + m));
+                            }
+                        });
+            } catch (Exception e) {
+                runOnUiThread(() -> out.setText("翻译失败：" + e.getMessage()));
+            }
+        }).start();
     }
 
     /** Flip the rendered star icon/label for one message in
@@ -8611,7 +8805,7 @@ public class AiActivity extends Activity {
                     ? R.drawable.ic_star_filled
                     : R.drawable.ic_star);
             iv.setColorFilter(starred ? Ui.YELLOW : Ui.MUTED);
-            iv.setContentDescription(starred ? "取消收藏" : "收藏");
+            iv.setContentDescription(I18n.t(this, starred ? "取消收藏" : "收藏"));
         }
         int vis = starred ? View.VISIBLE : View.GONE;
         View label = messagesView.findViewWithTag(
@@ -8643,12 +8837,46 @@ public class AiActivity extends Activity {
     private void showStarredSheet() {
         LinearLayout list = Ui.col(this);
         Dialog dialog = showBottomSheet("收藏消息", list);
+        // vc375: starred list had no search -- with many
+        // stars the only way was scrolling. Filter rows in
+        // place (sheet/input stay, focus is kept).
+        EditText search375 = Ui.input(this, "搜索收藏内容", "");
+        list.addView(search375, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout rows375 = Ui.col(this);
+        list.addView(rows375);
+        renderStarredRows375(rows375, dialog, "");
+        search375.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(
+                    CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(
+                    CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(
+                    android.text.Editable s) {
+                renderStarredRows375(rows375, dialog,
+                        s.toString().trim()
+                                .toLowerCase(Locale.ROOT));
+            }
+        });
+    }
+
+    private void renderStarredRows375(LinearLayout list,
+                                      Dialog dialog, String q375) {
+        list.removeAllViews();
         boolean any = false;
         for (AiStore.Conversation c : sortedConversations()) {
             if (c.messages == null) continue;
             for (int i = 0; i < c.messages.length(); i++) {
                 JSONObject msg = c.messages.optJSONObject(i);
                 if (msg == null || !msg.optBoolean("starred", false)) continue;
+                if (!q375.isEmpty()
+                        && !contentText(msg).toLowerCase(Locale.ROOT)
+                                .contains(q375)
+                        && !safe(c.title).toLowerCase(Locale.ROOT)
+                                .contains(q375)) {
+                    continue;
+                }
                 any = true;
                 final String convId = c.id;
                 final int msgIndex = i;
@@ -8685,13 +8913,12 @@ public class AiActivity extends Activity {
                 unstar.setClickable(true);
                 unstar.setOnClickListener(v -> {
                     unstarMessage(convId, msgIndex);
-                    dismissSafely(dialog);
-                    showStarredSheet();
+                    renderStarredRows375(list, dialog, q375);
                 });
                 row.addView(unstar);
                 row.setOnClickListener(v -> {
                     dismissSafely(dialog);
-                    openConversation(convId);
+                    openStarredMessage(convId, msgIndex);
                 });
                 LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -8700,13 +8927,65 @@ public class AiActivity extends Activity {
             }
         }
         if (!any) {
-            TextView empty = Ui.text(this, "还没有收藏的消息\n在消息下方点收藏图标即可收藏",
+            TextView empty = Ui.text(this, q375.isEmpty()
+                    ? "还没有收藏的消息\n在消息下方点收藏图标即可收藏"
+                    : "没有搜到这条收藏，换个关键词试试",
                     13, Ui.MUTED, false);
             empty.setGravity(Gravity.CENTER);
             empty.setLineSpacing(0, 1.4f);
             empty.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 24));
             list.addView(empty);
         }
+    }
+
+    /** Open the conversation AND land on the starred message,
+     *  expanding the render window when it is older than the
+     *  initially rendered tail. */
+    private void openStarredMessage(String convId, int msgIndex) {
+        openConversation(convId);
+        if (conv == null || conv.messages == null
+                || !convId.equals(conv.id)) return;
+        int total = conv.messages.length();
+        if (msgIndex < 0 || msgIndex >= total) return;
+        int need = total - msgIndex;
+        if (need > renderWindow) {
+            renderWindow = Math.min(MAX_RENDER_WINDOW, need);
+            preserveScrollOnce = true;
+            renderMessages();
+        }
+        if (scroll == null || messagesView == null) return;
+        scroll.post(() -> {
+            View target = findViewWithTag(messagesView,
+                    "starLabel:" + msgIndex);
+            if (target == null) {
+                target = findViewWithTag(messagesView,
+                        "userMsg:" + msgIndex);
+            }
+            if (target == null) {
+                Ui.notice(this, "这条收藏太早了，先点「加载更早」再找");
+                return;
+            }
+            int y = 0;
+            View v = target;
+            while (v != null && v != messagesView) {
+                y += v.getTop();
+                v = v.getParent() instanceof View
+                        ? (View) v.getParent() : null;
+            }
+            scroll.smoothScrollTo(0, Math.max(0, y - Ui.dp(this, 24)));
+        });
+    }
+
+    private static View findViewWithTag(View root, String tag) {
+        if (tag.equals(root.getTag())) return root;
+        if (root instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) root;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View found = findViewWithTag(g.getChildAt(i), tag);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private void unstarMessage(String convId, int msgIndex) {
@@ -8856,8 +9135,8 @@ public class AiActivity extends Activity {
         ip.bottomMargin = Ui.dp(this, 8);
         card.addView(imageScroll, ip);
         card.addView(Ui.divider(this));
-        card.setContentDescription(friendlyToolName(holder.name)
-                + "，点开看工具详情");
+        card.setContentDescription(I18n.t(this, friendlyToolName(holder.name)
+                + "，点开看工具详情"));
         // Tap opens the bottom-sheet detail window (工具调用 /
         // tool name / 参数 json / 调用结果 json, copy + download);
         // no in-place detail expansion.
@@ -8967,7 +9246,7 @@ public class AiActivity extends Activity {
             }
             long sec = Math.max(0,
                     (now - holder.startedAt) / 1000);
-            holder.status.setText("执行中 " + sec + "s");
+            holder.status.setText(I18n.t(this, "执行中 " + sec + "s"));
             holder.status.animate()
                     .alpha(holder.status.getAlpha() < 0.8f
                             ? 1f : 0.55f)
@@ -9009,10 +9288,10 @@ public class AiActivity extends Activity {
                         ? System.currentTimeMillis() - holder.startedAt : 0;
         holder.status.animate().cancel();
         holder.status.setAlpha(1f);
-        holder.status.setText(elapsedMs <= 0 ? (ok ? "✓" : "✕ 失败")
+        holder.status.setText(I18n.t(this, elapsedMs <= 0 ? (ok ? "✓" : "✕ 失败")
                 : ok ? "✓ " + String.format(Locale.ROOT, "%.1fs", elapsedMs / 1000.0)
                 : "✕ 失败 " + String.format(Locale.ROOT, "%.1fs",
-                        elapsedMs / 1000.0));
+                        elapsedMs / 1000.0)));
         holder.status.setTextColor(ok ? Ui.GREEN : Ui.RED);
         holder.status.setScaleX(0.92f);
         holder.status.setScaleY(0.92f);
@@ -9048,7 +9327,7 @@ public class AiActivity extends Activity {
         image.setBackground(Ui.bg(Ui.CARD, 8, this));
         image.setClipToOutline(true);
         image.setClickable(true);
-        image.setContentDescription("查看大图");
+        image.setContentDescription(I18n.t(this, "查看大图"));
         final android.graphics.Bitmap[] shown =
                 new android.graphics.Bitmap[1];
         image.setOnClickListener(v -> {
@@ -9990,7 +10269,7 @@ public class AiActivity extends Activity {
         // stealing the long-press.
         tv.setTextIsSelectable(true);
         tv.setTag("keepSelectable");
-        tv.setHighlightColor(Ui.dark ? 0x59C9B37E : Ui.BLUE_SOFT);
+        tv.setHighlightColor(Ui.dark ? 0x8CC9B37E : 0x8CA18B4E);
         tv.setLineSpacing(0, 1.32f);
         // One-line paragraphs measured ~21.8dp tall in the
         // self-check audit: selectable body text is a touch
@@ -10661,8 +10940,8 @@ public class AiActivity extends Activity {
                 : "已折叠中间 " + folded + " 行 · 点按展开全部";
         if (!text.contentEquals(state.hint.getText())) {
             state.hint.setText(text);
-            state.hint.setContentDescription(
-                    text + "（复制仍为全文）");
+            state.hint.setContentDescription(I18n.t(this, 
+                    text + "（复制仍为全文）"));
             applyTableHintWidth(state);
         }
     }
@@ -10804,9 +11083,7 @@ public class AiActivity extends Activity {
 
     /** Sampled + cached thumbnail decode (was full decode per render). */
     private android.graphics.Bitmap decodeThumb(String dataUrl) {
-        String key = dataUrl.length() + ":"
-                + dataUrl.substring(Math.max(0, dataUrl.length() - 64))
-                        .hashCode();
+        String key = thumbKey375("", dataUrl);
         android.graphics.Bitmap cached;
         synchronized (thumbCache) { cached = thumbCache.get(key); }
         if (cached != null) return cached;
@@ -10850,8 +11127,7 @@ public class AiActivity extends Activity {
             image.setVisibility(View.GONE);
             return;
         }
-        String key = (pendingBody ? "chip:" : "") + body.length() + ":"
-                + body.substring(Math.max(0, body.length() - 64)).hashCode();
+        String key = thumbKey375(pendingBody ? "chip:" : "", body);
         image.setTag(key);
         android.graphics.Bitmap cached;
         synchronized (thumbCache) { cached = thumbCache.get(key); }
@@ -11063,7 +11339,11 @@ public class AiActivity extends Activity {
                 String content = contentText(msg).trim();
                 if (content.isEmpty()) continue;
                 if ("user".equals(role)
-                        && msg.optBoolean("_auto_continue", false)) {
+                        && (msg.optBoolean("_auto_continue", false)
+                                || content.startsWith(
+                                        "工具已经返回结果")
+                                || content.startsWith(
+                                        "工具调用轮次已达上限"))) {
                     continue;
                 } else if ("user".equals(role)
                         && msg.optBoolean(AiClient.TOOL_IMAGE_MARKER, false)) {
@@ -12055,7 +12335,7 @@ public class AiActivity extends Activity {
         tv.setMovementMethod(new LinkMovement());
         tv.setTextIsSelectable(true);
         tv.setTag("keepSelectable");
-        tv.setHighlightColor(Ui.dark ? 0x59C9B37E : Ui.BLUE_SOFT);
+        tv.setHighlightColor(Ui.dark ? 0x8CC9B37E : 0x8CA18B4E);
         // Same 44dp floor as settled body text (addRichText):
         // a one-line streaming segment measured 21.8dp in the
         // self-check audit and was hard to long-press.
@@ -12207,11 +12487,11 @@ public class AiActivity extends Activity {
             LinearLayout head = (LinearLayout) row.getChildAt(0);
             TextView label = (TextView) head.getChildAt(2);
             String foldLabel = "再显示 " + hiddenCards.size() + " 步";
-            label.setText(expanded ? "收起" : foldLabel);
+            label.setText(I18n.t(this, expanded ? "收起" : foldLabel));
             TextView chevron = (TextView) head.getChildAt(4);
             chevron.setRotation(expanded ? 90f : 0f);
-            toggle.setContentDescription(expanded
-                    ? "收起这段工具调用" : "展开这段工具调用");
+            toggle.setContentDescription(I18n.t(this, expanded
+                    ? "收起这段工具调用" : "展开这段工具调用"));
         }
         for (int i = toggleAt; i < toggles.size(); i++) {
             removeFromParent(toggles.get(i));
@@ -12426,7 +12706,7 @@ public class AiActivity extends Activity {
                 Ui.dp(this, 2), Ui.dp(this, 2));
         speed.setMinHeight(Ui.dp(this, 44));
         speed.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        speed.setContentDescription("本轮步数、速度与上下文 token，点开看用量");
+        speed.setContentDescription(I18n.t(this, "本轮步数、速度与上下文 token，点开看用量"));
         speed.setClickable(true);
         speed.setOnClickListener(v -> showUsagePopup(
                 turnContextTokens,
@@ -13769,7 +14049,7 @@ public class AiActivity extends Activity {
             // (296 hot-path): half the ticks re-set the same
             // text and re-laid-out the thinking row.
             if (seconds != lastSeconds) {
-                title.setText("思考中… " + seconds + " 秒");
+                title.setText(I18n.t(this, "思考中… " + seconds + " 秒"));
             }
             tickThinking(gen, card, title, seconds);
         }, 500);
@@ -13805,8 +14085,8 @@ public class AiActivity extends Activity {
         thinkSealedSeconds += seconds;
         thinkSegmentSeconds.add(seconds);
         if (thinkTitle != null) {
-            thinkTitle.setText(seconds > 0
-                    ? "思考了 " + seconds + " 秒" : "思考过程");
+            thinkTitle.setText(I18n.t(this, seconds > 0
+                    ? "思考了 " + seconds + " 秒" : "思考过程"));
         }
         if (!thinkOpenHolder[0]) {
             if (thinkBody != null) {
@@ -15112,6 +15392,18 @@ public class AiActivity extends Activity {
         return decided && approved.get() && gen == activeSendGen;
     }
 
+    /** Category the gate actually checks for this tool name,
+     *  so always-allow writes the override that takes effect.
+     *  vc373: external MCP (gateExternal = CAT_APP) and the
+     *  *_chat reroute both resolved to CAT_READ here. */
+    private static String confirmCategory(String tool) {
+        if (tool == null) return AiStore.CAT_READ;
+        if (tool.startsWith("mcp__")) return AiStore.CAT_APP;
+        String name = tool.endsWith("_chat")
+                ? tool.substring(0, tool.length() - 5) : tool;
+        return BuiltinTools.categoryOf(name);
+    }
+
     /**
      * Generic ask-mode confirmation for non-edit tools (terminal, pip,
      * settings, file create/delete, page/run/snippet actions). Blocks
@@ -15166,7 +15458,7 @@ public class AiActivity extends Activity {
                             Ui.dp(this, lines * 22 + 30)));
             content.addView(detailScroll,
                     Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, height));
-            String category = BuiltinTools.categoryOf(tool);
+            String category = confirmCategory(tool);
             String categoryLabel = AiStore.categoryLabel(category);
             Dialog dialog = Ui.showDialog(this,
                     title == null || title.isEmpty() ? "AI 请求操作权限" : title,
@@ -15225,7 +15517,7 @@ public class AiActivity extends Activity {
         pendingEditLatch = latch;
         AtomicBoolean approved = new AtomicBoolean(false);
         final Dialog[] dialogRef = new Dialog[1];
-        String category = BuiltinTools.categoryOf(tool);
+        String category = confirmCategory(tool);
         String categoryLabel = AiStore.categoryLabel(category);
         current.runOnUiThread(() -> {
             if (current.isFinishing() || current.isDestroyed()) {
@@ -15318,7 +15610,7 @@ public class AiActivity extends Activity {
         try {
             File contextFile = new File(getFilesDir(), "ai_context.json");
             if (contextFile.isFile()) {
-                JSONObject snap = new JSONObject(Io.read(contextFile));
+                JSONObject snap = new JSONObject(Io.read(contextFile, 8L * 1024 * 1024)); /*vc388*/
                 String snapshot = boundedSnapshot(
                         snap.optString("code", ""),
                         snap.optString("currentFile", ""));
@@ -15329,7 +15621,7 @@ public class AiActivity extends Activity {
         try {
             File tabsFile = new File(new File(getFilesDir(), "drafts"), "tabs.json");
             if (!tabsFile.isFile()) return "";
-            JSONObject root = new JSONObject(Io.read(tabsFile));
+            JSONObject root = new JSONObject(Io.read(tabsFile, 16L * 1024 * 1024)); /*vc388*/
             JSONArray tabs = root.optJSONArray("tabs");
             if (tabs == null || tabs.length() == 0) return "";
             int active = Math.max(0, Math.min(root.optInt("active", 0), tabs.length() - 1));
@@ -15339,7 +15631,7 @@ public class AiActivity extends Activity {
             if (code.trim().isEmpty()) {
                 String path = tab.optString("path", "");
                 if (!path.isEmpty() && new File(path).isFile()) {
-                    code = Io.read(new File(path));
+                    code = Io.read(new File(path), 4L * 1024 * 1024); /*vc388*/
                 }
             }
             return boundedSnapshot(code, tab.optString("name", ""));
@@ -15513,7 +15805,12 @@ public class AiActivity extends Activity {
         return lower.startsWith("error") || lower.startsWith("错误")
                 || lower.startsWith("失败") || lower.contains("\"iserror\":true")
                 || lower.contains("\"is_error\":true")
-                || result.contains("\"ok\":false");
+                || result.contains("\"ok\":false")
+                || result.contains("\"success\":false")
+                || result.contains("\"success\": false")
+                || java.util.regex.Pattern.compile(
+                        "\"exitCode\"\\s*:\\s*-?[1-9]")
+                        .matcher(result).find();
     }
 
     private static String summarize(String text, int max) {

@@ -65,6 +65,8 @@ final class AiContextSnapshotWriter {
     }
 
     private static JSONObject pendingFields;
+    // Only ever the application context (mergeAsync), never an Activity.
+    @android.annotation.SuppressLint("StaticFieldLeak")
     private static Context pendingCtx;
     private static boolean pendingScheduled;
     private static final java.util.concurrent.ExecutorService WRITER =

@@ -90,8 +90,10 @@ public final class AiStore {
         public ModelConfig copy() {
             ModelConfig c = new ModelConfig();
             c.displayName = displayName; c.type = type;
-            c.inputModalities = new ArrayList<>(inputModalities);
-            c.outputModalities = new ArrayList<>(outputModalities);
+            c.inputModalities = inputModalities == null
+                    ? new ArrayList<>() : new ArrayList<>(inputModalities);
+            c.outputModalities = outputModalities == null
+                    ? new ArrayList<>() : new ArrayList<>(outputModalities);
             c.capChat = capChat; c.capVision = capVision;
             c.capTools = capTools; c.capReasoning = capReasoning;
             c.contextLength = contextLength;
@@ -260,7 +262,8 @@ public final class AiStore {
     public static final String CAT_SENSITIVE = "sensitive";
 
     public static final String[] PERM_CATEGORIES =
-            {CAT_FILE, CAT_TERMINAL, CAT_PIP, CAT_SETTINGS, CAT_SENSITIVE};
+            {CAT_FILE, CAT_TERMINAL, CAT_PIP, CAT_SETTINGS,
+                    CAT_SENSITIVE, CAT_APP};
 
     private static final int MAX_TOOL_LOG = 100;
 
@@ -479,7 +482,7 @@ public final class AiStore {
                         + "PyNova 内置 tkinter 兼容层（常用控件子集：Label/Button/Entry/"
                         + "Checkbutton/Radiobutton/Listbox/Scale/Canvas、ttk.Combobox/"
                         + "Progressbar/Notebook、messagebox，pack/grid/place 近似布局，"
-                        + "不是桌面版 Tk，没有真多窗口/拖拽/PhotoImage 显示）；"
+                        + "不是桌面版 Tk，没有真多窗口/PhotoImage 显示，Scale 可拖动连续改值）；"
                         + "没有 pygame/Kivy 本体（无 Android 轮子），不要写 import pygame；"
                         + "游戏类需求用内置 pynova_game（pygame 风格子集：display.set_mode/"
                         + "draw.rect/circle/line、event.get 触摸、time.Clock、font 渲染，"
@@ -1512,7 +1515,17 @@ public final class AiStore {
         try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
             byte[] buf = new byte[64 * 1024];
             int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                // vc396: same 64MB ceiling as AI backup --
+                // one corrupt/huge conversation file must
+                // cost only itself, not OOM the history load
+                // (catch-Throwable cannot recover from OOM).
+                if (out.size() > 64L * 1024 * 1024) {
+                    throw new java.io.IOException(
+                            "conversation file too large");
+                }
+            }
         }
         return out.toString(StandardCharsets.UTF_8.name());
     }
