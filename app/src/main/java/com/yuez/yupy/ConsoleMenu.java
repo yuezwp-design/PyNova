@@ -24,6 +24,29 @@ public final class ConsoleMenu {
         void onFnKey(String key);
         /** Extra host items inserted at the top of the overflow menu. */
         List<Ui.MenuItem> extraOverflowItems();
+        /** vc391: copy a redacted error log (keys/paths masked). */
+        default boolean hasRedactedLog() { return false; }
+        default void onCopyRedactedLog() {}
+    }
+
+    /** Shared vc391 report: version/env header + redacted tail. */
+    public static String redactedReport(String sourceLabel,
+                                        Integer exitCode,
+                                        String output) {
+        java.util.List<String> header = new ArrayList<>();
+        header.add("版本: PyNova " + BuildConfig.VERSION_NAME
+                + " (vc" + BuildConfig.VERSION_CODE + " · "
+                + BuildConfig.EDITION + ")");
+        header.add("环境: Python " + BuildConfig.PY_VERSION
+                + " · " + BuildConfig.APP_ABI
+                + " · Android " + android.os.Build.VERSION.RELEASE
+                + " (SDK " + android.os.Build.VERSION.SDK_INT + ")");
+        if (sourceLabel != null && !sourceLabel.isEmpty()) {
+            header.add("文件: " + sourceLabel);
+        }
+        if (exitCode != null) header.add("退出码: " + exitCode);
+        return LogRedact.buildReport(
+                header.toArray(new String[0]), output, 12000);
     }
 
     private ConsoleMenu() {}
@@ -43,6 +66,10 @@ public final class ConsoleMenu {
             items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制选中", console::copySelection));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_copy, "全部复制", console::copyAll));
+        if (host.hasRedactedLog()) {
+            items.add(new Ui.MenuItem(R.drawable.ic_copy,
+                    "复制脱敏日志", host::onCopyRedactedLog));
+        }
         items.add(Ui.MenuItem.sub(R.drawable.ic_fn, "发送 Fn 键", fnItems(host)));
         // Landscape22: anchoring to the console itself
         // (landscape18) broke Ui.showMenu's flip maths --
@@ -65,6 +92,10 @@ public final class ConsoleMenu {
             items.add(new Ui.MenuItem(R.drawable.ic_stop, host.stopLabel(), true, host::onStop));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_copy, "全部复制", console::copyAll));
+        if (host.hasRedactedLog()) {
+            items.add(new Ui.MenuItem(R.drawable.ic_copy,
+                    "复制脱敏日志", host::onCopyRedactedLog));
+        }
         items.add(new Ui.MenuItem(R.drawable.ic_select, "选择文字", console::enterSelectMode));
         items.add(Ui.MenuItem.sub(R.drawable.ic_fn, "发送 Fn 键", fnItems(host)));
         // Landscape22: a null/detached anchor falls back

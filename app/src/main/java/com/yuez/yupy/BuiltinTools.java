@@ -130,6 +130,11 @@ public final class BuiltinTools {
                 return AiStore.CAT_SETTINGS;
             case "open_page":
                 return AiStore.CAT_APP;
+            case "browser_control":
+                // vc373: was missing here and in isBuiltin, so it
+                // classified as CAT_READ and the MCP-panel off
+                // switch never refused execution.
+                return AiStore.CAT_TERMINAL;
             default:
                 return AiStore.CAT_READ;
         }
@@ -163,6 +168,7 @@ public final class BuiltinTools {
             case "add_snippet":
             case "delete_snippet":
             case "web_search":
+            case "browser_control":
                 return true;
             default:
                 return false;
@@ -194,6 +200,7 @@ public final class BuiltinTools {
             {"add_snippet", "存入代码库", "把代码存进代码库「我的」"},
             {"delete_snippet", "删代码库条目", "删除代码库「我的」一条"},
             {"web_search", "联网搜索", "联网查最新资料（联网开关开启时可用）"},
+            {"browser_control", "浏览器操控", "打开页面/click/fill/拿文字/截图/配置切换"},
     };
 
     /** Full catalogue incl. v1.8 extra tools (edit/read/run/pip/device). */
@@ -444,7 +451,30 @@ public final class BuiltinTools {
 
             JSONObject webProps = new JSONObject();
             webProps.put("query", stringProp("要联网搜索的关键词或问题"));
-            tools.put(tool("web_search",
+                        JSONObject browserProps = new JSONObject();
+            browserProps.put("action", enumProp("goto/click/fill/text/screenshot/evaluate", "goto", "click", "fill", "text", "screenshot", "evaluate"));
+            browserProps.put("url", stringProp("要打开的网址；单步 click/fill/text/screenshot/evaluate 也必须带 url（每次调用都是新页面，不保留上次状态）"));
+            browserProps.put("selector", stringProp("click/fill/text 的 CSS 选择器"));
+            browserProps.put("value", stringProp("fill 的值 / evaluate 的 JS"));
+            browserProps.put("profile", stringProp("可选浏览器配置名"));
+            JSONObject stepProps = new JSONObject();
+            stepProps.put("action", enumProp("goto/click/fill/text/screenshot/evaluate", "goto", "click", "fill", "text", "screenshot", "evaluate"));
+            stepProps.put("url", stringProp("goto 的网址"));
+            stepProps.put("selector", stringProp("click/fill/text 的 CSS 选择器"));
+            stepProps.put("value", stringProp("fill 的值 / evaluate 的 JS"));
+            JSONObject stepItems = new JSONObject();
+            stepItems.put("type", "object");
+            stepItems.put("properties", stepProps);
+            stepItems.put("additionalProperties", false);
+            JSONObject stepsProp = new JSONObject();
+            stepsProp.put("type", "array");
+            stepsProp.put("items", stepItems);
+            stepsProp.put("description", "多步同会话：[{action:goto,url:...},{action:fill,selector:...,value:...},{action:click,selector:...},{action:text,selector:body}]，表单流程必须用 steps 一次调用完成，不要分多次调用");
+            browserProps.put("steps", stepsProp);
+            tools.put(tool("browser_control",
+                    "操控内置浏览器（pynova_browser/playwright 写法）：goto 打开页面、click/fill 操作、text 拿文字、screenshot 截图（存 Download 并返回绝对路径）、evaluate 执行 JS，可带 profile 配置。每次调用都是新页面、表单状态不保留；多步流程用 steps 在同一次调用里顺序执行",
+                    browserProps, new JSONArray()));
+tools.put(tool("web_search",
                     "联网搜索最新资料并返回标题、摘要和来源链接（只读）。"
                             + "用户要求联网搜索、问最新/实时信息、或本地知识"
                             + "可能过时时必须调用本工具真查，禁止声称没有"
@@ -899,6 +929,8 @@ public final class BuiltinTools {
                 return deleteSnippet(args.optString("title", ""));
             case "web_search":
                 return webSearch(args.optString("query", ""));
+            case "browser_control":
+                return browserControl(args);
             default:
                 if (ExtraEditTools.isExtra(name)) {
                     return ExtraEditTools.handle(ctx, actionConfirmer, name, args);
@@ -917,6 +949,182 @@ public final class BuiltinTools {
                 }
                 return errorJson("unknown_tool", "未知工具：" + name);
         }
+    }
+
+    /** Python string literal without JSONObject.quote's \/ escapes
+     *  (those produced SyntaxWarning: invalid escape sequence in
+     *  every generated browser script). */
+    private static String pyQuote(String v) {
+        StringBuilder sb = new StringBuilder("\"");
+        for (char ch : (v == null ? "" : v).toCharArray()) {
+            switch (ch) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (ch < 0x20) sb.append(String.format("\\u%04x", (int) ch));
+                    else sb.append(ch);
+            }
+        }
+        return sb.append("\"").toString();
+    }
+
+    private static String browserStepPy(String action, String url,
+                                        String sel, String val,
+                                        boolean[] navigated) {
+        StringBuilder py = new StringBuilder();
+        if ("goto".equals(action)) {
+            if (url.isEmpty()) return null;
+            py.append("    page.goto(").append(pyQuote(url)).append(")\n");
+            py.append("    print(page.title())\n");
+            py.append("    print(page.inner_text('body')[:2000])\n");
+            navigated[0] = true;
+            return py.toString();
+        }
+        if (!navigated[0]) {
+            if (url.isEmpty()) return null;
+            py.append("    page.goto(").append(pyQuote(url)).append(")\n");
+            navigated[0] = true;
+        }
+        switch (action) {
+            case "click":
+                py.append("    page.click(").append(pyQuote(sel)).append(")\n");
+                py.append("    print(page.inner_text('body')[:2000])\n");
+                break;
+            case "fill":
+                py.append("    page.fill(").append(pyQuote(sel))
+                        .append(",").append(pyQuote(val)).append(")\n");
+                py.append("    print('filled')\n");
+                break;
+            case "text":
+                py.append("    print(page.inner_text(")
+                        .append(pyQuote(sel)).append(")[:4000])\n");
+                break;
+            case "screenshot": {
+                String path = "/storage/emulated/0/Download/pynova-browser-"
+                        + System.currentTimeMillis() + ".png";
+                py.append("    _p=").append(pyQuote(path)).append("\n");
+                py.append("    page.screenshot(path=_p, full_page=True)\n");
+                py.append("    import os as _os\n");
+                py.append("    print('screenshot', _p, _os.path.getsize(_p))\n");
+                break;
+            }
+            case "evaluate":
+                py.append("    print(page.evaluate(")
+                        .append(pyQuote(val)).append("))\n");
+                break;
+            default:
+                return null;
+        }
+        return py.toString();
+    }
+
+    private String browserControl(JSONObject args) throws Exception {
+        String profile = args.optString("profile", "");
+        StringBuilder py = new StringBuilder();
+        py.append("from pynova_browser import sync_playwright\n");
+        py.append("import json\n");
+        py.append("with sync_playwright() as pw:\n");
+        py.append("    b=pw.chromium.launch()\n");
+        py.append(profile.isEmpty() ? "    ctx=b.new_context()\n"
+                : "    ctx=b.new_context(profile=" + pyQuote(profile) + ")\n");
+        py.append("    page=ctx.new_page()\n");
+        boolean[] navigated = {false};
+        JSONArray steps = args.optJSONArray("steps");
+        if (steps != null && steps.length() > 0) {
+            if (steps.length() > 20) {
+                return errorJson("invalid_arguments",
+                        "browser_control steps 最多 20 步");
+            }
+            for (int i = 0; i < steps.length(); i++) {
+                JSONObject st = steps.optJSONObject(i);
+                if (st == null) {
+                    return errorJson("invalid_arguments",
+                            "browser_control steps[" + i + "] 不是对象");
+                }
+                String stepPy = browserStepPy(
+                        st.optString("action", "goto"),
+                        st.optString("url", ""),
+                        st.optString("selector", "body"),
+                        st.optString("value", ""), navigated);
+                if (stepPy == null) {
+                    return errorJson("invalid_arguments",
+                            "browser_control steps[" + i + "] 无效："
+                                    + "goto 必须带 url，未打开页面前不能"
+                                    + " click/fill/text/screenshot/evaluate");
+                }
+                py.append("    print('[step ").append(i + 1).append("]')\n");
+                py.append(stepPy);
+            }
+        } else {
+            String action = args.optString("action", "goto");
+            String stepPy = browserStepPy(action,
+                    args.optString("url", ""),
+                    args.optString("selector", "body"),
+                    args.optString("value", ""), navigated);
+            if (stepPy == null) {
+                return errorJson("invalid_arguments",
+                        "browser_control 必须带 url：每次调用都是新页面，"
+                                + "不保留上次状态，也不会默认打开 example.com。"
+                                + "多步表单流程请用 steps 一次调用完成");
+            }
+            py.append(stepPy);
+        }
+        // vc373: gate as browser_control itself with every
+        // step visible. The old path fell through to
+        // run_python_code, whose 300-char preview was mostly
+        // the generated header -- url/click/fill/evaluate
+        // steps past it were approved unseen.
+        String denied = gate("browser_control",
+                AiStore.CAT_TERMINAL, "AI 想操控浏览器",
+                browserConfirmDetail(args));
+        if (denied != null) return denied;
+        return runPythonCodeInternal(py.toString(), "", 60, args,
+                true);
+    }
+
+    private static String clipStep(String v) {
+        String s = v == null ? "" : v.trim();
+        return s.length() > 160 ? s.substring(0, 160) + "…" : s;
+    }
+
+    private static String browserConfirmDetail(JSONObject args) {
+        StringBuilder sb = new StringBuilder(
+                "工具：browser_control\n内置浏览器新页面执行：");
+        String profile = args.optString("profile", "");
+        if (!profile.isEmpty()) {
+            sb.append("\n配置：").append(clipStep(profile));
+        }
+        JSONArray steps = args.optJSONArray("steps");
+        if (steps != null && steps.length() > 0) {
+            for (int i = 0; i < steps.length(); i++) {
+                JSONObject st = steps.optJSONObject(i);
+                if (st == null) continue;
+                sb.append("\n").append(i + 1).append(". ")
+                        .append(clipStep(st.optString(
+                                "action", "goto")));
+                String url = clipStep(st.optString("url", ""));
+                String sel = clipStep(st.optString("selector", ""));
+                String val = clipStep(st.optString("value", ""));
+                if (!url.isEmpty()) sb.append(" ").append(url);
+                if (!sel.isEmpty()) {
+                    sb.append(" 选择器=").append(sel);
+                }
+                if (!val.isEmpty()) sb.append(" 值=").append(val);
+            }
+        } else {
+            sb.append("\n").append(clipStep(
+                    args.optString("action", "goto")));
+            String url = clipStep(args.optString("url", ""));
+            String sel = clipStep(args.optString("selector", ""));
+            String val = clipStep(args.optString("value", ""));
+            if (!url.isEmpty()) sb.append(" ").append(url);
+            if (!sel.isEmpty()) sb.append(" 选择器=").append(sel);
+            if (!val.isEmpty()) sb.append(" 值=").append(val);
+        }
+        return sb.toString();
     }
 
     private String webSearch(String query) {
@@ -1179,7 +1387,7 @@ public final class BuiltinTools {
                     && f.getAbsolutePath().equals(snapshotCachePath)) {
                 return snapshotCache;
             }
-            JSONObject parsed = new JSONObject(Io.read(f));
+            JSONObject parsed = new JSONObject(Io.read(f, 8L * 1024 * 1024) /*vc389*/);
             snapshotCache = parsed;
             snapshotCacheStamp = stamp;
             snapshotCachePath = f.getAbsolutePath();
@@ -1241,7 +1449,7 @@ public final class BuiltinTools {
         if (!diskPath.isEmpty()) {
             try {
                 File f = new File(diskPath);
-                if (f.isFile()) diskCode = Io.read(f);
+                if (f.isFile()) diskCode = Io.read(f, 8L * 1024 * 1024) /*vc389*/;
             } catch (Exception ignored) {
             }
         }
@@ -1500,7 +1708,7 @@ public final class BuiltinTools {
         // Direct path only inside the project dir or app files dir.
         File direct = new File(wanted);
         if (direct.isAbsolute() && direct.exists() && isAllowedPath(snap, direct)) {
-            String content = Io.read(direct);
+            String content = Io.read(direct, 4L * 1024 * 1024); /*vc388*/
             JSONObject o = okJson();
             o.put("name", direct.getName());
             o.put("path", direct.getAbsolutePath());
@@ -1690,7 +1898,7 @@ public final class BuiltinTools {
         if (guardOld.trim().isEmpty() && !diskPath.isEmpty()) {
             try {
                 File disk = new File(diskPath);
-                if (disk.isFile()) guardOld = Io.read(disk);
+                if (disk.isFile()) guardOld = Io.read(disk, 8L * 1024 * 1024) /*vc389*/;
             } catch (Exception ignored) {
             }
         }
@@ -3452,7 +3660,7 @@ public final class BuiltinTools {
         if (current != null && current.isFile() && !pathIsSnapshot) {
             String saved = null;
             try {
-                saved = Io.read(current);
+                saved = Io.read(current, 8L * 1024 * 1024) /*vc389*/;
             } catch (Exception ignored) {
             }
             if (!code.isEmpty() && !codeTruncated && saved != null
@@ -3509,6 +3717,13 @@ public final class BuiltinTools {
     private String runPythonCode(String code, String stdin, int timeoutSeconds,
                                  JSONObject args)
             throws Exception {
+        return runPythonCodeInternal(code, stdin, timeoutSeconds,
+                args, false);
+    }
+
+    private String runPythonCodeInternal(String code, String stdin,
+            int timeoutSeconds, JSONObject args, boolean alreadyGated)
+            throws Exception {
         if (code == null || code.trim().isEmpty()) {
             return errorJson("missing_arg", "缺少要执行的代码");
         }
@@ -3519,11 +3734,14 @@ public final class BuiltinTools {
         if (preview.length() > 300) preview = preview.substring(0, 300) + "…";
         RunConfig runCfg = parseRunConfig(args);
         if (runCfg.error != null) return runCfg.error;
-        String denied = gate("run_python_code", AiStore.CAT_TERMINAL,
-                "AI 想执行 Python 代码",
-                "工具：run_python_code\n后台无界面单次执行，输出回对话。"
-                        + runCfg.confirmSuffix() + "\n\n" + preview);
-        if (denied != null) return denied;
+        if (!alreadyGated) {
+            String denied = gate("run_python_code",
+                    AiStore.CAT_TERMINAL, "AI 想执行 Python 代码",
+                    "工具：run_python_code\n后台无界面单次执行，输出回对话。"
+                            + runCfg.confirmSuffix()
+                            + "\n\n" + preview);
+            if (denied != null) return denied;
+        }
         File dir = tempRunDir();
         File tmp = new File(dir, "ai_run_" + System.currentTimeMillis() + ".py");
         Io.write(tmp, code.endsWith("\n") ? code : code + "\n");
@@ -3786,13 +4004,13 @@ public final class BuiltinTools {
         return new File(ctx.getFilesDir(), "snippets.json");
     }
 
-    private JSONArray loadSnippets() {
-        try {
-            File f = snippetsFile();
-            if (f.isFile()) return new JSONArray(Io.read(f));
-        } catch (Exception ignored) {
-        }
-        return new JSONArray();
+    private JSONArray loadSnippets() throws Exception {
+        File f = snippetsFile();
+        if (!f.isFile() || f.length() == 0) return new JSONArray();
+        // vc373: a corrupt snippets.json used to read as empty,
+        // so the next add/delete rewrote the file and silently
+        // destroyed every existing entry. Fail instead.
+        return new JSONArray(Io.read(f, 8L * 1024 * 1024)); /*vc388*/
     }
 
     private String addSnippet(String title, String code) throws Exception {
@@ -3819,20 +4037,29 @@ public final class BuiltinTools {
                             + "「我的」条目：" + t + "\n代码：" + code.length() + " 字符");
             if (denied != null) return denied;
             String stored = code.endsWith("\n") ? code : code + "\n";
+            // vc373: code library lists newest first (manual
+            // add/import insert at 0); AI add appended at the
+            // bottom, and same-title duplicates all got the
+            // new code. Collapse to one entry on top.
+            JSONArray kept = new JSONArray();
             boolean replaced = false;
             for (int i = 0; i < all.length(); i++) {
                 JSONObject o = all.optJSONObject(i);
                 if (o != null && t.equals(o.optString("title", ""))) {
-                    o.put("code", stored);
                     replaced = true;
+                } else {
+                    kept.put(all.opt(i));
                 }
             }
-            if (!replaced) {
-                JSONObject o = new JSONObject();
-                o.put("title", t);
-                o.put("code", stored);
-                all.put(o);
+            JSONObject entry = new JSONObject();
+            entry.put("title", t);
+            entry.put("code", stored);
+            JSONArray next = new JSONArray();
+            next.put(entry);
+            for (int i = 0; i < kept.length(); i++) {
+                next.put(kept.opt(i));
             }
+            all = next;
             Io.write(snippetsFile(), all.toString());
             JSONObject o = okJson();
             o.put("saved", true);
@@ -3861,13 +4088,22 @@ public final class BuiltinTools {
                     "AI 想删除代码库条目",
                     "工具：delete_snippet\n删除「我的」条目：" + t);
             if (denied != null) return denied;
+            // vc373: duplicates (batch import allows them)
+            // survived a delete that reported success.
             JSONArray kept = new JSONArray();
+            int removed = 0;
             for (int i = 0; i < all.length(); i++) {
-                if (i != index) kept.put(all.opt(i));
+                JSONObject e = all.optJSONObject(i);
+                if (e != null && t.equals(e.optString("title", ""))) {
+                    removed++;
+                } else {
+                    kept.put(all.opt(i));
+                }
             }
             Io.write(snippetsFile(), kept.toString());
             JSONObject o = okJson();
             o.put("deleted", true);
+            o.put("removed", removed);
             o.put("title", t);
             o.put("totalMine", kept.length());
             return o.toString();
@@ -3932,7 +4168,7 @@ public final class BuiltinTools {
         if (path != null && !path.isEmpty()) {
             try {
                 File f = new File(path);
-                if (f.exists()) return Io.read(f);
+                if (f.exists()) return Io.read(f, 4L * 1024 * 1024); /*vc388*/
             } catch (Exception ignored) {
             }
         }

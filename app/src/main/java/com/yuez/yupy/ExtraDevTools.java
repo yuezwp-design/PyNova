@@ -1338,8 +1338,15 @@ public final class ExtraDevTools {
                 java.util.Map<String, String> headers =
                         new java.util.HashMap<>();
                 String line;
+                int headerCount385 = 0;
                 while ((line = readHttpLine(in)) != null
                         && !line.isEmpty()) {
+                    // vc385: endless header lines from a hostile
+                    // server grew the map until the read timeout.
+                    if (++headerCount385 > 100) {
+                        return errorJson("fetch_failed",
+                                "响应头过多");
+                    }
                     int colon = line.indexOf(':');
                     if (colon > 0) {
                         headers.put(line.substring(0, colon).trim()

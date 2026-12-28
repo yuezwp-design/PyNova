@@ -69,6 +69,7 @@ public class ConsoleActivity extends Activity {
     private TextView debugHeader;
     private TextView debugVars;
     private final List<TextView> debugStepButtons = new ArrayList<>();
+    private TextView debugStopButton;
     private InlineConsoleView console;
     private TextView status;
     private boolean darkTheme;
@@ -82,6 +83,7 @@ public class ConsoleActivity extends Activity {
     private boolean replReady;
     private long startAt;
     private int errorLine = -1;
+    private int runOutputStart = 0;
     // One AI conversation per terminal run: a fresh run asks in a
     // new session, repeat asks from the same run reuse it.
     private final String aiRunBase = java.util.UUID.randomUUID().toString();
@@ -100,11 +102,33 @@ public class ConsoleActivity extends Activity {
     private LinearLayout imageList;
     private ScrollView imageScroll;
     private ScrollView debugScroll;
+    // AI one-tap fix bar: appears under the console when a
+    // non-REPL run exits non-zero; streams progress in place,
+    // then offers the fixed code in a dialog.
+    private LinearLayout aiFixBar;
+    private TextView aiFixLabel;
+    private TextView aiFixBtn;
+    private TextView copyLogBtn;
+    private boolean aiFixRunning;
+    private boolean aiFixApplied;
+    private int aiFixGen;
+    private AiClient aiFixClient;
     private List<Object[]> lastImages;
     private boolean lastTwoColumn;
     private int lastImageColumns293;
     private final Map<String, long[]> imageSnapshot = new HashMap<>();
     private final Queue<String> queuedLines = new ArrayDeque<>();
+
+    /** vc375: type-ahead was unbounded -- pasting/typing
+     *  thousands of lines while a program ran queued them all
+     *  (memory + they all fire into later input() calls).
+     *  Cap at 500 lines; extras are refused, first ones keep
+     *  their order. */
+    static boolean offerTypeAhead375(Queue<String> q, String line) {
+        if (q.size() >= 500) return false;
+        q.offer(line);
+        return true;
+    }
     private final Queue<String> presetLines = new ArrayDeque<>();
     private final List<String> history = new ArrayList<>();
     private int historyIndex = 0;
@@ -167,16 +191,32 @@ public class ConsoleActivity extends Activity {
                     presetLines.clear();
                     setDebugPaused(false);
                     if (debugMode && debugHeader != null) {
-                        debugHeader.setText("调试已结束 · 退出码 " + code);
+                        debugHeader.setText(I18n.t(ConsoleActivity.this, "调试已结束 · 退出码 " + code));
                     }
                     long ms = System.currentTimeMillis() - startAt;
                     append("\n[程序已结束 · 退出码 " + code + " · 耗时 " + formatMs(ms) + "]\n");
                     console.flushOutput();
-                    status.setText(code == 0 ? "已结束" : "运行出错");
+                    status.setText(I18n.t(ConsoleActivity.this, code == 0 ? "已结束" : "运行出错"));
                     console.setInputEnabled(false);
                     if (code != 0) {
-                        errorLine = parseErrorLine(allOutput);
+                        // Only this run's output: an old traceback
+                        // above must not set the error line.
+                        int from = Math.min(runOutputStart,
+                                allOutput.length());
+                        errorLine = parseErrorLine(
+                                allOutput.subSequence(from,
+                                        allOutput.length()), path);
                     }
+                    boolean interrupted = false;
+                    if (code != 0) {
+                        int from2 = Math.min(runOutputStart,
+                                allOutput.length());
+                        interrupted = allOutput.subSequence(
+                                from2, allOutput.length())
+                                .toString().contains(
+                                        "KeyboardInterrupt");
+                    }
+                    updateAiFixBar(code, interrupted);
                     writeConsoleSnapshotNow();
                     showNewImages();
                     unbindQuietly();
@@ -215,8 +255,11 @@ public class ConsoleActivity extends Activity {
                 writeConsoleSnapshotNow();
                 showNewImages();
                 console.flushOutput();
-                status.setText("已停止");
+                status.setText(I18n.t(ConsoleActivity.this, "已停止"));
                 console.setInputEnabled(false);
+                // Stopped by hand / process death is not a
+                // program error: no AI fix offer.
+                if (aiFixBar != null) aiFixBar.setVisibility(View.GONE);
             }
         }
     };
@@ -263,6 +306,22 @@ public class ConsoleActivity extends Activity {
         if (runCwd == null) runCwd = "";
         buildUi();
         bindRunner();
+    }
+
+    /** Desktop-widget tap while this console is already on top
+     *  (singleTop): the new intent would otherwise be dropped
+     *  and the widget would look dead. Recreate with the widget
+     *  intent so the bound script runs from a clean console.
+     *  Only widget intents take this path; in-app relaunches
+     *  keep their existing behaviour. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null && intent.getBooleanExtra("fromWidget", false)
+                && intent.getStringExtra("path") != null) {
+            setIntent(intent);
+            recreate();
+        }
     }
 
     /** 287 landscape audit: the status pill width was baked at
@@ -432,6 +491,9 @@ public class ConsoleActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        root.addView(buildAiFixBar(theme), Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(ConsoleMenu.keysBar(this, console, darkTheme, menuHost,
                 "    "), Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -439,6 +501,584 @@ public class ConsoleActivity extends Activity {
         Ui.enter(console, 40);
     }
 
+
+    // ---------- AI one-tap fix ----------
+
+    private LinearLayout buildAiFixBar(Ui.EditorTheme theme) {
+        LinearLayout bar = Ui.row(this);
+        aiFixBar = bar;
+        bar.setBackgroundColor(theme.barBg);
+        bar.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 12), Ui.dp(this, 6));
+        Ui.applySidePad(bar,
+                () -> Ui.capForWidth(this, 1040, 1280), 12);
+        bar.setVisibility(View.GONE);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_sparkle);
+        icon.setColorFilter(theme.barFg);
+        icon.setContentDescription(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+        bar.addView(icon, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
+        aiFixLabel = Ui.text(this, "程序运行出错", 12, theme.barFg, true);
+        aiFixLabel.setMaxLines(2);
+        aiFixLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        aiFixLabel.setMinHeight(Ui.dp(this, 44));
+        aiFixLabel.setGravity(Gravity.CENTER_VERTICAL);
+        Ui.bindLongPressFullText(this, aiFixLabel, "完整提示");
+        aiFixLabel.setOnClickListener(v -> {
+            if (Ui.isTruncated(aiFixLabel)) {
+                Ui.showInfoDialog(this, "完整提示",
+                        aiFixLabel.getText().toString());
+            }
+        });
+        LinearLayout.LayoutParams labelP = Ui.lp(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        labelP.setMarginStart(Ui.dp(this, 8));
+        bar.addView(aiFixLabel, labelP);
+        // vc391: flat secondary entry beside AI fix -- copy a
+        // redacted log (keys/paths masked) for bug reports.
+        copyLogBtn = Ui.button(this, "复制脱敏日志", false);
+        copyLogBtn.setOnClickListener(v -> copyRedactedLog());
+        LinearLayout.LayoutParams copyP = Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        copyP.setMarginStart(Ui.dp(this, 8));
+        bar.addView(copyLogBtn, copyP);
+        aiFixBtn = Ui.button(this, "AI 一键修复", true);
+        aiFixBtn.setMinWidth(Ui.dp(this, 112));
+        aiFixBtn.setOnClickListener(v -> onAiFixButton());
+        LinearLayout.LayoutParams btnP = Ui.lp(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnP.setMarginStart(Ui.dp(this, 10));
+        bar.addView(aiFixBtn, btnP);
+        return bar;
+    }
+
+    /** Show the fix offer only for a real program error:
+     *  non-zero exit, not the REPL, with a file to repair. */
+    private void updateAiFixBar(int code, boolean interrupted) {
+        if (aiFixBar == null) return;
+        // vc357: Ctrl+C / KeyboardInterrupt is the user
+        // stopping the program, not a bug to AI-fix.
+        boolean show = code != 0 && !interrupted && !replMode
+                && path != null && !path.isEmpty();
+        aiFixApplied = false;
+        if (show) {
+            aiFixLabel.setText(I18n.t(ConsoleActivity.this, errorLine > 0
+                    ? "程序运行出错 · 第 " + errorLine + " 行"
+                    : "程序运行出错"));
+            aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+            if (copyLogBtn != null) copyLogBtn.setText(I18n.t(ConsoleActivity.this, "复制脱敏日志"));
+            aiFixBar.setVisibility(View.VISIBLE);
+            Ui.enter(aiFixBar, 0);
+        } else {
+            aiFixBar.setVisibility(View.GONE);
+        }
+    }
+
+    /** vc391: copy this run's output as a redacted log.
+     *  Feedback is the button label itself -- no popup/Toast. */
+    private void copyRedactedLog() {
+        int from = Math.min(runOutputStart, allOutput.length());
+        String out = allOutput.substring(from);
+        if (out.trim().isEmpty() && console != null) {
+            out = console.getText().toString();
+        }
+        String label = LogRedact.relativeName(path);
+        if (errorLine > 0 && !label.isEmpty()) {
+            label = label + " · 第 " + errorLine + " 行";
+        }
+        String report = ConsoleMenu.redactedReport(
+                label, lastExit, out);
+        boolean ok = Ui.copyToClipboard(this, "PyNova 脱敏日志", report);
+        if (copyLogBtn != null
+                && copyLogBtn.getVisibility() == View.VISIBLE
+                && aiFixBar != null
+                && aiFixBar.getVisibility() == View.VISIBLE) {
+            copyLogBtn.setText(I18n.t(ConsoleActivity.this, ok ? "已复制" : "复制失败"));
+            ui.postDelayed(() -> {
+                if (copyLogBtn != null) {
+                    copyLogBtn.setText(I18n.t(ConsoleActivity.this, "复制脱敏日志"));
+                }
+            }, 1600);
+        } else {
+            Ui.notice(this, ok ? "已复制脱敏日志" : "复制失败，日志太长");
+        }
+    }
+
+    private void onAiFixButton() {
+        if (aiFixRunning) {
+            cancelAiFix();
+        } else if (aiFixApplied) {
+            aiFixApplied = false;
+            errorLine = -1;
+            append("\n────────\n");
+            console.flushOutput();
+            bindRunner();
+        } else {
+            startAiFix();
+        }
+    }
+
+    private void cancelAiFix() {
+        // Bump the generation so the cancelled turn's onDone
+        // (AiClient reports cancellation as done-with-partial)
+        // cannot pop a dialog after the user backed out.
+        aiFixGen++;
+        aiFixRunning = false;
+        if (aiFixClient != null) aiFixClient.cancel();
+        if (aiFixLabel != null) aiFixLabel.setText(I18n.t(ConsoleActivity.this, "已取消 AI 修复"));
+        if (aiFixBtn != null) aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+    }
+
+    private void startAiFix() {
+        final File file = new File(path == null ? "" : path);
+        if (!file.isFile()) {
+            Ui.notice(this, "源文件不存在，无法修复");
+            return;
+        }
+        AiStore store = new AiStore(this);
+        AiStore.Provider provider =
+                store.provider(store.defaultProviderId());
+        String model = store.defaultModel();
+        AiClient client = new AiClient(store, provider, model);
+        if (provider == null || model == null || model.trim().isEmpty()
+                || !client.configured()) {
+            Ui.showDialog(this, "还没有配置 AI",
+                    "AI 一键修复要用默认供应商和默认模型。先去 AI 设置里"
+                            + "填好供应商并选一个默认模型，再回来点修复。",
+                    null, new String[]{"取消", "去 AI 设置"}, null,
+                    new Ui.DialogButton[]{null, () -> startActivity(
+                            new Intent(this, AiSettingsActivity.class))});
+            return;
+        }
+        // Snapshot the error tail on the UI thread; allOutput is
+        // appended from messenger callbacks on this thread.
+        int from = Math.min(runOutputStart, allOutput.length());
+        String out = allOutput.substring(from);
+        if (out.length() > 6000) out = out.substring(out.length() - 6000);
+        final String errorOutput = out;
+        final int exitCode = lastExit == null ? -1 : lastExit;
+        final int gen = ++aiFixGen;
+        aiFixClient = client;
+        aiFixRunning = true;
+        aiFixApplied = false;
+        aiFixLabel.setText(I18n.t(ConsoleActivity.this, "AI 正在修复…"));
+        aiFixBtn.setText(I18n.t(ConsoleActivity.this, "取消"));
+        final long[] lastProgressAt = {0L};
+        new Thread(() -> {
+            try {
+                if (file.length() > 120_000) {
+                    ui.post(() -> {
+                        if (gen != aiFixGen || isFinishing()
+                                || isDestroyed()) return;
+                        aiFixRunning = false;
+                        aiFixLabel.setText(I18n.t(ConsoleActivity.this, 
+                                "文件太大，一键修复装不下，可用菜单「问 AI」"));
+                        aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+                    });
+                    return;
+                }
+                byte[] rawBytes;
+                try (java.io.FileInputStream in =
+                        new java.io.FileInputStream(file);
+                        java.io.ByteArrayOutputStream buf =
+                        new java.io.ByteArrayOutputStream()) {
+                    byte[] chunk = new byte[8192];
+                    int n;
+                    while ((n = in.read(chunk)) > 0) {
+                        buf.write(chunk, 0, n);
+                    }
+                    rawBytes = buf.toByteArray();
+                }
+                String code;
+                try {
+                    code = java.nio.charset.StandardCharsets.UTF_8
+                            .newDecoder()
+                            .onMalformedInput(
+                                    java.nio.charset.CodingErrorAction
+                                            .REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(rawBytes))
+                            .toString();
+                } catch (Exception notUtf8) {
+                    ui.post(() -> {
+                        if (gen != aiFixGen || isFinishing()
+                                || isDestroyed()) return;
+                        aiFixRunning = false;
+                        aiFixLabel.setText(I18n.t(ConsoleActivity.this, 
+                                "文件不是 UTF-8 编码，拒绝自动修复以免写坏"));
+                        aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+                    });
+                    return;
+                }
+                if (code.length() > 80_000) {
+                    ui.post(() -> {
+                        if (gen != aiFixGen || isFinishing()
+                                || isDestroyed()) return;
+                        aiFixRunning = false;
+                        aiFixLabel.setText(I18n.t(ConsoleActivity.this, 
+                                "文件太大，一键修复装不下，可用菜单「问 AI」"));
+                        aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+                    });
+                    return;
+                }
+                JSONArray payload = new JSONArray();
+                JSONObject system = new JSONObject();
+                system.put("role", "system");
+                system.put("content",
+                        "你是 Python 代码修复助手。用户会给你一份报错的"
+                        + "完整代码和运行报错。你只返回修复后的完整代码，"
+                        + "用一个 ```python 代码块包裹，不要任何解释、"
+                        + "不要省略号、不要只给改动片段。保持原有功能、"
+                        + "结构和注释语言不变，只改导致报错的地方，"
+                        + "不要删减功能。");
+                payload.put(system);
+                JSONObject user = new JSONObject();
+                user.put("role", "user");
+                user.put("content",
+                        "文件：" + file.getName() + "（退出码 " + exitCode
+                        + "）\n\n代码：\n````python\n" + code
+                        + "\n````\n\n运行输出与报错：\n" + errorOutput);
+                payload.put(user);
+                if (gen != aiFixGen || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                StringBuilder acc = new StringBuilder();
+                client.chat(payload, null, null, new AiClient.Callback() {
+                    @Override public void onToken(String t) {
+                        if (acc.length() > 200_000) {
+                            client.cancel();
+                            return;
+                        }
+                        acc.append(t);
+                        int len = acc.length();
+                        long now = System.currentTimeMillis();
+                        if (now - lastProgressAt[0] < 200) return;
+                        lastProgressAt[0] = now;
+                        ui.post(() -> {
+                            if (gen != aiFixGen || !aiFixRunning
+                                    || isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            aiFixLabel.setText(I18n.t(ConsoleActivity.this, 
+                                    "AI 正在修复… 已收到 " + len + " 字"));
+                        });
+                    }
+
+                    @Override public void onReasoning(String token) {
+                        if (acc.length() > 0) return;
+                        long now = System.currentTimeMillis();
+                        if (now - lastProgressAt[0] < 500) return;
+                        lastProgressAt[0] = now;
+                        ui.post(() -> {
+                            if (gen != aiFixGen || !aiFixRunning
+                                    || isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            aiFixLabel.setText(I18n.t(ConsoleActivity.this, "AI 正在思考报错原因…"));
+                        });
+                    }
+
+                    @Override public void onToolCall(String n, String a) {}
+                    @Override public void onToolResult(
+                            String n, String r, boolean ok) {}
+                    @Override public void onUsage(
+                            int pr, int co, int ca, boolean est) {}
+
+                    @Override public void onDone(String full,
+                                                 JSONArray updated) {
+                        String raw = full == null || full.isEmpty()
+                                ? acc.toString() : full;
+                        if (raw.length() > 200_000) {
+                            raw = raw.substring(0, 200_000);
+                        }
+                        // Parse + syntax-check on this callback
+                        // thread, not UI: Analyzer on up to 200k
+                        // chars froze the console when the result
+                        // dialog opened.
+                        final String parsedRaw = raw;
+                        final String fixedParsed = parseFixedCode(raw, code);
+                        String syntax = null;
+                        if (fixedParsed != null) {
+                            try {
+                                for (Analyzer.Issue issue : Analyzer
+                                        .analyze(fixedParsed, 1000)) {
+                                    if (Analyzer.FATAL.equals(issue.level)
+                                            || Analyzer.ERROR
+                                                    .equals(issue.level)) {
+                                        syntax = issue.message;
+                                        break;
+                                    }
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                        final String syntaxParsed = syntax;
+                        ui.post(() -> {
+                            if (gen != aiFixGen || isFinishing()
+                                    || isDestroyed()) return;
+                            aiFixRunning = false;
+                            String fixed = fixedParsed;
+                            String raw2 = parsedRaw;
+                            aiFixLabel.setText(I18n.t(ConsoleActivity.this, fixed == null
+                                    ? "AI 没返回完整代码块，可重试"
+                                    : "AI 已生成修复代码"));
+                            aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+                            showAiFixResult(fixed, raw2, code,
+                                    syntaxParsed);
+                        });
+                    }
+
+                    @Override public void onError(String message) {
+                        ui.post(() -> {
+                            if (gen != aiFixGen || isFinishing()
+                                    || isDestroyed()) return;
+                            aiFixRunning = false;
+                            String msg = message == null ? "" : message;
+                            aiFixLabel.setText(I18n.t(ConsoleActivity.this, "AI 修复失败："
+                                    + (msg.length() > 160
+                                            ? msg.substring(0, 160) + "…"
+                                            : msg)));
+                            aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+                        });
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (gen != aiFixGen || isFinishing()
+                            || isDestroyed()) return;
+                    aiFixRunning = false;
+                    aiFixLabel.setText(I18n.t(ConsoleActivity.this, "AI 修复失败："
+                            + (e.getMessage() == null
+                                    ? e.toString() : e.getMessage())));
+                    aiFixBtn.setText(I18n.t(ConsoleActivity.this, "AI 一键修复"));
+                });
+            }
+        }).start();
+    }
+
+    /** Extract the fixed code from the model reply: prefer a
+     *  python fenced block, else the longest fenced block.
+     *  Returns null when there is no usable code block, so
+     *  prose is never written over the user's file. */
+    static String parseFixedCode(String raw, String sentCode) {
+        if (raw == null) return null;
+        // vc357: four-backtick fences first (code containing
+        // ``` used to truncate at the inner fence), then the
+        // usual three-backtick, then single-line fences.
+        String[] patterns = {
+                "````[ \\t]*(?:python3?|py)?[ \\t]*\\r?\\n(.*?)````",
+                "```[ \\t]*(?:python3?|py)[ \\t]*\\r?\\n(.*?)```",
+                "```[^\\n]*\\r?\\n(.*?)```",
+                "```[ \\t]*(?:python3?|py)[ \\t]+(.+?)```",
+        };
+        for (String pattern : patterns) {
+            Matcher m = Pattern.compile(pattern, Pattern.DOTALL)
+                    .matcher(raw);
+            String best = null;
+            while (m.find()) {
+                String block = m.group(1);
+                if (block != null && !block.trim().isEmpty()
+                        && (best == null
+                                || block.length() > best.length())) {
+                    best = block;
+                }
+            }
+            if (best != null) {
+                String fixed = Io.stripBom(best).trim();
+                if (fixed.isEmpty()) return null;
+                // Truncation placeholders must never be applied,
+                // but vc357: a legitimate Ellipsis stub or a
+                // comment mentioning 省略号 in the ORIGINAL code
+                // used to reject the whole fix. Only reject
+                // placeholder lines beyond what the original
+                // already had.
+                java.util.Map<String, Integer> originalCounts =
+                        new java.util.HashMap<>();
+                if (sentCode != null) {
+                    for (String line : sentCode.split("\n")) {
+                        String t = line.trim();
+                        originalCounts.merge(t, 1, Integer::sum);
+                    }
+                }
+                for (String line : fixed.split("\n")) {
+                    String t = line.trim();
+                    // vc365: models also write "# 其余代码省略",
+                    // "# rest unchanged", "pass  # 省略" etc.;
+                    // the exact-match list let those through and
+                    // the truncated file was applied. A comment
+                    // line mentioning omission (or an ellipsis
+                    // stub) counts, still exempting lines the
+                    // original already had via the counts above.
+                    // vc365 batch5: bare "rest of" / "omitted"
+                    // also occur in legitimate comments ("# rest
+                    // of the function handles...", "# omitted
+                    // values default to 0") and rejected whole
+                    // fixes; require omission phrasing.
+                    boolean placeholder = t.equals("...")
+                            || t.startsWith("... #")
+                            || (t.startsWith("#")
+                                    && (t.contains("省略")
+                                            || t.contains("code omitted")
+                                            || t.contains("rest omitted")
+                                            || t.contains("rest unchanged")
+                                            || t.contains("rest of the code")
+                                            || t.contains("rest of code")
+                                            || t.contains("remaining code")
+                                            || t.contains("unchanged code")
+                                            || t.contains("code unchanged")))
+                            || ((t.equals("pass")
+                                    || t.startsWith("pass #")
+                                    || t.startsWith("pass  #"))
+                                    && t.contains("省略"));
+                    if (placeholder) {
+                        int left = originalCounts.getOrDefault(t, 0);
+                        if (left <= 0) return null;
+                        originalCounts.put(t, left - 1);
+                    }
+                }
+                return fixed + "\n";
+            }
+        }
+        return null;
+    }
+
+    private void showAiFixResult(String fixed, String raw,
+                                 String sentCode,
+                                 String syntaxProblem) {
+        boolean tempSnapshot = TempFiles.isTempPath(path);
+        String shown = fixed == null ? raw : fixed;
+        TextView codeView = Ui.rawText(this, shown, 12, Ui.TEXT, false);
+        codeView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        codeView.setTextIsSelectable(true);
+        codeView.setLineSpacing(0, 1.35f);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(codeView, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        scroll.setLayoutParams(Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.min(Ui.dp(this, 440),
+                        (int) (Ui.windowHeightPx(this) * 0.55f))));
+        int oldLines = sentCode == null ? 0
+                : sentCode.split("\n", -1).length;
+        int newLines = fixed == null ? 0
+                : fixed.split("\n", -1).length;
+        String message = fixed == null
+                ? "AI 没有按要求返回完整代码块，下面是它的原文，"
+                        + "不能直接应用，可复制后手动处理或重试。"
+                : syntaxProblem != null
+                        ? "修复代码语法校验未通过（" + syntaxProblem
+                                + "），不能直接应用，可复制后手动处理。"
+                        : tempSnapshot
+                                ? "这是临时快照运行，修复不能写回原文件，"
+                                        + "可复制后粘回编辑器。"
+                                : "原 " + oldLines + " 行 → 修复 "
+                                        + newLines
+                                        + " 行。应用前会先把原文件备份为带时间戳的 .bak。"
+                                        + (oldLines > 20
+                                                && newLines * 2 < oldLines
+                                                ? "\n注意：修复代码比原文件少了一半以上，"
+                                                        + "可能被截断或删了功能，"
+                                                        + "应用前请仔细核对。"
+                                                : "");
+        Ui.DialogButton copy = () -> Ui.notice(this,
+                Ui.copyToClipboard(this, "AI 修复代码", shown)
+                        ? "已复制修复代码" : "复制失败，代码太长");
+        if (fixed == null || tempSnapshot || syntaxProblem != null) {
+            Ui.showDialog(this, "AI 修复结果", message, scroll,
+                    new String[]{"取消", "复制"},
+                    null, new Ui.DialogButton[]{null, copy});
+        } else {
+            Ui.showDialog(this, "AI 修复代码", message, scroll,
+                    new String[]{"取消", "复制", "应用修复"},
+                    null, new Ui.DialogButton[]{null, copy,
+                            () -> applyAiFix(fixed, sentCode, false)});
+        }
+    }
+
+    /** Back the original up to <name>.bak, then write the fix.
+     *  If the file changed while the AI was working, ask before
+     *  overwriting the newer edits. */
+    private void applyAiFix(String fixed, String sentCode,
+                            boolean force) {
+        final File file = new File(path);
+        new Thread(() -> {
+            try {
+                String current = Io.read(file, 8L * 1024 * 1024) /*vc389*/;
+                if (!force && !current.equals(sentCode)) {
+                    ui.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Ui.showDialog(this, "文件已被改过",
+                                "AI 修复期间这个文件被改动过。继续应用会"
+                                        + "覆盖新改动（原文件仍会备份为 .bak）。",
+                                null,
+                                new String[]{"取消", "仍要覆盖"},
+                                new boolean[]{false, true},
+                                new Ui.DialogButton[]{null,
+                                        () -> applyAiFix(
+                                                fixed, sentCode, true)});
+                    });
+                    return;
+                }
+                if (!force && !Io.read(file, 8L * 1024 * 1024) /*vc389*/.equals(sentCode)) {
+                    throw new java.io.IOException(
+                            "文件在应用前又被改动，已取消覆盖");
+                }
+                String stamp = new java.text.SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", java.util.Locale.ROOT)
+                        .format(new java.util.Date());
+                File backup = new File(path + ".bak-" + stamp);
+                int seq = 1;
+                while (backup.exists()) {
+                    backup = new File(path + ".bak-" + stamp
+                            + "-" + seq++);
+                }
+                try (InputStream in = new FileInputStream(file);
+                     OutputStream out = new java.io.FileOutputStream(
+                             backup)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                }
+                final File backupFile = backup;
+                try {
+                    Io.write(file, fixed);
+                    if (!fixed.equals(Io.read(file, 8L * 1024 * 1024) /*vc389*/)) {
+                        throw new java.io.IOException(
+                                "写回后校验不一致");
+                    }
+                } catch (Exception writeErr) {
+                    // Name the backup: the original may already
+                    // be replaced, and "应用修复失败" alone left
+                    // the user not knowing where their code went.
+                    throw new java.io.IOException(
+                            writeErr.getMessage()
+                                    + "（原文件备份在 "
+                                    + backupFile.getName() + "）");
+                }
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    aiFixApplied = true;
+                    aiFixLabel.setText(I18n.t(ConsoleActivity.this, "已应用修复 · 原文件备份为 "
+                            + backupFile.getName()));
+                    aiFixBtn.setText(I18n.t(ConsoleActivity.this, "再次运行"));
+                    if (aiFixBar != null) {
+                        aiFixBar.setVisibility(View.VISIBLE);
+                    }
+                    Ui.notice(this, "已应用修复，原文件备份为 "
+                            + backupFile.getName());
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Ui.notice(this, "应用修复失败："
+                            + (e.getMessage() == null
+                                    ? e.toString() : e.getMessage()));
+                });
+            }
+        }).start();
+    }
 
     // ---------- generated image preview ----------
 
@@ -689,8 +1329,8 @@ public class ConsoleActivity extends Activity {
             iv.setAdjustViewBounds(true);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
             iv.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
-            iv.setContentDescription("生成的图片 " + file.getName()
-                    + "，长按保存到相册");
+            iv.setContentDescription(I18n.t(ConsoleActivity.this, "生成的图片 " + file.getName()
+                    + "，长按保存到相册"));
             iv.setClickable(true);
             // Landscape20: a very flat chart scaled to the
             // cell width could be under 44dp tall to tap.
@@ -887,13 +1527,14 @@ public class ConsoleActivity extends Activity {
             }
             btn.setBackground(Ui.bg(theme.chipBg, Ui.R_SELECT, this));
             btn.setClickable(true);
-            btn.setContentDescription("调试：" + def[0]);
+            btn.setContentDescription(I18n.t(ConsoleActivity.this, "调试：" + def[0]));
             btn.setOnClickListener(v -> sendDebugCommand(command));
             LinearLayout.LayoutParams p = Ui.lp(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             if (buttons.getChildCount() > 0) p.setMarginStart(Ui.dp(this, 4));
             buttons.addView(btn, p);
-            if (!"stop".equals(command)) debugStepButtons.add(btn);
+            if ("stop".equals(command)) debugStopButton = btn;
+            else debugStepButtons.add(btn);
         }
         panel.addView(Ui.capped(this, buttons, 640),
                 Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -918,6 +1559,14 @@ public class ConsoleActivity extends Activity {
             btn.setEnabled(paused);
             btn.setAlpha(paused ? 1f : 0.35f);
         }
+        // vc362: stop stayed full-bright (but dead) after the
+        // debug session ended; it is only live while a
+        // session is actually running (paused or running).
+        if (debugStopButton != null) {
+            boolean live = running && !finished;
+            debugStopButton.setEnabled(live);
+            debugStopButton.setAlpha(live ? 1f : 0.35f);
+        }
     }
 
     private void sendDebugCommand(String command) {
@@ -929,8 +1578,8 @@ public class ConsoleActivity extends Activity {
         }
         if (!debugPaused) return;
         setDebugPaused(false);
-        status.setText("运行中…");
-        if (debugHeader != null) debugHeader.setText("调试中…");
+        status.setText(I18n.t(ConsoleActivity.this, "运行中…"));
+        if (debugHeader != null) debugHeader.setText(I18n.t(ConsoleActivity.this, "调试中…"));
         Message m = Message.obtain(null, RunnerService.MSG_DEBUG_CMD);
         Bundle b = new Bundle();
         b.putString("command", command);
@@ -959,7 +1608,7 @@ public class ConsoleActivity extends Activity {
             append("[调试暂停 · " + reasonText + "] " + where
                     + ("<module>".equals(fn) ? "" : " · " + fn + "()") + "\n");
             console.flushOutput();
-            status.setText("已暂停 · 第 " + line + " 行");
+            status.setText(I18n.t(ConsoleActivity.this, "已暂停 · 第 " + line + " 行"));
             if (debugHeader != null) {
                 debugHeader.setText("⏸ " + where
                         + (source.isEmpty() ? "" : "   " + source));
@@ -981,11 +1630,11 @@ public class ConsoleActivity extends Activity {
                                 .append('\n');
                     }
                 }
-                debugVars.setText(sb.length() == 0 ? "（无变量）" : sb.toString().trim());
+                debugVars.setText(I18n.t(ConsoleActivity.this, sb.length() == 0 ? "（无变量）" : sb.toString().trim()));
             }
         } catch (Exception e) {
-            if (debugHeader != null) debugHeader.setText("已暂停");
-            status.setText("已暂停");
+            if (debugHeader != null) debugHeader.setText(I18n.t(ConsoleActivity.this, "已暂停"));
+            status.setText(I18n.t(ConsoleActivity.this, "已暂停"));
         }
         setDebugPaused(true);
     }
@@ -1039,6 +1688,8 @@ public class ConsoleActivity extends Activity {
         @Override public void onStop() { stopSession(true); }
         @Override public void onControlKey(String key) { handleControlKey(key); }
         @Override public void onFnKey(String key) { handleFnKey(key); }
+        @Override public boolean hasRedactedLog() { return true; }
+        @Override public void onCopyRedactedLog() { copyRedactedLog(); }
         @Override public java.util.List<Ui.MenuItem> extraOverflowItems() {
             java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
             if (finished) {
@@ -1097,18 +1748,36 @@ public class ConsoleActivity extends Activity {
             case "C":
                 append("^C\n");
                 console.flushOutput();
-                if (running) stopSession(replMode);
+                if (replMode && replReady && !awaitingInput) {
+                    // Idle at the prompt: cancel the half-typed
+                    // line/block like a desktop REPL, keeping
+                    // the session and its variables. Restarting
+                    // the interpreter here lost every variable.
+                    queuedLines.clear();
+                    console.replaceCurrentInput("");
+                    Message m = Message.obtain(null,
+                            RunnerService.MSG_REPL_RESET);
+                    m.replyTo = clientMessenger;
+                    send(m);
+                    append(">>> ");
+                    console.flushOutput();
+                } else if (running) {
+                    stopSession(replMode);
+                }
                 break;
             case "D":
-                if (replMode) {
-                    append("\n");
-                    stopSession(false);
-                    finish();
-                } else if (awaitingInput) {
+                // vc374: input() inside the REPL is awaiting a
+                // line first -- Ctrl-D there is EOF for that
+                // input(), not "close the whole console".
+                if (awaitingInput) {
                     append("^D\n");
                     console.flushOutput();
                     awaitingInput = false;
                     sendInputEof();
+                } else if (replMode) {
+                    append("\n");
+                    stopSession(false);
+                    finish();
                 } else {
                     Ui.notice(this, "程序不在等待输入");
                 }
@@ -1142,16 +1811,14 @@ public class ConsoleActivity extends Activity {
             case "↓":
                 if (replMode) historyStep(1);
                 break;
-            case "←": {
-                int at = Math.max(0, console.getSelectionStart() - 1);
-                console.setSelection(at);
+            case "←":
+                // vc374: stay inside the input line and never
+                // land between surrogate halves.
+                console.moveInputCursor(-1);
                 break;
-            }
-            case "→": {
-                int at = Math.min(console.getText().length(), console.getSelectionStart() + 1);
-                console.setSelection(at);
+            case "→":
+                console.moveInputCursor(1);
                 break;
-            }
             case "Home":
                 console.setSelection(Math.max(0, console.getText().length()
                         - console.getCurrentInput().length()));
@@ -1211,7 +1878,14 @@ public class ConsoleActivity extends Activity {
         }
         setDebugPaused(false);
         if (imagePanel != null) imagePanel.setVisibility(View.GONE);
-        status.setText("启动中…");
+        // A fresh run supersedes any fix offer / in-flight fix
+        // request from the previous run.
+        aiFixGen++;
+        aiFixRunning = false;
+        aiFixApplied = false;
+        if (aiFixClient != null) aiFixClient.cancel();
+        if (aiFixBar != null) aiFixBar.setVisibility(View.GONE);
+        status.setText(I18n.t(ConsoleActivity.this, "启动中…"));
         console.setInputEnabled(true);
         Intent intent = new Intent(this, RunnerService.class);
         bindService(intent, conn, Context.BIND_AUTO_CREATE);
@@ -1221,10 +1895,12 @@ public class ConsoleActivity extends Activity {
         // One-shot: if the :run process crashes, Android auto-reconnect
         // must not start the program again.
         wantSession = false;
+        runOutputStart = allOutput.length();
         running = true;
+        setDebugPaused(debugPaused);
         startAt = System.currentTimeMillis();
         snapshotImages();
-        status.setText(replMode ? "解释器运行中" : "运行中…");
+        status.setText(I18n.t(ConsoleActivity.this, replMode ? "解释器运行中" : "运行中…"));
         Message m = Message.obtain(null, replMode ? RunnerService.MSG_REPL_START
                 : debugMode ? RunnerService.MSG_DEBUG_RUN : RunnerService.MSG_RUN);
         Bundle b = new Bundle();
@@ -1258,9 +1934,15 @@ public class ConsoleActivity extends Activity {
             awaitingInput = false;
             sendInputLine(line);
         } else if (replMode) {
-            if (!line.trim().isEmpty()
+            // vc364: same 4000-char history cap as the terminal;
+            // a pasted mega-line otherwise sits in memory and
+            // history-stepping re-inserts it whole.
+            if (!line.trim().isEmpty() && line.length() <= 4000
                     && (history.isEmpty() || !history.get(history.size() - 1).equals(line))) {
                 history.add(line);
+                if (history.size() > 500) {
+                    history.subList(0, history.size() - 500).clear();
+                }
             }
             historyIndex = history.size();
             historyDraft = "";
@@ -1268,11 +1950,15 @@ public class ConsoleActivity extends Activity {
                 replReady = false;
                 sendReplLine(line);
             } else {
-                queuedLines.offer(line);
+                if (!offerTypeAhead375(queuedLines, line)) {
+                    append("\n[预输入太多，已忽略后面的行]\n");
+                }
             }
         } else if (running) {
             // Type-ahead: fed to the next input() in order.
-            queuedLines.offer(line);
+            if (!offerTypeAhead375(queuedLines, line)) {
+                append("\n[预输入太多，已忽略后面的行]\n");
+            }
         }
     }
 
@@ -1394,19 +2080,31 @@ public class ConsoleActivity extends Activity {
         return String.format(java.util.Locale.US, "%.1fs", ms / 1000.0);
     }
 
-    private static final Pattern ERROR_LINE_PATTERN =
-            Pattern.compile("File \"[^\"]+\", line (\\d+)");
-
     // CharSequence (290 hot-path): the caller used to copy up
-    // to 512k of output into a String just for this scan, and
-    // the pattern was recompiled per finished run.
-    static int parseErrorLine(CharSequence text) {
-        Matcher m = ERROR_LINE_PATTERN.matcher(text);
+    // to 512k of output into a String just for this scan.
+    static int parseErrorLine(CharSequence text, String path) {
+        // vc357: the LAST frame is often inside a library;
+        // prefer the last frame in the user's own file, fall
+        // back to the last frame overall.
+        String base = path == null ? ""
+                : new java.io.File(path).getName();
+        Matcher m = Pattern.compile(
+                "File \"([^\"]+)\", line (\\d+)").matcher(text);
         int line = -1;
+        int ownLine = -1;
         while (m.find()) {
-            try { line = Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+            try {
+                int n = Integer.parseInt(m.group(2));
+                line = n;
+                String file = m.group(1);
+                if (!base.isEmpty() && (file.equals(path)
+                        || file.endsWith("/" + base)
+                        || file.equals(base))) {
+                    ownLine = n;
+                }
+            } catch (Exception ignored) {}
         }
-        return line;
+        return ownLine > 0 ? ownLine : line;
     }
 
     @Override
@@ -1423,6 +2121,8 @@ public class ConsoleActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        aiFixGen++;
+        if (aiFixClient != null) aiFixClient.cancel();
         if (running) stopSession(false);
         unbindQuietly();
         super.onDestroy();

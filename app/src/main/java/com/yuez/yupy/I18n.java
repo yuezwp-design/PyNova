@@ -42,6 +42,11 @@ public final class I18n {
     private static final int TAG_I18N_STATE = 0x7f0a7005;
     // Language last applied to an Activity's decor view.
     private static final int TAG_APPLIED_LANG = 0x7f0a7006;
+    // Exact values we set, so restore can tell our
+    // translation from newer dynamic page data (vc374).
+    private static final int TAG_TR_TEXT = 0x7f0a7007;
+    private static final int TAG_TR_HINT = 0x7f0a7008;
+    private static final int TAG_TR_DESC = 0x7f0a7009;
     private static Map<String, String> en;
     // Only the active language's core map is kept (keys-once asset,
     // core.en dropped as an exact subset of the en dictionary).
@@ -218,6 +223,10 @@ public final class I18n {
         String ck=lang+"\0"+s; String hit=cache.get(ck); if(hit!=null)return hit;
         boolean tw = "zh-TW".equals(lang);
         Map<String, String> cm = tw ? zhTw(c) : core(c, lang);
+        // Bound the cache on exact hits too: only the substring
+        // path below used to clear it, so a long non-Chinese
+        // session grew it without limit.
+        if (cache.size() > 6000) cache.clear();
         if (cm != null && cm.containsKey(s)) {cache.put(ck,cm.get(s));return cm.get(s);}
         String v = tw ? null : en(c).get(s);
         // Exact-hit English fallback for every locale: short core
@@ -241,8 +250,16 @@ public final class I18n {
             cache.put(ck, s);
             return s;
         }
+        // vc374: a path-like user string (我的设置/笔记)
+        // also keeps its words; the old guard only knew
+        // /data/ and ://, so 设置 inside a filename was
+        // substring-translated.
         if (FILE_LIKE.matcher(s).find() || s.contains("/data/")
-                || s.contains("://")) {
+                || s.contains("://")
+                || (s.contains("/") && s.length() < 200
+                        && s.indexOf(' ') < 0
+                        && s.indexOf('。') < 0
+                        && s.indexOf('，') < 0)) {
             cache.put(ck, s);
             return s;
         }
@@ -276,11 +293,82 @@ public final class I18n {
                     for (int i = 0; i < val.length(); i++) {
                         present.add(val.charAt(i));
                     }
+                } else if (k.length() >= 2 && k.length() <= 3
+                        && out.contains(k)) {
+                    // vc401: short words （清华源/卸载） inside a
+                    // dynamic concatenation ("Python 3.12 ·
+                    // 清华源", "anyio，Version 4.16.0，卸载")
+                    // never translated: the substring scan only
+                    // took 4+ char keys. Replace a 2-3 char key
+                    // only where both neighbours are non-Han, so
+                    // it cannot bite inside a longer Chinese word.
+                    String replaced = replaceBounded(out, k, e.getValue());
+                    if (!replaced.equals(out)) {
+                        out = replaced;
+                        String val = e.getValue();
+                        for (int i = 0; i < val.length(); i++) {
+                            present.add(val.charAt(i));
+                        }
+                    }
                 }
             }
         }
         if (tw) out = zhTwChars(out);
+        else if (!out.equals(s)) {
+            // vc401: a translated dynamic string kept fullwidth
+            // separators from its Chinese template
+            // ("Appearance，App theme..."). Exact-hit strings
+            // already carry English punctuation; only this
+            // substring path needs normalising.
+            out = normalizePunct(out);
+        }
         if (cache.size() > 6000) cache.clear(); cache.put(ck,out); return out;
+    }
+
+    /** Separator for joining translated fragments in a
+     *  content description, in the current language's style.
+     *  Builders that hard-coded "，" left a fullwidth comma in
+     *  English descriptions, and the apply() resume fast path
+     *  never rescanned rows rebuilt after a language switch. */
+    public static String sep(Context c) {
+        String lang = resolved(c);
+        return ("zh".equals(lang) || "zh-TW".equals(lang))
+                ? "，" : ", ";
+    }
+
+    static String normalizePunct(String s) {
+        if (s == null) return null;
+        return s.replace("，", ", ").replace("：", ": ")
+                .replace("。", ". ").replace("、", ", ")
+                .replace("（", " (").replace("）", ") ");
+    }
+
+    /** Replace key only where both neighbours are non-Han. */
+    private static String replaceBounded(String s, String k, String v) {
+        StringBuilder out = null;
+        int from = 0;
+        while (true) {
+            int at = s.indexOf(k, from);
+            if (at < 0) break;
+            int end = at + k.length();
+            boolean leftOk = at == 0 || !isHan(s.charAt(at - 1));
+            boolean rightOk = end >= s.length() || !isHan(s.charAt(end));
+            if (leftOk && rightOk) {
+                if (out == null) out = new StringBuilder();
+                out.append(s, from, at).append(v);
+                from = end;
+            } else {
+                if (out != null) out.append(s, from, at + 1);
+                from = at + 1;
+            }
+        }
+        if (out == null) return s;
+        out.append(s, from, s.length());
+        return out.toString();
+    }
+
+    private static boolean isHan(char ch) {
+        return ch >= 0x4e00 && ch <= 0x9fff;
     }
 
     // Residual simplified -> traditional characters (310):
@@ -291,7 +379,7 @@ public final class I18n {
     // unambiguous simplified characters that remain.
     // Ambiguous ones （复/制/干/系/面） are deliberately
     // absent: their traditional form depends on the word.
-    private static final String ZH_TW_CHARS = "开開关關这這个個为為点點时時页頁项項题題预預设設风風颜顏长長与與话話语語试試请請调調运運过過还還进進远遠发發现現间間问問书書读讀写寫听聽说說课課验驗证證认認识識让讓经經结結红紅绿綠蓝藍门門阅閱谁誰谢謝谈談论論访訪评評诉訴词詞译譯诗詩诚誠诞誕询詢该該详詳误誤顺順须須领領频頻飞飛饭飯饮飲馆館马馬骑騎鱼魚鸟鳥鸡雞鸭鴨鹅鵝黄黃齐齊齿齒龙龍龟龜暂暫览覽录錄删刪规規则則选選择擇换換键鍵启啟闭閉显顯隐隱载載输輸补補检檢测測错錯细細历歷记記备備动動继繼续續断斷栈棧变變数數类類对對属屬参參异異抛拋获獲终終导導块塊库庫装裝筛篩组組标標签籤创創编編辑輯销銷径徑称稱扩擴阶階层層级級别別状狀态態栏欄边邊圆圓阴陰阳陽饱飽宽寬横橫竖豎锁鎖权權绝絕许許义義员員职職业業专專兴興爱愛欢歡乐樂忧憂伤傷难難简簡单單杂雜乱亂汇匯币幣账帳户戶银銀贷貸储儲财財务務税稅费費价價优優满滿减減赠贈购購车車订訂货貨质質范範号號码碼维維护護险險胁脅击擊御禦墙牆诈詐骗騙钓釣广廣荐薦热熱闻聞讯訊趋趨势勢报報计計图圖线線饼餅达達卫衛纬緯离離温溫湿濕气氣压壓云雲雾霧帧幀声聲滤濾镜鏡转轉场場叠疊缩縮并並采採样樣响響迟遲强強锐銳贴貼统統总總么麼吗嗎顾顧愿願临臨随隨归歸纳納据據档檔溃潰闪閃顿頓败敗执執册冊头頭学學丝絲邮郵视視绑綁宝寶联聯电電体體软軟网網画畫买買卖賣";
+    private static final String ZH_TW_CHARS = "开開关關这這个個为為点點时時页頁项項题題预預设設风風颜顏长長与與话話语語试試请請调調运運过過还還进進远遠发發现現间間问問书書读讀写寫听聽说說课課验驗证證认認识識让讓经經结結红紅绿綠蓝藍门門阅閱谁誰谢謝谈談论論访訪评評诉訴词詞译譯诗詩诚誠诞誕询詢该該详詳误誤顺順须須领領频頻飞飛饭飯饮飲馆館马馬骑騎鱼魚鸟鳥鸡雞鸭鴨鹅鵝黄黃齐齊齿齒龙龍龟龜暂暫览覽录錄删刪规規则則选選择擇换換键鍵启啟闭閉显顯隐隱载載输輸补補检檢测測错錯细細历歷记記备備动動继繼续續断斷栈棧变變数數类類对對属屬参參异異抛拋获獲终終导導块塊库庫装裝筛篩组組标標签籤创創编編辑輯销銷径徑称稱扩擴阶階层層级級别別状狀态態栏欄边邊圆圓阴陰阳陽饱飽宽寬横橫竖豎锁鎖权權绝絕许許义義员員职職业業专專兴興爱愛欢歡乐樂忧憂伤傷难難简簡单單杂雜乱亂汇匯币幣账帳户戶银銀贷貸储儲财財务務税稅费費价價优優满滿减減赠贈购購车車订訂货貨质質范範号號码碼维維护護险險胁脅击擊御禦墙牆诈詐骗騙钓釣广廣荐薦热熱闻聞讯訊趋趨势勢报報计計图圖线線饼餅达達卫衛纬緯离離温溫湿濕气氣压壓云雲雾霧帧幀声聲滤濾镜鏡转轉场場叠疊缩縮并並采採样樣响響迟遲强強锐銳贴貼统統总總么麼吗嗎顾顧愿願临臨随隨归歸纳納据據档檔溃潰闪閃顿頓败敗执執册冊头頭学學丝絲邮郵视視绑綁宝寶联聯电電体體软軟网網画畫买買卖賣浏瀏无無当當带帶后後会會没沒机機钮鈕赖賴丢丟于於们們来來国國";
 
     private static String zhTwChars(String s) {
         StringBuilder out = null;
@@ -365,17 +453,30 @@ public final class I18n {
 
     private static void restoreView(View v) {
         if (v == null) return;
+        // vc374: only restore a value that still holds our
+        // translation; a label the page updated meanwhile
+        // (dynamic status/count) must not revert to the
+        // stale original on switching back to Chinese.
         Object od = v.getTag(TAG_ORIG_DESC);
-        if (od instanceof String) v.setContentDescription((String) od);
+        if (od instanceof String && v.getContentDescription() != null
+                && v.getContentDescription().toString()
+                        .equals(v.getTag(TAG_TR_DESC))) {
+            v.setContentDescription((String) od);
+        }
         if (v instanceof TextView) {
             TextView tv = (TextView) v;
             Object ot = tv.getTag(TAG_ORIG);
-            if (ot instanceof String
-                    && !((String) ot).contentEquals(tv.getText())) {
+            if (ot instanceof String && tv.getText() != null
+                    && tv.getText().toString()
+                            .equals(tv.getTag(TAG_TR_TEXT))) {
                 tv.setText((String) ot);
             }
             Object oh = tv.getTag(TAG_ORIG_HINT);
-            if (oh instanceof String) tv.setHint((String) oh);
+            if (oh instanceof String && tv.getHint() != null
+                    && tv.getHint().toString()
+                            .equals(tv.getTag(TAG_TR_HINT))) {
+                tv.setHint((String) oh);
+            }
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
@@ -397,13 +498,23 @@ public final class I18n {
         boolean leafDone = false;
         if (v instanceof TextView) {
             TextView tv0 = (TextView) v;
-            String state = resolved(c) + "\0" + tv0.getText()
-                    + "\0" + tv0.getHint() + "\0"
-                    + v.getContentDescription();
-            if (state.equals(v.getTag(TAG_I18N_STATE))) {
+            // vc374: the state key concatenated the whole
+            // text -- the editor/console/AI views copied
+            // megabytes per scan and the tag retained the
+            // copy. Long text is never translated anyway
+            // (600 cap below), so key only short labels.
+            CharSequence t374 = tv0.getText();
+            if (t374 != null && t374.length() >= 600) {
                 leafDone = true;
             } else {
-                v.setTag(TAG_I18N_STATE, state);
+                String state = resolved(c) + "\0" + t374
+                        + "\0" + tv0.getHint() + "\0"
+                        + v.getContentDescription();
+                if (state.equals(v.getTag(TAG_I18N_STATE))) {
+                    leafDone = true;
+                } else {
+                    v.setTag(TAG_I18N_STATE, state);
+                }
             }
         }
         if (!leafDone) {
@@ -421,7 +532,16 @@ public final class I18n {
             }
             if (orig == null) v.setTag(TAG_ORIG_DESC, src);
             String tr = t(c, src);
-            if (!tr.contentEquals(desc)) v.setContentDescription(tr);
+            // vc405: descriptions built from already-translated
+            // fragments joined by "，" contain no Han, so t()
+            // returns them untouched and the fullwidth comma
+            // survived ("Appearance，App theme..."). Descriptions
+            // are UI copy, never user content: normalise here.
+            if (!"zh-TW".equals(resolved(c))) tr = normalizePunct(tr);
+            if (!tr.contentEquals(desc)) {
+                v.setContentDescription(tr);
+                v.setTag(TAG_TR_DESC, tr);
+            }
         }
         if (v instanceof TextView) {
             TextView tv = (TextView) v;
@@ -465,6 +585,7 @@ public final class I18n {
                         // forcing single-line titles/chips to 4
                         // lines broke their layout permanently.
                         tv.setText(tr);
+                        tv.setTag(TAG_TR_TEXT, tr);
                     }
                 }
             }
@@ -483,7 +604,10 @@ public final class I18n {
                 }
                 if (orig == null) tv.setTag(TAG_ORIG_HINT, src);
                 String tr = t(c, src);
-                if (!tr.contentEquals(hint)) tv.setHint(tr);
+                if (!tr.contentEquals(hint)) {
+                    tv.setHint(tr);
+                    tv.setTag(TAG_TR_HINT, tr);
+                }
             }
         }
         }

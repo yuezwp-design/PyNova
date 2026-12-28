@@ -771,6 +771,9 @@ public final class ExtraEditTools {
         synchronized (BACKUP_LOCK) {
             try {
                 if (!target.isFile()) return null;
+                // vc379: a 500MB target copied on every AI edit
+                // filled storage; restore also read it whole.
+                if (target.length() > 64L * 1024 * 1024) return null;
                 File dir = backupDir(ctx);
                 if (!dir.isDirectory()) return null;
                 String id;
@@ -1394,17 +1397,28 @@ public final class ExtraEditTools {
                 AiStore.CAT_FILE, "AI 想恢复备份", detail);
         if (denied != null) return denied;
         String preBackupId = target.isFile() ? backupFile(ctx, target) : null;
-        byte[] bytes;
-        try (InputStream in = new FileInputStream(backup)) {
-            bytes = Io.readAll(in);
+        // vc379: stream copy, never hold the whole backup.
+        long restoredSize = backup.length();
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File tmp = new File(parent,
+                target.getName() + ".tmp-" + System.nanoTime());
+        try {
+            copyFile(backup, tmp);
+            if (!tmp.renameTo(target)) {
+                copyFile(tmp, target);
+                tmp.delete();
+            }
+        } catch (Exception e) {
+            tmp.delete();
+            throw e;
         }
-        writeBytesAtomic(target, bytes);
         JSONObject o = ok();
         o.put("restored", true);
         o.put("id", entry.optString("id", ""));
         o.put("path", target.getAbsolutePath());
         o.put("name", target.getName());
-        o.put("size", bytes.length);
+        o.put("size", restoredSize);
         if (preBackupId != null) o.put("preRestoreBackupId", preBackupId);
         return o.toString();
     }
@@ -2185,6 +2199,14 @@ public final class ExtraEditTools {
         if (maxResults > 500) maxResults = 500;
         java.util.regex.Pattern compiled = null;
         if (regex) {
+            // vc364: same backtracking guard as the regex tool;
+            // a single long minified line is enough to hang
+            // the search thread on (a+)+ / .*.* shapes.
+            if (RegexGuard.risky(pattern)) {
+                throw new Fail("risky_regex",
+                        "正则有灾难性回溯风险（量词套量词/分支或"
+                                + "相邻重叠量词），已拒绝执行，请简化");
+            }
             try {
                 compiled = java.util.regex.Pattern.compile(pattern,
                         ignoreCase
@@ -2986,7 +3008,7 @@ public final class ExtraEditTools {
                 return o.toString();
             }
             o.put("exists", true);
-            o.put("content", truncate(Io.read(notes), 20000));
+            o.put("content", truncate(Io.read(notes, 1024L * 1024), 20000)/*vc380*/);
             return o.toString();
         }
         if (!action.equals("write") && !action.equals("append")) {

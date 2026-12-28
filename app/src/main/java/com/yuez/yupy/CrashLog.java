@@ -202,7 +202,7 @@ public final class CrashLog {
     }
 
     private static JSONObject parse(File file) throws Exception {
-        String text = redact(Io.read(file));
+        String text = redact(Io.read(file, 2L * 1024 * 1024)/*vc380*/);
         JSONObject o = new JSONObject();
         o.put("file", file.getName());
         o.put("time", new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",

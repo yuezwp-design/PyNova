@@ -293,61 +293,86 @@ public final class Highlight {
                         : Math.min(wholeText.length(), 60000));
     }
 
-    /** Region form (290 hot-path): scan [from, to) of an
-     *  already-materialised snapshot instead of copying a
-     *  40k window String out of the editor per typing pause. */
+    /** Region form: scan [from, to) of an already-materialised
+     *  snapshot instead of copying a 40k window String out of
+     *  the editor per typing pause.
+     *
+     *  Ranking (batch9): identifiers actually used in the file
+     *  first (by frequency), then keywords/builtins, then
+     *  module names, then the case-insensitive tier. The old
+     *  order put modules (collections/colorama/csv) ahead of
+     *  the user's own counter for prefix "c", and suggested
+     *  words that only appear inside comments/strings. */
     public static List<String> complete(String prefix,
             String wholeText, int from, int to) {
         List<String> out = new ArrayList<>();
         if (prefix == null || prefix.isEmpty()) return out;
+        String lower = prefix.toLowerCase(java.util.Locale.ROOT);
+        int plen = prefix.length();
+        // File identifiers via TOKEN so comment/string words are
+        // never suggested; only prefix-matching identifiers
+        // allocate a String.
+        java.util.LinkedHashMap<String, Integer> exact =
+                new java.util.LinkedHashMap<>();
+        java.util.LinkedHashMap<String, Integer> fuzzy =
+                new java.util.LinkedHashMap<>();
+        String scan = wholeText == null ? "" : wholeText;
+        if (!scan.isEmpty()) {
+            Matcher m = TOKEN.matcher(scan);
+            m.region(Math.max(0, Math.min(from, scan.length())),
+                    Math.max(0, Math.min(to, scan.length())));
+            while (m.find()) {
+                int st, en;
+                if (m.start(5) >= 0) {
+                    st = m.start(5); en = m.end(5);
+                } else if (m.start(3) >= 0) {
+                    // Decorator @name / @mod.name: base name is a
+                    // real identifier candidate.
+                    st = m.start(3) + 1; en = st;
+                    while (en < m.end(3)
+                            && scan.charAt(en) != '.') en++;
+                } else {
+                    continue;
+                }
+                if (en - st <= plen) continue;
+                boolean exactHit = scan.regionMatches(st, prefix, 0, plen);
+                if (!exactHit
+                        && !scan.regionMatches(true, st, lower, 0, plen)) {
+                    continue;
+                }
+                String id = scan.substring(st, en);
+                java.util.LinkedHashMap<String, Integer> map =
+                        exactHit ? exact : fuzzy;
+                Integer n = map.get(id);
+                map.put(id, n == null ? 1 : n + 1);
+            }
+        }
         Set<String> seen = new HashSet<>();
+        addByFrequency(out, seen, exact);
         for (String k : KEYWORDS) if (k.startsWith(prefix) && !k.equals(prefix) && seen.add(k)) out.add(k);
         for (String k : BUILTINS) if (k.startsWith(prefix) && !k.equals(prefix) && seen.add(k)) out.add(k);
         for (String k : MODULES) if (k.startsWith(prefix) && !k.equals(prefix) && seen.add(k)) out.add(k);
-        // Cap already filled by the exact tier (307
-        // hot-path10): the second tier and the identifier
-        // scan only append, and the tail truncates to the
-        // first 12, so both were pure waste for common
-        // one/two-letter prefixes.
         if (out.size() >= 12) return out.subList(0, 12);
-        // Second tier, case-insensitive: Pri -> print, pri -> Print
-        // class names. Exact-case matches above always rank first.
-        String lower = prefix.toLowerCase(java.util.Locale.ROOT);
+        // Case-insensitive tier: Pri -> print, pri -> Print.
+        addByFrequency(out, seen, fuzzy);
         for (int i = 0; i < KEYWORDS.length; i++) if (KEYWORDS_LOWER[i].startsWith(lower) && !KEYWORDS[i].equals(prefix) && seen.add(KEYWORDS[i])) out.add(KEYWORDS[i]);
         for (int i = 0; i < BUILTINS.length; i++) if (BUILTINS_LOWER[i].startsWith(lower) && !BUILTINS[i].equals(prefix) && seen.add(BUILTINS[i])) out.add(BUILTINS[i]);
         for (int i = 0; i < MODULES.length; i++) if (MODULES_LOWER[i].startsWith(lower) && !MODULES[i].equals(prefix) && seen.add(MODULES[i])) out.add(MODULES[i]);
-        String scan = wholeText == null ? "" : wholeText;
-        Matcher m = IDENT.matcher(scan);
-        // Region instead of a 60k substring copy; candidates are
-        // tested in place (regionMatches, case-insensitive for
-        // the second tier) so non-matching identifiers -- the
-        // overwhelming majority -- allocate no String at all.
-        // ASCII fast path only: identifiers with non-ASCII case
-        // folding fall through regionMatches(true,...), which
-        // matches the old toLowerCase(ROOT) result for the
-        // prefix lengths typed in practice; exact-case tier is
-        // tested first exactly as before.
-        m.region(Math.max(0, Math.min(from, scan.length())),
-                Math.max(0, Math.min(to, scan.length())));
-        int plen = prefix.length();
-        // Cap at the 12 that survive the truncation below
-        // (301 hot-path4): the scan used to collect up to 40
-        // identifiers from the 40k window, then subList(0, 12)
-        // threw everything past 12 away -- with a one-letter
-        // prefix the keyword/builtin tiers alone often fill
-        // 12, so the whole identifier scan was pure waste.
-        // Appends only ever land at the end, so stopping at
-        // 12 returns the identical list.
-        while (out.size() < 12 && m.find()) {
-            int st = m.start(), en = m.end();
-            if (en - st < plen) continue;
-            if (!scan.regionMatches(st, prefix, 0, plen)
-                    && !scan.regionMatches(true, st, lower, 0, plen))
-                continue;
-            String id = scan.substring(st, en);
-            if (!id.equals(prefix) && seen.add(id)) out.add(id);
-        }
         if (out.size() > 12) out = out.subList(0, 12);
         return out;
+    }
+
+    private static void addByFrequency(List<String> out,
+            Set<String> seen,
+            java.util.LinkedHashMap<String, Integer> counts) {
+        if (counts.isEmpty()) return;
+        List<Map.Entry<String, Integer>> entries =
+                new ArrayList<>(counts.entrySet());
+        // Stable sort: frequency desc, first-seen order breaks ties.
+        entries.sort((a, b) -> Integer.compare(b.getValue(),
+                a.getValue()));
+        for (Map.Entry<String, Integer> e : entries) {
+            if (seen.add(e.getKey())) out.add(e.getKey());
+        }
     }
 }

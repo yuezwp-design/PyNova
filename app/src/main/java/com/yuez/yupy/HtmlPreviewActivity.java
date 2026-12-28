@@ -36,7 +36,7 @@ public class HtmlPreviewActivity extends Activity {
         root.addView(Ui.divider(this));
         web = new WebView(this);
         web.setBackgroundColor(Ui.BG);
-        web.setContentDescription("布局预览 " + name);
+        web.setContentDescription(I18n.t(this, "布局预览 " + name));
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);

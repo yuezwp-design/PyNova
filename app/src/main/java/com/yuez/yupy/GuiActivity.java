@@ -33,6 +33,7 @@ public class GuiActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private GuiView view;
     private volatile String stateJson = "";
+    private int guiGen337 = 0;
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (RunnerService.guiCloseRequested) {
@@ -70,6 +71,8 @@ public class GuiActivity extends Activity {
         YuPyApp.applyOrientation(this);
         view = new GuiView(this);
         setContentView(view);
+        guiGen337 = getIntent() == null ? 0
+                : getIntent().getIntExtra("gui_gen", 0);
         String initial = getIntent() == null ? null
                 : getIntent().getStringExtra("gui_state");
         if (initial != null && !initial.isEmpty()) {
@@ -103,7 +106,7 @@ public class GuiActivity extends Activity {
         new Thread(() -> {
             try {
                 Python.getInstance().getModule("pynova_gui")
-                        .callAttr("_closed_window");
+                        .callAttr("_closed_window", guiGen337);
             } catch (Exception ignored) {
             }
         }).start();
@@ -143,6 +146,12 @@ public class GuiActivity extends Activity {
         // so the per-call-site fallback still applies.
         private final java.util.HashMap<String, Integer> colorCache =
                 new java.util.HashMap<>();
+        // pynova_game/kivy image items: base64 PNG -> Bitmap,
+        // keyed by content hash so game frames reuse decode.
+        // vc374: keyed by the full base64 string -- a bare
+        // hashCode collision showed the wrong sprite.
+        private final java.util.HashMap<String, android.graphics.Bitmap>
+                bitmapCache337 = new java.util.HashMap<>();
 
         GuiView(Context c) {
             super(c);
@@ -181,12 +190,21 @@ public class GuiActivity extends Activity {
                 state = new JSONObject(json);
                 setTitle(state.optString("title", "PyNova GUI"));
                 cachedGame = state.optBoolean("game", false);
-                cachedDesignW = cachedGame
-                        ? (float) state.optDouble("gw", 360) : 360f;
+                // vc374: gw/gh of 0/negative/NaN made scale()
+                // infinite/NaN and the canvas blank.
+                double gw374 = state.optDouble("gw", 360);
+                cachedDesignW = cachedGame && gw374 > 0
+                        && !Double.isNaN(gw374)
+                        && !Double.isInfinite(gw374)
+                        ? (float) Math.min(gw374, 8192) : 360f;
                 cachedItems = state.optJSONArray("items");
                 if (cachedGame) {
-                    cachedDesignH =
-                            (float) state.optDouble("gh", 640);
+                    double gh374 = state.optDouble("gh", 640);
+                    cachedDesignH = gh374 > 0
+                            && !Double.isNaN(gh374)
+                            && !Double.isInfinite(gh374)
+                            ? (float) Math.min(gh374, 8192)
+                            : 640f;
                 } else {
                     float maxY = 320f;
                     if (cachedItems != null) {
@@ -275,7 +293,7 @@ public class GuiActivity extends Activity {
                 paint.setColor(Ui.MUTED);
                 paint.setTextSize(15 * density);
                 paint.setTextAlign(Paint.Align.CENTER);
-                canvas.drawText("正在打开窗口…",
+                canvas.drawText(I18n.t(getContext(), "正在打开窗口…"),
                         getPaddingLeft() + contentWidth() / 2f,
                         getPaddingTop() + contentHeight() / 2f, paint);
                 return;
@@ -296,11 +314,11 @@ public class GuiActivity extends Activity {
                 // whole window, or the text shifted right/down
                 // by the offset and clipped on tablet/landscape
                 // (vc292 landscape audit).
-                canvas.drawText("窗口没有内容",
+                canvas.drawText(I18n.t(getContext(), "窗口没有内容"),
                         designWidth() * k / 2f,
                         designHeight() * k / 2f - 12 * density, paint);
                 paint.setTextSize(13 * density);
-                canvas.drawText("在代码里添加 label / button 后再 show()",
+                canvas.drawText(I18n.t(getContext(), "在代码里添加 label / button 后再 show()"),
                         designWidth() * k / 2f,
                         designHeight() * k / 2f + 16 * density, paint);
                 return;
@@ -315,9 +333,83 @@ public class GuiActivity extends Activity {
                 String type = it.optString("type");
                 float x = (float) it.optDouble("x", 0) * k;
                 float y = (float) it.optDouble("y", 0) * k;
-                if ("rect".equals(type)) {
+                // Batch337: per-item alpha (game Surface.set_alpha)
+                paint.setAlpha(255);
+                int alpha337 = Math.max(0, Math.min(255,
+                        it.optInt("alpha", 255)));
+                if ("ellipse".equals(type) || "arc".equals(type)) {
                     paint.setColor(parse(it.optString("color"),
                             Color.GRAY));
+                    paint.setAlpha(alpha337);
+                    rect.set(x, y,
+                            x + (float) it.optDouble("w", 0) * k,
+                            y + (float) it.optDouble("h", 0) * k);
+                    double stroke337 = it.optDouble("width", 0);
+                    if (stroke337 > 0) {
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(Math.max(1f,
+                                (float) stroke337 * k));
+                    }
+                    if ("ellipse".equals(type)) {
+                        canvas.drawOval(rect, paint);
+                    } else {
+                        canvas.drawArc(rect,
+                                (float) it.optDouble("start", 0),
+                                (float) it.optDouble("sweep", 90),
+                                false, paint);
+                    }
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setAlpha(255);
+                } else if ("image".equals(type)) {
+                    String b64 = it.optString("data");
+                    String key337 = b64;
+                    android.graphics.Bitmap bmp =
+                            bitmapCache337.get(key337);
+                    // vc374: cap the payload before decode; a
+                    // multi-MB base64 item decoded on the draw
+                    // thread OOMed the window.
+                    if (bmp == null && !b64.isEmpty()
+                            && b64.length() <= 4_000_000) {
+                        try {
+                            byte[] raw = android.util.Base64.decode(
+                                    b64, android.util.Base64.DEFAULT);
+                            bmp = android.graphics.BitmapFactory
+                                    .decodeByteArray(raw, 0,
+                                            raw.length);
+                            if (bmp != null && ((long) bmp.getWidth()
+                                    * bmp.getHeight()
+                                    > 16_000_000L)) {
+                                bmp.recycle();
+                                bmp = null;
+                            }
+                            if (bmp != null) {
+                                if (bitmapCache337.size() >= 32) {
+                                    bitmapCache337.clear();
+                                }
+                                bitmapCache337.put(key337, bmp);
+                            }
+                        } catch (Exception ignored337) {}
+                    }
+                    if (bmp != null) {
+                        paint.setAlpha(alpha337);
+                        rect.set(x, y,
+                                x + (float) it.optDouble("w",
+                                        bmp.getWidth()) * k,
+                                y + (float) it.optDouble("h",
+                                        bmp.getHeight()) * k);
+                        canvas.drawBitmap(bmp, null, rect, paint);
+                        paint.setAlpha(255);
+                    }
+                } else if ("rect".equals(type)) {
+                    paint.setColor(parse(it.optString("color"),
+                            Color.GRAY));
+                    paint.setAlpha(alpha337);
+                    double strokeR337 = it.optDouble("width", 0);
+                    if (strokeR337 > 0) {
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(Math.max(1f,
+                                (float) strokeR337 * k));
+                    }
                     rect.set(x, y,
                             x + (float) it.optDouble("w", 0) * k,
                             y + (float) it.optDouble("h", 0) * k);
@@ -325,11 +417,22 @@ public class GuiActivity extends Activity {
                             (float) it.optDouble("radius", 12) * k;
                     canvas.drawRoundRect(rect, radius298,
                             radius298, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setAlpha(255);
                 } else if ("circle".equals(type)) {
                     paint.setColor(parse(it.optString("color"),
                             Color.GRAY));
+                    paint.setAlpha(alpha337);
+                    double strokeC337 = it.optDouble("width", 0);
+                    if (strokeC337 > 0) {
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(Math.max(1f,
+                                (float) strokeC337 * k));
+                    }
                     canvas.drawCircle(x, y,
                             (float) it.optDouble("r", 0) * k, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setAlpha(255);
                 } else if ("button".equals(type)) {
                     float w = (float) it.optDouble("w", 0) * k;
                     float h = (float) it.optDouble("h", 0) * k;
@@ -425,6 +528,7 @@ public class GuiActivity extends Activity {
                     // top-left anchored, no wrapping.
                     paint.setColor(parse(it.optString("color"),
                             Color.BLACK));
+                    paint.setAlpha(alpha337);
                     float size = (float) it.optDouble("size", 24) * k;
                     paint.setTextSize(size);
                     paint.setTextAlign(Paint.Align.LEFT);
@@ -447,7 +551,17 @@ public class GuiActivity extends Activity {
                         path.close();
                         paint.setColor(parse(it.optString("color"),
                                 Color.GRAY));
+                        paint.setAlpha(alpha337);
+                        double strokeP337 =
+                                it.optDouble("width", 0);
+                        if (strokeP337 > 0) {
+                            paint.setStyle(Paint.Style.STROKE);
+                            paint.setStrokeWidth(Math.max(1f,
+                                    (float) strokeP337 * k));
+                        }
                         canvas.drawPath(path, paint);
+                        paint.setStyle(Paint.Style.FILL);
+                        paint.setAlpha(255);
                     }
                 } else if ("entry".equals(type)
                         || "textview".equals(type)
@@ -661,13 +775,17 @@ public class GuiActivity extends Activity {
         }
 
         private void sendEvent(String id, String value) {
-            new Thread(() -> {
+            // vc374: one ordered executor like touch -- a
+            // thread per event could deliver a later tap
+            // (toggle/scale/choice) before an earlier one.
+            if (touchExec.isShutdown()) return;
+            touchExec.execute(() -> {
                 try {
                     Python.getInstance().getModule("pynova_gui")
                             .callAttr("_event", id, value);
                 } catch (Exception ignored) {
                 }
-            }).start();
+            });
         }
 
         private void showEditDialog(JSONObject it, boolean multi) {
@@ -803,6 +921,14 @@ public class GuiActivity extends Activity {
         @Override public boolean performClick() { return super.performClick(); }
 
         private long lastMoveSent;
+        // vc375: scale (slider) drag state. Only ACTION_UP was
+        // handled, so dragging a slider did nothing until the
+        // finger lifted -- no continuous value, no live redraw.
+        private String dragScaleId375;
+        private float dragScaleX375;
+        private float dragScaleW375;
+        private long lastScaleSent375;
+        private double lastScaleValue375 = -1;
         // Single thread so down/move/up keep their order into
         // Python (a thread per event could deliver up before down).
         private final java.util.concurrent.ExecutorService touchExec =
@@ -825,6 +951,49 @@ public class GuiActivity extends Activity {
                 } catch (Exception ignored) {
                 }
             });
+        }
+
+        /** vc375: topmost enabled scale item under the point;
+         *  geomOut gets {xPx, wPx}. Null when none. */
+        private String findScale375(float ex, float ey,
+                                    float[] geomOut) {
+            JSONArray items = cachedItems;
+            if (items == null) return null;
+            float k = scale();
+            float ox = offsetX(k), oy = offsetY(k);
+            for (int i = items.length() - 1; i >= 0; i--) {
+                JSONObject it = items.optJSONObject(i);
+                if (it == null || !"scale".equals(it.optString("type"))
+                        || !it.optBoolean("enabled", true)) continue;
+                float x = (float) it.optDouble("x", 0) * k + ox;
+                float y = (float) it.optDouble("y", 0) * k + oy;
+                float w = (float) it.optDouble("w", 200) * k;
+                float h = (float) it.optDouble("h", 44) * k;
+                float padX = Math.max(0f, (44f * density - w) / 2f);
+                float padY = Math.max(0f, (44f * density - h) / 2f);
+                if (ex < x - padX || ex > x + w + padX
+                        || ey < y - padY || ey > y + h + padY) {
+                    continue;
+                }
+                geomOut[0] = x;
+                geomOut[1] = w;
+                return it.optString("id");
+            }
+            return null;
+        }
+
+        private void sendScale375(float ex, boolean force) {
+            double frac = dragScaleW375 <= 0 ? 0
+                    : (ex - dragScaleX375) / dragScaleW375;
+            frac = Math.max(0, Math.min(1, frac));
+            long now = android.os.SystemClock.uptimeMillis();
+            if (!force && (now - lastScaleSent375 < 16
+                    || Math.abs(frac - lastScaleValue375) < 0.001)) {
+                return;
+            }
+            lastScaleSent375 = now;
+            lastScaleValue375 = frac;
+            sendEvent(dragScaleId375, String.valueOf(frac));
         }
 
         @Override
@@ -855,6 +1024,38 @@ public class GuiActivity extends Activity {
                     default:
                         break;
                 }
+                return true;
+            }
+            // vc375: slider drag -- capture on DOWN, stream
+            // throttled values on MOVE, final value on UP.
+            int act375 = e.getActionMasked();
+            if (act375 == MotionEvent.ACTION_DOWN) {
+                float[] geom375 = new float[2];
+                dragScaleId375 = findScale375(e.getX(), e.getY(),
+                        geom375);
+                if (dragScaleId375 != null) {
+                    dragScaleX375 = geom375[0];
+                    dragScaleW375 = geom375[1];
+                    lastScaleValue375 = -1;
+                    sendScale375(e.getX(), true);
+                }
+                return true;
+            }
+            if (act375 == MotionEvent.ACTION_MOVE) {
+                if (dragScaleId375 != null) {
+                    sendScale375(e.getX(), false);
+                }
+                return true;
+            }
+            if (act375 == MotionEvent.ACTION_CANCEL) {
+                dragScaleId375 = null;
+                return true;
+            }
+            if (act375 == MotionEvent.ACTION_UP
+                    && dragScaleId375 != null) {
+                sendScale375(e.getX(), true);
+                dragScaleId375 = null;
+                performClick();
                 return true;
             }
             if (e.getAction() != MotionEvent.ACTION_UP) return true;
@@ -930,7 +1131,16 @@ public class GuiActivity extends Activity {
                     // are the wrong target. Open the same
                     // 48dp-row picker combobox uses, reporting
                     // the row index like a direct tap.
-                    if (34 * k < 44 * density) {
+                    // vc374: also when options overflow the
+                    // drawn rows -- rows below the fold were
+                    // unreachable by any tap.
+                    JSONArray optsCount374 =
+                            it.optJSONArray("options");
+                    int visibleRows374 = (int) (h / (34 * k));
+                    if (34 * k < 44 * density
+                            || (optsCount374 != null
+                                    && optsCount374.length()
+                                            > visibleRows374)) {
                         showChoiceDialog(it, true);
                         break;
                     }

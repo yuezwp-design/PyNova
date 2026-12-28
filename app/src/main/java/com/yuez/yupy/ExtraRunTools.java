@@ -1063,7 +1063,7 @@ public final class ExtraRunTools {
         if (current != null && current.isFile()) {
             String saved = null;
             try {
-                saved = Io.read(current);
+                saved = Io.read(current, 8L * 1024 * 1024) /*vc389*/;
             } catch (Exception ignored) {
             }
             if (!snapCode.isEmpty() && !snapTruncated && saved != null
@@ -2032,6 +2032,8 @@ public final class ExtraRunTools {
 
     private static final Object REPL_LOCK = new Object();
     private static final AtomicInteger REPL_SEQ = new AtomicInteger();
+    // Session ctx is the application context (replStart), never an Activity.
+    @android.annotation.SuppressLint("StaticFieldLeak")
     private static volatile ReplSession replSession;
 
     private static final class ReplSession {
@@ -3014,10 +3016,6 @@ public final class ExtraRunTools {
         return o.toString();
     }
 
-    private static final Pattern REQUIREMENT_PATTERN = Pattern.compile(
-            "^([A-Za-z0-9][A-Za-z0-9._-]*)(\\[[^\\]]*\\])?\\s*"
-                    + "(==|>=|<=|~=|!=|>|<)?\\s*([^;\\s]+)?\\s*(;.*)?$");
-
     /** CAT_PIP, one gate for the whole file. */
     private static String pipInstallRequirements(
             Context ctx, BuiltinTools.ActionConfirmer confirmer, String path)
@@ -3032,12 +3030,8 @@ public final class ExtraRunTools {
         if (!file.isFile()) {
             return errorJson("not_found", "文件不存在：" + file.getAbsolutePath());
         }
-        String[] rawLines = Io.read(file).split("\n", -1);
-        List<String> wanted = new ArrayList<>();
-        for (String raw : rawLines) {
-            String line = raw.trim();
-            if (!line.isEmpty() && !line.startsWith("#")) wanted.add(line);
-        }
+        // vc376: shared parser (continuations/comments/--hash)
+        List<String> wanted = PipCore.requirementLines(Io.read(file, 1024L * 1024)) /*vc380*/;
         StringBuilder preview = new StringBuilder();
         for (int i = 0; i < Math.min(10, wanted.size()); i++) {
             preview.append("\n").append(wanted.get(i));
@@ -3058,11 +3052,7 @@ public final class ExtraRunTools {
         int okCount = 0;
         int failCount = 0;
         int skipCount = 0;
-        for (String rawLine : rawLines) {
-            String line = rawLine.trim();
-            if (line.isEmpty() || line.startsWith("#")) continue;
-            int comment = line.indexOf(" #");
-            if (comment > 0) line = line.substring(0, comment).trim();
+        for (String line : wanted) {
             JSONObject result = new JSONObject();
             result.put("line", line);
             if (line.startsWith("-") || line.contains("://")
@@ -3075,8 +3065,11 @@ public final class ExtraRunTools {
                 fullLog.add("跳过：" + line);
                 continue;
             }
-            Matcher m = REQUIREMENT_PATTERN.matcher(line);
-            if (!m.matches() || !validPackageName(m.group(1))) {
+            // vc376: PipCore's own parser (spaced specs like
+            // "flask >= 2, < 3" parse here; the old regex
+            // skipped them as unparseable).
+            String pkg = PipCore.parseDep(line).name;
+            if (pkg.isEmpty() || !validPackageName(pkg)) {
                 result.put("ok", false);
                 result.put("skipped", true);
                 result.put("message", "解析不了这一行，已跳过");
@@ -3085,28 +3078,32 @@ public final class ExtraRunTools {
                 fullLog.add("跳过（解析不了）：" + line);
                 continue;
             }
-            String pkg = m.group(1);
-            String extras = m.group(2) == null ? "" : m.group(2);
-            String op = m.group(3) == null ? "" : m.group(3);
-            String ver = m.group(4) == null ? "" : m.group(4).trim();
             result.put("name", pkg);
             List<String> progress = new ArrayList<>();
             fullLog.add("=== " + line + " ===");
             try {
-                String pin = null;
-                if ("==".equals(op) && validVersion(ver)) {
-                    pin = ver;
-                    result.put("version", ver);
-                } else if (!op.isEmpty()) {
-                    result.put("note", "版本约束 " + op + ver
-                            + " 不固定版本，装最新纯 Python 版");
+                // vc376: whole line to PipCore so the environment
+                // marker, full version spec (flask<2 must not get
+                // the latest 3.x) and extras are honoured -- this
+                // path used to install win32-only lines and ignore
+                // every constraint except an == pin.
+                List<String> notes = pip.install(line, progress::add);
+                for (String n : notes) {
+                    if (n.contains("不适用于当前环境")) {
+                        result.put("skipped", true);
+                        result.put("message", n);
+                    }
                 }
-                if (!extras.isEmpty()) {
-                    result.put("extrasNote", "extras " + extras + " 未单独处理");
-                }
-                List<String> notes = pip.install(pkg, pin, progress::add);
                 List<String> logLines = new ArrayList<>(progress);
                 logLines.addAll(notes);
+                if (result.optBoolean("skipped")) {
+                    result.put("ok", false);
+                    result.put("log", joinLog(logLines));
+                    fullLog.addAll(logLines);
+                    skipCount++;
+                    results.put(result);
+                    continue;
+                }
                 result.put("ok", true);
                 String installed = installedVersion(pip, pkg);
                 if (!installed.isEmpty()) result.put("installedVersion", installed);
@@ -3241,8 +3238,12 @@ public final class ExtraRunTools {
         File siteRoot = new Prefs(ctx).sitePackagesDir();
         File backupDir = new File(backupsRoot(ctx),
                 key + "-" + Io.sanitizeName(version, "unknown"));
-        if (backupDir.exists()) Io.deleteRecursive(backupDir);
-        File filesDir = new File(backupDir, "files");
+        // vc373: build beside the old backup and swap at the
+        // end; deleting first meant a failed copy destroyed
+        // the only backup of that version.
+        File staging = new File(backupsRoot(ctx),
+                backupDir.getName() + ".tmp-" + System.nanoTime());
+        File filesDir = new File(staging, "files");
         filesDir.mkdirs();
         JSONArray copied = new JSONArray();
         JSONArray missing = new JSONArray();
@@ -3270,7 +3271,28 @@ public final class ExtraRunTools {
         meta.put("version", version);
         meta.put("files", copied);
         meta.put("backupTime", System.currentTimeMillis());
-        Io.write(new File(backupDir, "meta.json"), meta.toString());
+        try {
+            Io.write(new File(staging, "meta.json"),
+                    meta.toString());
+            File old = null;
+            if (backupDir.exists()) {
+                old = new File(backupsRoot(ctx),
+                        backupDir.getName() + ".old-"
+                                + System.nanoTime());
+                if (!backupDir.renameTo(old)) {
+                    throw new java.io.IOException(
+                            "无法替换旧备份");
+                }
+            }
+            if (!staging.renameTo(backupDir)) {
+                if (old != null) old.renameTo(backupDir);
+                throw new java.io.IOException("无法完成备份");
+            }
+            if (old != null) Io.deleteRecursive(old);
+        } catch (Exception e) {
+            Io.deleteRecursive(staging);
+            throw e;
+        }
         JSONObject o = okJson();
         o.put("package", key);
         o.put("version", version);
@@ -3279,6 +3301,16 @@ public final class ExtraRunTools {
         o.put("totalBytes", totalBytes);
         o.put("missingFiles", missing);
         return o;
+    }
+
+    private static String backupMetaName(File backupDir) {
+        try {
+            return new JSONObject(Io.read(
+                    new File(backupDir, "meta.json")))
+                    .optString("name", "");
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /** CAT_PIP but gate-light: readonly refuses, ask does not pop. */
@@ -3316,13 +3348,20 @@ public final class ExtraRunTools {
         if (!want.isEmpty()) {
             File candidate = new File(backupsRoot(ctx),
                     key + "-" + Io.sanitizeName(want, "unknown"));
-            if (candidate.isDirectory()) backupDir = candidate;
+            if (candidate.isDirectory()
+                    && key.equals(backupMetaName(candidate))) {
+                backupDir = candidate;
+            }
         } else {
             File[] children = backupsRoot(ctx).listFiles();
             if (children != null) {
                 for (File child : children) {
+                    // vc373: prefix match alone picked another
+                    // package's backup (foo -> foo-bar-1.0) and
+                    // restored its files under foo's name.
                     if (child.isDirectory()
                             && child.getName().startsWith(key + "-")
+                            && key.equals(backupMetaName(child))
                             && (backupDir == null || child.lastModified()
                                     > backupDir.lastModified())) {
                         backupDir = child;
@@ -3527,7 +3566,8 @@ public final class ExtraRunTools {
     private static JSONObject imageJson(File file) throws Exception {
         byte[] bytes;
         try (InputStream in = new FileInputStream(file)) {
-            bytes = Io.readAll(in);
+            // vc379: bounded even if a caller forgets the cap.
+            bytes = Io.readAll(in, MAX_IMAGE_BYTES);
         }
         JSONObject image = new JSONObject();
         image.put("name", file.getName());

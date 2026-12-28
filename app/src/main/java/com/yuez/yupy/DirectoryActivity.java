@@ -590,11 +590,17 @@ public class DirectoryActivity extends Activity {
 
     public static String uniqueEntryName(Set<String> used, String name) {
         if (used.add(name)) return name;
-        int dot = name.lastIndexOf('.');
-        String stem = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
+        // vc373: duplicate folders arrived as "a/" and became
+        // "a/ (1)/" (a child of a) instead of "a (1)/".
+        boolean dir = name.endsWith("/");
+        String base = dir ? name.substring(0, name.length() - 1)
+                : name;
+        int dot = base.lastIndexOf('.');
+        String stem = dot > 0 ? base.substring(0, dot) : base;
+        String ext = dot > 0 ? base.substring(dot) : "";
         for (int n = 1; ; n++) {
-            String candidate = stem + " (" + n + ")" + ext;
+            String candidate = stem + " (" + n + ")" + ext
+                    + (dir ? "/" : "");
             if (used.add(candidate)) return candidate;
         }
     }
@@ -605,43 +611,80 @@ public class DirectoryActivity extends Activity {
         int[] count = {0};
         Set<String> used = new HashSet<>();
         String destCanon = destZip.getCanonicalPath();
-        try (ZipOutputStream zos = new ZipOutputStream(
-                new FileOutputStream(destZip))) {
-            for (File src : sources) {
-                if (!src.exists()) continue;
-                if (src.getCanonicalPath().equals(destCanon)) continue;
-                String entry = uniqueEntryName(used, src.getName()
-                        + (src.isDirectory() ? "/" : ""));
-                zipFileEntry(zos, src, entry, destCanon, count,
-                        new HashSet<>());
+        // vc365: write to a temp sibling and rename, like the
+        // SAF path deletes its created document on failure.
+        // Writing destZip directly truncated an existing zip
+        // up front and left a partial, plausible-looking zip
+        // behind when a source vanished mid-compress.
+        File parent = destZip.getParentFile();
+        File tmp = new File(parent, destZip.getName()
+                + ".tmp-" + System.nanoTime());
+        // vc366: the temp sibling lives beside destZip; when
+        // destZip sits inside a folder being compressed, the
+        // walk used to zip the growing temp file into itself.
+        String tmpCanon = tmp.getCanonicalPath();
+        try {
+            try (ZipOutputStream zos = new ZipOutputStream(
+                    new FileOutputStream(tmp))) {
+                for (File src : sources) {
+                    if (!src.exists()) continue;
+                    if (src.getCanonicalPath().equals(destCanon)) continue;
+                    String entry = uniqueEntryName(used, src.getName()
+                            + (src.isDirectory() ? "/" : ""));
+                    zipFileEntry(zos, src, entry, destCanon, tmpCanon,
+                            count, new HashSet<>());
+                }
             }
+            if (count[0] == 0) {
+                throw new IllegalStateException("没有可压缩的文件");
+            }
+            if (!tmp.renameTo(destZip)) {
+                // Cross-filesystem or dest locked: copy over.
+                try (InputStream in = new FileInputStream(tmp);
+                     OutputStream out = new FileOutputStream(destZip)) {
+                    byte[] buf = new byte[65536];
+                    int len;
+                    while ((len = in.read(buf)) > 0) {
+                        out.write(buf, 0, len);
+                    }
+                }
+            }
+            return count[0];
+        } finally {
+            tmp.delete();
         }
-        if (count[0] == 0) {
-            destZip.delete();
-            throw new IllegalStateException("没有可压缩的文件");
-        }
-        return count[0];
     }
 
     private static void zipFileEntry(ZipOutputStream zos, File src,
                                      String entry, String destCanon,
+                                     String tmpCanon,
                                      int[] count, Set<String> visitedDirs)
             throws Exception {
         if (src.isDirectory()) {
-            if (!visitedDirs.add(src.getCanonicalPath())) return;
-            zos.putNextEntry(new ZipEntry(
-                    entry.endsWith("/") ? entry : entry + "/"));
-            zos.closeEntry();
-            count[0]++;
-            File[] kids = src.listFiles();
-            if (kids == null) return;
-            Arrays.sort(kids, (a, b) ->
-                    a.getName().compareToIgnoreCase(b.getName()));
-            String prefix = entry.endsWith("/") ? entry : entry + "/";
-            for (File kid : kids) {
-                if (kid.getCanonicalPath().equals(destCanon)) continue;
-                zipFileEntry(zos, kid, prefix + kid.getName(), destCanon,
-                        count, visitedDirs);
+            // Ancestor set: a sibling symlink to an already
+            // zipped folder is a second branch, not a cycle;
+            // it used to be silently dropped from the zip.
+            String canon = src.getCanonicalPath();
+            if (!visitedDirs.add(canon)) return;
+            try {
+                zos.putNextEntry(new ZipEntry(
+                        entry.endsWith("/") ? entry : entry + "/"));
+                zos.closeEntry();
+                count[0]++;
+                File[] kids = src.listFiles();
+                if (kids == null) return;
+                Arrays.sort(kids, (a, b) ->
+                        a.getName().compareToIgnoreCase(b.getName()));
+                String prefix = entry.endsWith("/") ? entry : entry + "/";
+                for (File kid : kids) {
+                    String kidCanon = kid.getCanonicalPath();
+                    if (kidCanon.equals(destCanon)
+                            || kidCanon.equals(tmpCanon)) continue;
+                    zipFileEntry(zos, kid, prefix + kid.getName(), destCanon,
+                            tmpCanon, count, visitedDirs);
+                }
+            } finally {
+                visitedDirs.remove(canon);
             }
         } else {
             zos.putNextEntry(new ZipEntry(entry));
@@ -687,9 +730,22 @@ public class DirectoryActivity extends Activity {
                             "压缩包含非法路径：" + name);
                 }
                 if (entry.isDirectory() || name.endsWith("/")) {
+                    // vc373: mkdirs() failure was ignored, so a
+                    // file/dir name clash surfaced later as a
+                    // raw FileNotFoundException on a child.
+                    if (target.isFile()) {
+                        throw new IllegalStateException(
+                                "压缩包条目与已有文件同名："
+                                        + name);
+                    }
                     target.mkdirs();
                 } else {
                     File parent = target.getParentFile();
+                    if (parent != null && parent.isFile()) {
+                        throw new IllegalStateException(
+                                "压缩包条目路径冲突："
+                                        + name);
+                    }
                     if (parent != null && !parent.exists()) {
                         parent.mkdirs();
                     }
@@ -788,6 +844,23 @@ public class DirectoryActivity extends Activity {
             }
             throw new IllegalStateException("没有可压缩的文件");
         }
+        // vc373: the provider auto-renames on a name clash
+        // ("x (1).zip"); reporting the requested name sent
+        // the user looking for the wrong file.
+        try (android.database.Cursor cur = c.getContentResolver()
+                .query(created, new String[]{
+                        DocumentsContract.Document
+                                .COLUMN_DISPLAY_NAME},
+                        null, null, null)) {
+            if (cur != null && cur.moveToFirst()
+                    && !cur.isNull(0)) {
+                String actual = cur.getString(0);
+                if (actual != null && !actual.isEmpty()) {
+                    return actual;
+                }
+            }
+        } catch (Exception ignored) {
+        }
         return zipName;
     }
 
@@ -798,14 +871,18 @@ public class DirectoryActivity extends Activity {
             throws Exception {
         if (src.isDir) {
             if (!visitedDirs.add(src.documentId)) return;
-            zos.putNextEntry(new ZipEntry(
-                    entry.endsWith("/") ? entry : entry + "/"));
-            zos.closeEntry();
-            count[0]++;
-            String prefix = entry.endsWith("/") ? entry : entry + "/";
-            for (Doc kid : listChildrenOfStrict(c, treeUri, src.documentId)) {
-                zipExternalEntry(c, treeUri, kid, prefix + kid.name, zos,
-                        count, visitedDirs);
+            try {
+                zos.putNextEntry(new ZipEntry(
+                        entry.endsWith("/") ? entry : entry + "/"));
+                zos.closeEntry();
+                count[0]++;
+                String prefix = entry.endsWith("/") ? entry : entry + "/";
+                for (Doc kid : listChildrenOfStrict(c, treeUri, src.documentId)) {
+                    zipExternalEntry(c, treeUri, kid, prefix + kid.name, zos,
+                            count, visitedDirs);
+                }
+            } finally {
+                visitedDirs.remove(src.documentId);
             }
         } else {
             zos.putNextEntry(new ZipEntry(entry));
@@ -1007,7 +1084,7 @@ public class DirectoryActivity extends Activity {
             box.setColorFilter(selected ? Ui.BLUE : Ui.FAINT);
             int bp = Ui.dp(c, 5);
             box.setPadding(bp, bp, bp, bp);
-            box.setContentDescription(selected ? "已选" : "未选");
+            box.setContentDescription(I18n.t(c, selected ? "已选" : "未选"));
             box.setTag("fmCheck");
             row.addView(box, Ui.lp(Ui.dp(c, 32), Ui.dp(c, 32)));
         }
@@ -1160,13 +1237,56 @@ public class DirectoryActivity extends Activity {
                 || endsWithLowerH8(n, ".3gp");
     }
 
+    /** vc376: cache key carries size too -- a same-mtime replace
+     *  (zip extract preserves timestamps) served the old thumb. */
+    static String thumbKey(File f) {
+        return f.getAbsolutePath() + "@" + f.lastModified()
+                + "@" + f.length();
+    }
+
+    static int exifRotationDegrees(int orientation) {
+        switch (orientation) {
+            case 6: // ORIENTATION_ROTATE_90
+                return 90;
+            case 3: // ORIENTATION_ROTATE_180
+                return 180;
+            case 8: // ORIENTATION_ROTATE_270
+                return 270;
+            default:
+                return 0;
+        }
+    }
+
+    /** vc376: phone photos carry EXIF rotation; thumbs and the
+     *  preview showed them sideways. */
+    static android.graphics.Bitmap rotateExif(
+            File f, android.graphics.Bitmap bmp) {
+        if (bmp == null || f == null) return bmp;
+        String n = f.getName().toLowerCase(java.util.Locale.ROOT);
+        if (!n.endsWith(".jpg") && !n.endsWith(".jpeg")) return bmp;
+        try {
+            android.media.ExifInterface exif =
+                    new android.media.ExifInterface(
+                            f.getAbsolutePath());
+            int deg = exifRotationDegrees(exif.getAttributeInt(
+                    "Orientation", 1));
+            if (deg == 0) return bmp;
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            m.postRotate(deg);
+            return android.graphics.Bitmap.createBitmap(bmp, 0, 0,
+                    bmp.getWidth(), bmp.getHeight(), m, true);
+        } catch (Throwable ignored) {
+            return bmp;
+        }
+    }
+
     private static void loadThumb(ImageView icon, File f) {
         // Every internal row passes its File here (306
         // hot-path8); only image/video names may pay for
         // the lowercase copy the decode branch reads.
         if (!isThumbName(f.getName())) return;
         String lower = f.getName().toLowerCase(Locale.ROOT);
-        String key = f.getAbsolutePath() + "@" + f.lastModified();
+        String key = thumbKey(f);
         icon.setTag(R.id.fm_highlighted, key);
         android.graphics.Bitmap hit = THUMB_CACHE.get(key);
         if (hit != null) { applyThumb(icon, hit); return; }
@@ -1245,6 +1365,7 @@ public class DirectoryActivity extends Activity {
                         o.inSampleSize = sample;
                         bmp = android.graphics.BitmapFactory.decodeFile(
                                 f.getAbsolutePath(), o);
+                        bmp = rotateExif(f, bmp);
                     }
                 }
                 if (bmp != null && (bmp.getWidth() > 160
@@ -1319,7 +1440,7 @@ public class DirectoryActivity extends Activity {
                 box.setImageResource(selected ? R.drawable.ic_checkbox
                         : R.drawable.ic_square);
                 box.setColorFilter(selected ? Ui.BLUE : Ui.FAINT);
-                box.setContentDescription(selected ? "已选" : "未选");
+                box.setContentDescription(I18n.t(box.getContext(), selected ? "已选" : "未选"));
                 box.animate().scaleX(1.15f).scaleY(1.15f).setDuration(70)
                         .withEndAction(() -> box.animate().scaleX(1f)
                                 .scaleY(1f).setDuration(70).start()).start();
@@ -1667,7 +1788,9 @@ public class DirectoryActivity extends Activity {
         pathView.setTypeface(Typeface.MONOSPACE);
         pathView.setSingleLine(true);
         pathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        pathView.setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE);
+        @android.annotation.SuppressLint("InlinedApi")
+        int breakSimple = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE;
+        pathView.setBreakStrategy(breakSimple);
         pathView.setBackground(Ui.bg(Ui.TRACK, Ui.R_SELECT, this));
         pathView.setPadding(Ui.dp(this, 10), Ui.dp(this, 7),
                 Ui.dp(this, 10), Ui.dp(this, 7));
@@ -1675,7 +1798,7 @@ public class DirectoryActivity extends Activity {
         pathView.setGravity(android.view.Gravity.CENTER_VERTICAL);
         pathView.setClickable(true);
         Ui.addRipple(pathView, 8);
-        pathView.setContentDescription("当前路径，点击输入路径跳转");
+        pathView.setContentDescription(I18n.t(this, "当前路径，点击输入路径跳转"));
         pathView.setOnClickListener(v -> promptPathJump());
         pathView.setOnLongClickListener(v -> {
             Ui.notice(this, Ui.copyToClipboard(
@@ -1765,20 +1888,22 @@ public class DirectoryActivity extends Activity {
     }
 
     private void refresh() {
-        titleView.setText(selectMode ? "已选 " + selected.size()
-                : showBookmarks ? "书签" : "文件管理");
+        titleView.setText(I18n.t(this, selectMode ? "已选 " + selected.size()
+                : showBookmarks ? "书签" : "文件管理"));
         // displayPath() built twice per refresh (299).
         String shownPath299 = displayPath();
-        pathView.setText(showBookmarks ? "书签 · 点按打开，长按菜单"
-                : shownPath299);
-        pathView.setContentDescription("当前路径 " + shownPath299
-                + "，点击输入路径跳转");
+        pathView.setText(I18n.t(this, showBookmarks ? "书签 · 点按打开，长按菜单"
+                : shownPath299));
+        pathView.setContentDescription(I18n.t(this, "当前路径 " + shownPath299
+                + "，点击输入路径跳转"));
         upBtn.setColorFilter(Ui.TEXT);
         // First entry always starts at the top; a scroll position
         // saved by an earlier session must not reopen the list
         // parked at the bottom. Within the session, returning to
         // a directory still restores its position.
-        if (firstRefresh && !scrollToHighlight) {
+        // Highlight restore overrides this when the row is
+        // found; absent highlight (temp file) still tops.
+        if (firstRefresh) {
             desiredScroll = 0;
         } else {
             Integer savedY299 = scrollByDir.get(dirKey());
@@ -1951,9 +2076,9 @@ public class DirectoryActivity extends Activity {
         }
         if (scan.rows.isEmpty()) {
             listBox.addView(Ui.emptyState(this, R.drawable.ic_folder,
-                    q.isEmpty() ? "无法读取或文件夹是空的（无权限时系统会隐藏文件，请授权所有文件访问）"
+                    q.isEmpty() ? "文件夹是空的"
                             : "当前目录没有匹配「" + q + "」的文件",
-                    q.isEmpty() ? "点右上角菜单新建文件"
+                    q.isEmpty() ? "也可能是无权限被系统隐藏了文件，可授权所有文件访问。点右上角菜单新建文件。"
                             : "搜索只查当前目录，不含子文件夹"));
             postScrollRestore(gen, keepY);
             return;
@@ -2804,7 +2929,7 @@ public class DirectoryActivity extends Activity {
         // within 2dp of the old 12/8dp padding.
         Ui.applySidePad(footer, () -> 640, 10);
         EditText search = new EditText(this);
-        search.setHint("搜索当前目录");
+        search.setHint(I18n.t(this, "搜索当前目录"));
         search.setText(query);
         search.setTextSize(13);
         search.setTextColor(Ui.TEXT);
@@ -2978,7 +3103,7 @@ public class DirectoryActivity extends Activity {
         selectMode = !selected.isEmpty();
         refreshSelectionInPlace();
         rebuildFooter();
-        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        titleView.setText(I18n.t(this, selectMode ? "已选 " + selected.size() : "文件管理"));
         syncState();
     }
 
@@ -3025,7 +3150,7 @@ public class DirectoryActivity extends Activity {
         if (selected.isEmpty()) selectMode = false;
         renderList();
         rebuildFooter();
-        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        titleView.setText(I18n.t(this, selectMode ? "已选 " + selected.size() : "文件管理"));
         syncState();
     }
 
@@ -3040,7 +3165,7 @@ public class DirectoryActivity extends Activity {
                 updateFmRowSelection(row, selected.contains(key));
         }
         rebuildFooter();
-        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        titleView.setText(I18n.t(this, selectMode ? "已选 " + selected.size() : "文件管理"));
         syncState();
     }
 
@@ -3052,7 +3177,7 @@ public class DirectoryActivity extends Activity {
         selectMode = !selected.isEmpty();
         refreshSelectionInPlace();
         rebuildFooter();
-        titleView.setText(selectMode ? "已选 " + selected.size() : "文件管理");
+        titleView.setText(I18n.t(this, selectMode ? "已选 " + selected.size() : "文件管理"));
         syncState();
     }
 
@@ -3093,12 +3218,13 @@ public class DirectoryActivity extends Activity {
                         Ui.notice(this, "正在压缩…");
                         new Thread(() -> {
                             try {
-                                zipExternal(this, Uri.parse(tree), docs,
+                                String actual = zipExternal(this,
+                                        Uri.parse(tree), docs,
                                         parentId, zipName);
                                 runOnUiThread(() -> {
                                     clearSelection();
                                     refresh();
-                                    Ui.notice(this, "已压缩为 " + zipName);
+                                    Ui.notice(this, "已压缩为 " + actual);
                                 });
                             } catch (Exception e) {
                                 runOnUiThread(() -> Ui.notice(this,
@@ -3176,28 +3302,42 @@ public class DirectoryActivity extends Activity {
         Ui.notice(this, "正在解压…");
         File destBase = dir;
         new Thread(() -> {
-            try {
-                int total = 0;
-                File firstDest = null;
-                for (File zip : zips) {
+            // vc373: one bad zip used to abort the batch and
+            // report plain failure after earlier zips had
+            // already extracted (retry then duplicated them).
+            int total = 0;
+            int failed = 0;
+            String firstError = "";
+            File firstDest = null;
+            for (File zip : zips) {
+                try {
                     File dest = toFolder
                             ? uniqueChild(destBase, zipBaseName(zip.getName()))
                             : destBase;
                     if (firstDest == null) firstDest = dest;
                     total += unzipFile(zip, dest);
+                } catch (Exception e) {
+                    failed++;
+                    if (firstError.isEmpty()) {
+                        firstError = zip.getName() + "："
+                                + e.getMessage();
+                    }
                 }
-                final int done = total;
-                final File hl = toFolder ? firstDest : null;
-                runOnUiThread(() -> {
-                    clearSelection();
-                    if (hl != null) highlight = hl.getAbsolutePath();
-                    refresh();
-                    Ui.notice(this, "已解压 " + done + " 个文件");
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> Ui.notice(this,
-                        "解压失败：" + e.getMessage()));
             }
+            final int done = total;
+            final int bad = failed;
+            final String err = firstError;
+            final File hl = toFolder ? firstDest : null;
+            runOnUiThread(() -> {
+                clearSelection();
+                if (hl != null) highlight = hl.getAbsolutePath();
+                refresh();
+                Ui.notice(this, bad == 0
+                        ? "已解压 " + done + " 个文件"
+                        : "已解压 " + done + " 个文件，"
+                                + bad + " 个压缩包失败（"
+                                + err + "）");
+            });
         }).start();
     }
 
@@ -3217,23 +3357,34 @@ public class DirectoryActivity extends Activity {
         final String parentId = currentDocId();
         final String tree = treeUriStr;
         new Thread(() -> {
-            try {
-                int total = 0;
-                for (Doc zip : zips) {
+            int total = 0;
+            int failed = 0;
+            String firstError = "";
+            for (Doc zip : zips) {
+                try {
                     total += unzipExternal(this, Uri.parse(tree), zip,
                             parentId,
                             toFolder ? zipBaseName(zip.name) : null);
+                } catch (Exception e) {
+                    failed++;
+                    if (firstError.isEmpty()) {
+                        firstError = zip.name + "："
+                                + e.getMessage();
+                    }
                 }
-                final int done = total;
-                runOnUiThread(() -> {
-                    clearSelection();
-                    refresh();
-                    Ui.notice(this, "已解压 " + done + " 个文件");
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> Ui.notice(this,
-                        "解压失败：" + e.getMessage()));
             }
+            final int done = total;
+            final int bad = failed;
+            final String err = firstError;
+            runOnUiThread(() -> {
+                clearSelection();
+                refresh();
+                Ui.notice(this, bad == 0
+                        ? "已解压 " + done + " 个文件"
+                        : "已解压 " + done + " 个文件，"
+                                + bad + " 个压缩包失败（"
+                                + err + "）");
+            });
         }).start();
     }
 
@@ -3272,6 +3423,10 @@ public class DirectoryActivity extends Activity {
                 items.add(new Ui.MenuItem(R.drawable.ic_edit, "重命名",
                         () -> promptRenameExternal(d)));
             }
+            PyFileActions.addExternalItems(this, items, docs, () -> {
+                clearSelection();
+                refresh();
+            });
             items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制", () -> {
                 clipDocs = docs;
                 clipDocsCut = false;
@@ -3336,6 +3491,16 @@ public class DirectoryActivity extends Activity {
                     () -> copyText(f.getAbsolutePath())));
             items.add(new Ui.MenuItem(R.drawable.ic_edit, "重命名",
                     () -> promptRenameInternal(f)));
+            PyFileActions.addItems(this, items, f, () -> {
+                clearSelection();
+                refresh();
+            });
+        }
+        if (files.size() > 1) {
+            PyFileActions.addMultiItems(this, items, files, () -> {
+                clearSelection();
+                refresh();
+            });
         }
         items.add(new Ui.MenuItem(R.drawable.ic_copy, "复制", () -> {
             writeFmClipboard(this, files, false);
@@ -3652,21 +3817,29 @@ public class DirectoryActivity extends Activity {
     private void copyRecursive(File src, File target,
                                Set<String> visitedDirs) throws Exception {
         if (src.isDirectory()) {
-            if (!visitedDirs.add(src.getCanonicalPath())) {
+            // Ancestor set, not a global visited set: the same
+            // target reached again through a sibling symlink is
+            // not a cycle and used to abort the whole paste.
+            String canon = src.getCanonicalPath();
+            if (!visitedDirs.add(canon)) {
                 throw new IllegalStateException(
                         "文件夹含循环链接：" + src.getName());
             }
-            if (!target.mkdirs() && !target.isDirectory()) {
-                throw new IllegalStateException("创建文件夹失败");
-            }
-            File[] kids = src.listFiles();
-            if (kids == null) {
-                throw new IllegalStateException(
-                        "无法读取文件夹：" + src.getName());
-            }
-            for (File kid : new ArrayList<>(Arrays.asList(kids))) {
-                copyRecursive(kid, new File(target, kid.getName()),
-                        visitedDirs);
+            try {
+                if (!target.mkdirs() && !target.isDirectory()) {
+                    throw new IllegalStateException("创建文件夹失败");
+                }
+                File[] kids = src.listFiles();
+                if (kids == null) {
+                    throw new IllegalStateException(
+                            "无法读取文件夹：" + src.getName());
+                }
+                for (File kid : new ArrayList<>(Arrays.asList(kids))) {
+                    copyRecursive(kid, new File(target, kid.getName()),
+                            visitedDirs);
+                }
+            } finally {
+                visitedDirs.remove(canon);
             }
         } else {
             try (InputStream in = new FileInputStream(src);
@@ -3728,14 +3901,20 @@ public class DirectoryActivity extends Activity {
         if (created == null) throw new IllegalStateException("创建失败");
         try {
             if (src.isDir) {
+                // Ancestor set (see copyRecursive): a repeated
+                // sibling branch is not a cycle.
                 if (!visitedDirs.add(src.documentId)) {
                     throw new IllegalStateException(
                             "文件夹含循环链接：" + src.name);
                 }
-                String newId = DocumentsContract.getDocumentId(created);
-                for (Doc kid : listChildrenOfStrict(this, Uri.parse(tree),
-                        src.documentId)) {
-                    copyExternalDoc(kid, newId, tree, visitedDirs);
+                try {
+                    String newId = DocumentsContract.getDocumentId(created);
+                    for (Doc kid : listChildrenOfStrict(this, Uri.parse(tree),
+                            src.documentId)) {
+                        copyExternalDoc(kid, newId, tree, visitedDirs);
+                    }
+                } finally {
+                    visitedDirs.remove(src.documentId);
                 }
             } else {
                 try (InputStream in = getContentResolver()
