@@ -15,7 +15,7 @@ PyNova puts a full CPython on your phone: write, run and debug code, install pac
 | 系统要求 Requires | Android 7.0+（minSdk 24） |
 | 64 位版 64-bit | arm64-v8a · Python 3.12 |
 | 32 位兼容版 32-bit | armeabi-v7a · Python 3.11（老手机 / older phones） |
-| 许可证 License | MIT |
+| 许可证 License | GPL-3.0 |
 
 下载 Download: [GitHub Releases](https://github.com/yuezwp-design/PyNova/releases) · 仓库 Repository: https://github.com/yuezwp-design/PyNova
 
@@ -170,6 +170,6 @@ TASK=assembleClient32Debug ./build.sh   # 32 位兼容版 32-bit edition
 
 ## 许可证 License
 
-MIT，见 [LICENSE](LICENSE)。第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+GPL-3.0，见 [LICENSE](LICENSE)。第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-MIT — see [LICENSE](LICENSE). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+GPL-3.0 — see [LICENSE](LICENSE). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
