@@ -1,131 +1,49 @@
 # PyNova
 
-**手机上的 Python 解释器 + 编辑器** · A Python interpreter and editor for Android
+**English** · [简体中文](README.zh-CN.md)
 
-PyNova 把完整的 CPython 装进手机：写代码、运行、调试、装包、查文档、用 AI 助手改代码，都在一个 App 里完成。适合学习 Python、随手验证想法、写小脚本和移动办公。
+**A Python interpreter and editor for Android**
 
-PyNova puts a full CPython on your phone: write, run and debug code, install packages, read docs and ask an AI assistant to edit your code — all in one app. Built for learning Python, quick experiments, small scripts and coding on the go.
+PyNova puts a full CPython on your phone: write, run and debug code, install packages, read docs, ask an AI assistant to edit your code, and package your own Python project into an installable APK — all in one app.
 
 | | |
 |---|---|
-| 当前版本 Current version | **v2.0.4** |
-| 包名 Package | `com.yuez.yupy` |
-| 系统要求 Requires | Android 7.0+（minSdk 24） |
-| 64 位版 64-bit | arm64-v8a · Python 3.12 |
-| 32 位兼容版 32-bit | armeabi-v7a · Python 3.11（老手机 / older phones） |
-| 许可证 License | MIT |
+| Current version | **v3.0.0** |
+| Package | `com.yuez.yupy` |
+| Requires | Android 7.0+ (minSdk 24) |
+| 64-bit | arm64-v8a · Python 3.12 |
+| 32-bit | armeabi-v7a · Python 3.11 (older phones) |
+| License | MIT |
 
-下载 Download: [GitHub Releases](https://github.com/yuezwp-design/PyNova/releases) · 仓库 Repository: https://github.com/yuezwp-design/PyNova
+Download: [GitHub Releases](https://github.com/yuezwp-design/PyNova/releases)
 
-## 截图 Screenshots
+## Screenshots
 
 <p>
-<img src="docs/screenshots/editor-v204.svg" width="220" alt="编辑器 Editor">
-<img src="docs/screenshots/outline-v204.svg" width="220" alt="代码大纲 Outline">
-<img src="docs/screenshots/snippets-v204.svg" width="220" alt="代码库 Snippets">
+<img src="docs/screenshots/editor-menu.jpg" width="220" alt="Editor">
+<img src="docs/screenshots/snippets.jpg" width="220" alt="Snippets">
+<img src="docs/screenshots/edit-tools.jpg" width="220" alt="Edit tools">
 </p>
 <p>
-<img src="docs/screenshots/pip-v204.svg" width="220" alt="Pip 装包 Pip">
-<img src="docs/screenshots/ai-v204.svg" width="220" alt="AI 助手 AI assistant">
-<img src="docs/screenshots/files-v204.svg" width="220" alt="文件管理 Files">
-</p>
-<p>
-<img src="docs/screenshots/appearance-v204.svg" width="220" alt="外观 Appearance">
-<img src="docs/screenshots/settings-v204.svg" width="220" alt="设置 Settings">
+<img src="docs/screenshots/pip-packs.jpg" width="220" alt="Pip packs">
+<img src="docs/screenshots/ai.jpg" width="220" alt="AI assistant">
+<img src="docs/screenshots/appearance.jpg" width="220" alt="Appearance">
 </p>
 
-## 功能 Features
+## What's new in 3.0.0 (vs 2.0.4)
 
-### 编辑器 Editor
-- 多标签编辑，草稿自动保存，异常退出可恢复；双指捏合缩放字号
-- 语法高亮（关键字/字符串/数字/内置分明配色，深浅两套）、行号、缩进参考线、当前行高亮
-- 代码补全、符号快捷栏（可自定义）、查找替换、跳转到行/定义/赋值、注释与去空行
-- 实时代码检查：语法与未定义等问题当场提示，格式化一键完成
-- 代码大纲思维导图：导入/变量/类/函数/入口分类，搜索筛选，点节点跳行
-- 导入分析：自动列出代码需要的库，勾选复制 import 语句
-- Multi-tab editing with autosaved drafts and crash recovery; pinch to zoom font size
-- Syntax highlighting with distinct colors in light and dark themes, line numbers, indent guides
-- Completion, customizable symbol bar, find/replace, go to line/definition/assignment
-- Live diagnostics and one-tap formatting; outline mind-map with search and jump-to-line
-- Import analysis that lists required libraries for one-tap copying
+- **Package to APK**: six templates, visual layout editing, build an installable APK on the phone. Packaged apps carry only the standard library plus `pynova_ui`; missing imports are listed before packing.
+- **Toolbox**: breakpoint debugging, profiling, API testing, database, regex, JSON, image tools with captcha OCR, encrypted script sharing.
+- **Home-screen widget** bound to any `.py` file; **AI fix-on-error** with diff review and automatic backup.
+- **Redacted log copy**: one-tap copy of run/Pip errors with keys, tokens, passwords, cookies and local paths hidden.
+- **Pip failure classification**: network, 404, rate-limit, SSL, storage and corrupt-download errors are distinguished from "no pure-Python wheel".
+- **English / Traditional Chinese** completed (6,888 English entries).
+- File-manager `.py` menu, new `pynova_browser` APIs, alternative-library docs on the Pip page.
 
-### 运行与终端 Run & terminal
-- 独立进程运行用户代码，停止即杀进程；`input()` 交互控制台、REPL 解释器、sh 终端分离
-- 控制台支持 ANSI 颜色、OSC 8 超链接点击、OSC 52 剪贴板、进度条刷新、长按选字复制
-- 运行配置、调试运行、布局预览（HTML / matplotlib 图 / `pynova_gui` 原生画布控件）
-- 常用兼容垫片：`plt.show()` 自动出图、turtle 渲染成图、multiprocessing 线程垫片
-- User code runs in its own process; stop kills it. Interactive `input()` console, REPL and sh terminal
-- ANSI colors, OSC 8 links, OSC 52 clipboard, progress-bar refresh, long-press copy
-- Run configurations, debug runs and layout preview (HTML / matplotlib / `pynova_gui` canvas)
-- Compatibility shims: `plt.show()` renders figures, turtle renders to image, multiprocessing via threads
+## Features
 
-### 文件管理 Files
-- 抽屉式文件管理：书签、路径面包屑、多选、复制/剪切/压缩/解压、新建文件与文件夹
-- 图片缩略图、视频首帧预览（异步缓存，不卡滚动）；压缩包经典图标
-- Drawer file manager: bookmarks, breadcrumbs, multi-select, copy/cut/zip/unzip, new file/folder
-- Image thumbnails and video first-frame previews with async caching; classic archive icons
-
-### 代码库 Snippets
-- 311 条内置片段与模板，按实用度排行，分类标签、收藏、最近使用
-- 全局/标题/内容/项标四种搜索范围，记住上次分类与滚动位置；可新增、编辑、批量导入、导出分享
-- 311 built-in snippets and templates ranked by usefulness, with categories, favorites and recents
-- Four search scopes, remembered position, plus add/edit/batch-import/export of your own snippets
-
-### Pip 装包 Packages
-- 纯 Python wheel 运行时安装到私有目录，清华源默认可切换；搜索、快速安装、清单复制与批量安装
-- 预置 requests、numpy、pillow、matplotlib、flask 等常用库（含依赖共 36 个）
-- 327 个可选库包（scipy、scikit-learn、opencv、pandas、lxml、cryptography 等，含中文名、搜索与分类）从 GitHub Releases 按需下载，arm64 版可用
-- Runtime install of pure-Python wheels into a private directory, switchable mirrors, batch install
-- Common libraries preinstalled (36 with dependencies); 327 optional packs downloadable on demand with search and categories (arm64)
-
-### AI 助手 AI assistant
-- OpenAI 兼容接口，供应商/模型/Key 只存本机（加密保存）；也支持 Anthropic 与 Responses 接口
-- 真流式输出、思考过程折叠、工具调用就地展示；默认开启推理
-- AI 能读改当前文件、跑代码、查文档、联网搜索；附件只进当前对话，不会自动转成项目文件
-- 用量按供应商返回的 usage 显示，不编造数字
-- OpenAI-compatible providers with local-only encrypted config; Anthropic and Responses also supported
-- True streaming, collapsible reasoning, inline tool calls; reasoning on by default
-- Reads/edits your files, runs code, searches docs and the web; attachments stay in the chat
-- Token usage shown only from the provider's own usage data
-
-### 外观与个性化 Appearance
-- 浅色/深色/跟随系统，9 套主题风格、自定义主题设计器、图标/卡片/窗口风格预设
-- 界面与代码字体可换（内置思源字体，可导入）；风格包导出、备份、分享、导入
-- 23 种界面语言（含繁體中文）；横屏与平板全面适配，编辑器占比优先、双列布局
-- Light/dark/system themes, 9 style presets, custom theme designer, icon/card/window styles
-- Switchable UI and code fonts (bundled Source fonts, importable); style-pack export/import
-- 23 UI languages including Traditional Chinese; full landscape and tablet layouts
-
-### 其他 More
-- 示例与学习内容开箱即跑；启动时后台检查新版本（有新版才提示，可关闭当天不再提醒）
-- 无广告，配置与代码只存本机
-- Runnable examples and learning content; background update check that only prompts when a new version exists
-- No ads; your code and config stay on your device
-
-## 已知限制 Known limitations
-
-- Tkinter / pygame / Kivy 真窗口在 Android 上没有可用轮子，PyNova 用原生画布 `pynova_gui` 与 HTML 布局预览替代，不假装支持。
-- tensorflow / pytorch 真训练、真 Tkinter 窗口暂不支持；ddddocr 为内置兼容桥接（old/beta 模型），tkinter 为兼容层子集。原生库包仅 arm64 版可用，32 位版请用纯 Python 包。
-- 32 位兼容版为 Python 3.11，没有 3.12 的 `type` 语句等新语法。
-- No Tkinter/pygame/Kivy windows on Android (no wheels); `pynova_gui` canvas and HTML preview are the alternative.
-- No TensorFlow/PyTorch training or real Tkinter windows; ddddocr ships as a built-in bridge and tkinter as a compatibility subset. Native packs are arm64-only.
-- The 32-bit edition runs Python 3.11, without 3.12-only syntax such as `type` statements.
-
-## 从源码构建 Build from source
-
-需要 JDK 17、Android SDK、Gradle 8.13、Python 3.12（构建 32 位版还需 Python 3.11）。在 `local.properties` 写好 `sdk.dir` 后：
-
-Requires JDK 17, Android SDK, Gradle 8.13 and Python 3.12 (plus 3.11 for the 32-bit flavor). Set `sdk.dir` in `local.properties`, then:
-
-```bash
-./build.sh                              # arm64 客户端 arm64 client
-TASK=assembleClient32Debug ./build.sh   # 32 位兼容版 32-bit edition
-```
-
-技术栈 Stack: Java 原生壳 + Chaquopy 17.2.0 内嵌 CPython，AGP 8.13 / Gradle 8.13，compileSdk 36 / minSdk 24 / targetSdk 34。
-
-## 许可证 License
-
-MIT，见 [LICENSE](LICENSE)。第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-
-MIT — see [LICENSE](LICENSE). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Multi-tab editor with autosaved drafts, syntax highlighting, completion, live diagnostics, formatting, outline and import analysis; 300 snippets.
+- User code runs in its own process — stop kills it; interactive `input()` console, REPL and sh terminal.
+- Pip: preinstalled libraries plus 328 optional native packs; pure-Python wheels install from the selected source.
+- Built-in browser automation (`pynova_browser`, system WebView), examples and lessons, AI assistant, themes and fonts.
+- No ads; code and configuration stay on device. Same signing key as before — install over the old version, no uninstall needed.
