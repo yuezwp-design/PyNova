@@ -202,7 +202,7 @@ public class OutlineActivity extends Activity {
                 for (Node n : c.children)
                     if (!n.children.isEmpty() && !n.collapsed) anyOpen = true;
             for (Node c : categories) setCollapsed(c, anyOpen);
-            toggle.setText(anyOpen ? "展开" : "折叠");
+            toggle.setText(I18n.t(this, anyOpen ? "展开" : "折叠"));
             map.relayout(true);
             map.fit(true);
         });
@@ -285,12 +285,12 @@ public class OutlineActivity extends Activity {
         }
         chipScroll.addView(chipRow);
         EditText search = new EditText(this);
-        search.setHint("搜索节点（名称 / 说明）");
+        search.setHint(I18n.t(this, "搜索节点（名称 / 说明）"));
         search.setSingleLine(true);
         // Landscape16: raw EditText had no 44dp touch floor
         // (Ui.input sets one) and no a11y label.
         search.setMinimumHeight(Ui.dp(this, 44));
-        search.setContentDescription("搜索节点");
+        search.setContentDescription(I18n.t(this, "搜索节点"));
         search.setTextSize(14);
         search.setTextColor(Ui.TEXT);
         search.setHintTextColor(Ui.FAINT);
@@ -516,8 +516,8 @@ public class OutlineActivity extends Activity {
             }
             snippet = sb.toString();
         }
-        previewText.setText(node.label + " · 第 " + node.line + " 行"
-                + (snippet.isEmpty() ? "" : "\n" + snippet));
+        previewText.setText(I18n.t(this, node.label + " · 第 " + node.line + " 行"
+                + (snippet.isEmpty() ? "" : "\n" + snippet)));
         previewBar.setVisibility(View.VISIBLE);
         if (previewDivider14 != null)
             previewDivider14.setVisibility(View.VISIBLE);
@@ -589,9 +589,9 @@ public class OutlineActivity extends Activity {
     // ---------- parsing ----------
 
     private static final Pattern CLS = Pattern.compile(
-            "^(\\s*)class\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?:\\((.*)\\))?\\s*:");
+            "^(\\s*)class\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?:\\((.*?)\\))?\\s*:");
     private static final Pattern FN = Pattern.compile(
-            "^(\\s*)(async\\s+)?def\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*\\((.*)\\)\\s*(?:->\\s*([^:]+))?:");
+            "^(\\s*)(async\\s+)?def\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*\\((.*?)\\)\\s*(?:->\\s*([^:]+))?:");
     private static final Pattern IMP = Pattern.compile(
             "^\\s*(?:from\\s+([\\w.]+)\\s+import\\s+(.+)|import\\s+(.+))$");
     private static final Pattern ASSIGN = Pattern.compile(
@@ -663,8 +663,11 @@ public class OutlineActivity extends Activity {
             StringBuilder sb = new StringBuilder(masked[i]);
             int start = i;
             int depth = bracketDepth(masked[i]);
+            // vc374: a 16-parameter signature spans >12
+            // physical lines and vanished from the outline;
+            // join up to 64 while brackets stay open.
             while ((depth > 0 || trailingBackslash302(sb) >= 0)
-                    && i + 1 < masked.length && i - start < 12) {
+                    && i + 1 < masked.length && i - start < 64) {
                 i++;
                 String t = masked[i].trim();
                 int slash302 = trailingBackslash302(sb);
@@ -689,6 +692,7 @@ public class OutlineActivity extends Activity {
     }
 
     private Node buildTree(String name, String code) {
+        counts = 0; // vc376: cap/stats must not carry over builds
         Node rootNode = new Node(name, "root", 0, -1);
         Node imports = new Node("导入", "category", 0, -1);
         Node vars = new Node("变量", "category", 0, -1);
@@ -719,7 +723,13 @@ public class OutlineActivity extends Activity {
         List<Node> stack = new ArrayList<>();
         List<String> pendingDecos = new ArrayList<>();
         int decoIndent = -1;
+        // vc376: depth was capped (vc375) but total nodes were
+        // not -- a generated 20k-def file built 20002 nodes and
+        // every layout/draw/filter walk paid for all of them.
+        final int nodeCap376 = 5000;
+        boolean truncated376 = false;
         for (Logical ll : lines) {
+            if (counts >= nodeCap376) { truncated376 = true; break; }
             String line = ll.masked;
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
@@ -727,7 +737,9 @@ public class OutlineActivity extends Activity {
             // Decorators attach to the next class/def at same indent.
             if (trimmed.startsWith("@")) {
                 if (decoIndent != indent) { pendingDecos.clear(); decoIndent = indent; }
-                pendingDecos.add(shorten(trimmed, 34));
+                // vc375: cap decorator spam (join cost + label).
+                if (pendingDecos.size() < 8)
+                    pendingDecos.add(shorten(trimmed, 34));
                 continue;
             }
             Matcher cm = cm306.reset(line);
@@ -765,7 +777,13 @@ public class OutlineActivity extends Activity {
                 if (!stack.isEmpty()) stack.get(stack.size() - 1).children.add(node);
                 else if (isClass) classes.children.add(node);
                 else funcs.children.add(node);
-                stack.add(node);
+                // vc375: generated code nested 600 deep made a
+                // 601-deep tree; every layout/draw/filter walk
+                // recurses, so Android's small stack overflowed.
+                // Past 48 levels nodes attach flat to the
+                // deepest kept parent (still listed, still
+                // tappable) instead of nesting further.
+                if (stack.size() < 48) stack.add(node);
                 counts++;
                 continue;
             }
@@ -865,9 +883,15 @@ public class OutlineActivity extends Activity {
         }
         // TODO/FIXME from raw comments (masked text has none).
         Matcher tm306 = TODO.matcher("");
+        if (counts >= nodeCap376) truncated376 = true;
+        // vc374: the first '#' may sit inside a string
+        // (s = '# TODO fake'); scan quotes for the real
+        // comment start.
+        char[] triple374 = {0};
         for (int i = 0; i < rawLines.length; i++) {
+            if (counts >= nodeCap376) { truncated376 = true; break; }
             String raw = rawLines[i];
-            int hash = raw.indexOf('#');
+            int hash = commentHash374(raw, triple374);
             if (hash < 0) continue;
             // Keyword gate (306): most comment lines hold
             // none of the four markers, yet each paid a
@@ -928,11 +952,18 @@ public class OutlineActivity extends Activity {
             }
         }
         for (java.util.Map.Entry<String, int[]> e : callStats.entrySet()) {
+            if (counts >= nodeCap376) { truncated376 = true; break; }
             Node n = new Node(e.getKey() + "()", "call", e.getValue()[1], 0);
             n.sub = "被调用 " + e.getValue()[0] + " 次 · 首次第 "
                     + e.getValue()[1] + " 行";
             calls.children.add(n);
             counts++;
+        }
+        if (truncated376) {
+            Node note = new Node("大纲已截断（节点超过 "
+                    + nodeCap376 + " 个，后面的定义未列出）",
+                    "todo", 0, 0);
+            todos.children.add(note);
         }
         for (Node c : new Node[]{imports, vars, classes, funcs, entry, calls, todos}) {
             if (!c.children.isEmpty()) {
@@ -952,6 +983,44 @@ public class OutlineActivity extends Activity {
             out.add(paren > 0 ? label.substring(0, paren) : label);
         }
         for (Node c : n.children) collectDefined(c, out);
+    }
+
+    /** Index of the comment '#' on one raw line, skipping
+     *  quoted strings; triple374 carries an open triple-quote
+     *  char across lines (0 = none). vc374. */
+    private static int commentHash374(String raw, char[] triple374) {
+        int i = 0;
+        int n = raw.length();
+        while (i < n) {
+            if (triple374[0] != 0) {
+                String close = "" + triple374[0] + triple374[0]
+                        + triple374[0];
+                int at = raw.indexOf(close, i);
+                if (at < 0) return -1;
+                triple374[0] = 0;
+                i = at + 3;
+                continue;
+            }
+            char c = raw.charAt(i);
+            if (c == '#') return i;
+            if (c == '\'' || c == '"') {
+                if (i + 2 < n && raw.charAt(i + 1) == c
+                        && raw.charAt(i + 2) == c) {
+                    triple374[0] = c;
+                    i += 3;
+                    continue;
+                }
+                i++;
+                while (i < n && raw.charAt(i) != c) {
+                    if (raw.charAt(i) == '\\') i++;
+                    i++;
+                }
+                i++;
+                continue;
+            }
+            i++;
+        }
+        return -1;
     }
 
     private static boolean isKeyword(String w) {
@@ -985,7 +1054,12 @@ public class OutlineActivity extends Activity {
         }
         String t = clean302 ? s
                 : WS_P.matcher(s).replaceAll(" ").trim();
-        return t.length() <= max ? t : t.substring(0, max) + "…";
+        if (t.length() <= max) return t;
+        // vc374: never split a surrogate pair at the cut.
+        int cut374 = max;
+        if (cut374 > 0 && Character.isHighSurrogate(
+                t.charAt(cut374 - 1))) cut374--;
+        return t.substring(0, cut374) + "…";
     }
 
     private static int indentOf(String line) {
@@ -1117,7 +1191,7 @@ public class OutlineActivity extends Activity {
             plusW = textPaint.measureText("+");
             minusW = textPaint.measureText("−");
             setBackgroundColor(Ui.BG);
-            setContentDescription("代码大纲思维导图，拖动平移，双指缩放，点节点跳转");
+            setContentDescription(I18n.t(getContext(), "代码大纲思维导图，拖动平移，双指缩放，点节点跳转"));
             stroke.setStyle(Paint.Style.STROKE);
             curve.setStyle(Paint.Style.STROKE);
             curve.setStrokeCap(Paint.Cap.ROUND);

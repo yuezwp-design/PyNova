@@ -427,7 +427,7 @@ public class ImportAnalysisActivity extends Activity {
         // Only page without the nav-bar inset: last rows sat
         // under the system bar in landscape (286 audit).
         Ui.safeBottom(root);
-        summary.setText("正在分析…");
+        summary.setText(I18n.t(this, "正在分析…"));
         // File read + full analysis + sibling scan off the UI
         // thread: a large file/project froze the page on open.
         new Thread(() -> {
@@ -513,7 +513,7 @@ public class ImportAnalysisActivity extends Activity {
         final TextView box = new TextView(this);
         box.setGravity(Gravity.CENTER);
         box.setTextSize(15);
-        box.setContentDescription("选择 " + it.statement);
+        box.setContentDescription(I18n.t(this, "选择 " + it.statement));
         LinearLayout.LayoutParams bp = Ui.lp(Ui.dp(this, 28), Ui.dp(this, 28));
         bp.setMarginStart(Ui.dp(this, 12));
         row.addView(box, bp);
@@ -527,15 +527,15 @@ public class ImportAnalysisActivity extends Activity {
         // checked state was unreadable without sight;
         // the row description carries it and updates on
         // toggle (and on 反选 via refreshBoxes below).
-        row.setContentDescription(it.statement + "，" + sub
-                + (it.checked ? "，已选" : "，未选"));
+        row.setContentDescription(I18n.t(this, it.statement + "，" + sub
+                + (it.checked ? "，已选" : "，未选")));
         box.setTag(new String[]{it.statement, sub});
         row.setOnClickListener(v -> {
             it.checked = !it.checked;
             styleBox(box, it.checked);
-            v.setContentDescription(it.statement + "，"
+            v.setContentDescription(I18n.t(this, it.statement + "，"
                     + sub
-                    + (it.checked ? "，已选" : "，未选"));
+                    + (it.checked ? "，已选" : "，未选")));
             refreshSummary();
         });
         LinearLayout wrap = Ui.col(this);
@@ -561,10 +561,10 @@ public class ImportAnalysisActivity extends Activity {
             if (tagL22 instanceof String[]
                     && parentL22 != null) {
                 String[] partsL22 = (String[]) tagL22;
-                parentL22.setContentDescription(partsL22[0]
+                parentL22.setContentDescription(I18n.t(this, partsL22[0]
                         + "，" + partsL22[1]
                         + (items.get(i).checked
-                                ? "，已选" : "，未选"));
+                                ? "，已选" : "，未选")));
             }
         }
     }

@@ -74,6 +74,25 @@ public class LearnActivity extends Activity {
                 for (String[] sec : LearnData.EXTRA_SECTIONS[c]) {
                     fields.add(lower(sec[0]));
                 }
+                // vc375: search only covered titles/headings --
+                // a word taught in the body (爬虫, 闭包...) found
+                // nothing. Index body + example code + exercises
+                // once here; the per-keystroke scan stays a
+                // contains() over pre-lowered fields.
+                for (String[] sec : ch.sections) {
+                    if (sec.length > 1) fields.add(lower(sec[1]));
+                    if (sec.length > 2) fields.add(lower(sec[2]));
+                }
+                for (String[] sec : LearnData.EXTRA_SECTIONS[c]) {
+                    if (sec.length > 1) fields.add(lower(sec[1]));
+                    if (sec.length > 2) fields.add(lower(sec[2]));
+                }
+                for (String[] ex : ch.examples) {
+                    fields.add(lower(ex[0]));
+                    if (ex.length > 1) fields.add(lower(ex[1]));
+                }
+                fields.add(lower(ch.exercises));
+                fields.add(lower(ch.more));
                 searchIndex[c] = fields.toArray(new String[0]);
             }
         }
@@ -247,6 +266,12 @@ public class LearnActivity extends Activity {
         return flags;
     }
 
+    private static int countDone374(boolean[] flags) {
+        int n = 0;
+        for (boolean f : flags) if (f) n++;
+        return n;
+    }
+
     private static String lower(String s) {
         return s == null ? "" : s.toLowerCase(Locale.ROOT);
     }
@@ -273,7 +298,9 @@ public class LearnActivity extends Activity {
         // One SP copy for the whole rebuild (295): the
         // count and firstUndone() each copied the set.
         Set<String> doneOnce = doneSet();
-        int done = doneOnce.size();
+        // vc374: stale/non-numeric entries inflated the count
+        // past the chapter total (已学 99/13, 未学 -86).
+        final int done = countDone374(doneFlags(doneOnce));
         int total = LearnData.CHAPTERS.length;
 
         LinearLayout bar = Ui.topBar(this, "学习",
@@ -385,7 +412,7 @@ public class LearnActivity extends Activity {
         root.addView(Ui.divider(this));
 
         chapterListHost = Ui.col(this);
-        lastLearnColumns293 = Ui.columnCount(this);
+        lastLearnColumns293 = listColumns360();
         learnListScrollL22 = scrollWith(chapterListHost);
         root.addView(learnListScrollL22,
                 Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
@@ -407,7 +434,7 @@ public class LearnActivity extends Activity {
         // Only on a real tier flip: keyboard config events
         // rebuilt the list and lost scroll, and crossing
         // 1080dp kept two stretched columns (vc293).
-        int colsLearn293 = Ui.columnCount(this);
+        int colsLearn293 = listColumns360();
         if (colsLearn293 != lastLearnColumns293) {
             lastLearnColumns293 = colsLearn293;
             if (chapterListHost != null && current < 0) {
@@ -424,6 +451,16 @@ public class LearnActivity extends Activity {
         }
     }
 
+    /** Phone-landscape (600-719dp) chapter rows stretched
+     *  one per line across the full width (vc359 landscape
+     *  audit); pair them from 600dp, wider tiers keep the
+     *  established 2/3 columns. Reading pages stay capped
+     *  single-column in scrollWith(). */
+    private int listColumns360() {
+        int w = getResources().getConfiguration().screenWidthDp;
+        return w >= 1080 ? 3 : w >= 600 ? 2 : 1;
+    }
+
     private void refreshChapterList() {
         refreshChapterList(true);
     }
@@ -434,7 +471,7 @@ public class LearnActivity extends Activity {
         list.removeAllViews();
         Set<String> doneSet = doneSet();
         boolean[] doneFlags = doneFlags(doneSet);
-        int done = doneSet.size();
+        int done = countDone374(doneFlags);
         int total = LearnData.CHAPTERS.length;
         int next = firstUndone(doneFlags);
 
@@ -492,7 +529,7 @@ public class LearnActivity extends Activity {
             shown++;
             rows.add(chapterRow(i, doneFlags[i]));
         }
-        Ui.addRows(list, rows, Ui.columnCount(this));
+        Ui.addRows(list, rows, listColumns360());
         if (shown == 0) {
             list.addView(Ui.emptyState(this, R.drawable.ic_book,
                     query.trim().isEmpty() ? "没有这个标签的章节" : "没有搜到相关章节",
@@ -520,7 +557,7 @@ public class LearnActivity extends Activity {
         // Landscape18: title/sub ellipsise in a narrow
         // two-column cell; the row description carries
         // the full text for accessibility.
-        row.setContentDescription(ch.title + "，" + ch.sub);
+        row.setContentDescription(I18n.t(this, ch.title) + I18n.sep(this) + I18n.t(this, ch.sub));
         row.setOnClickListener(v -> showChapter(idx));
 
         TextView num = Ui.text(this, done ? "✓" : String.valueOf(idx + 1), 14,
@@ -714,7 +751,7 @@ public class LearnActivity extends Activity {
             boolean now = !isDone(idx);
             setDone(idx, now);
             doneBtn.setColorFilter(now ? Ui.GREEN : Ui.FAINT);
-            doneBtn.setContentDescription(now ? "取消已学" : "标记为已学");
+            doneBtn.setContentDescription(I18n.t(this, now ? "取消已学" : "标记为已学"));
             Ui.notice(this, now ? "已标记为已学" : "已取消已学");
         });
         bar.addView(doneBtn);
@@ -855,7 +892,7 @@ public class LearnActivity extends Activity {
         answerBtn.setOnClickListener(v -> {
             answersShown = !answersShown;
             answerBlock.setVisibility(answersShown ? View.VISIBLE : View.GONE);
-            answerBtn.setText(answersShown ? "收起参考答案" : "查看参考答案");
+            answerBtn.setText(I18n.t(this, answersShown ? "收起参考答案" : "查看参考答案"));
         });
 
         TextView moreTitle = Ui.sectionTitle(this, "更多");

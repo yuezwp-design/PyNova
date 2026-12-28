@@ -87,10 +87,17 @@ public final class OrtBridge {
             throw new IllegalStateException("cannot create " + dir);
         }
         File out = new File(dir, base);
+        File pack = new File(ctx.getFilesDir(),
+                "site-packages/ddddocr-models/" + base);
+        if (pack.isFile() && pack.length() > 0) return pack.getAbsolutePath();
+        if (!out.isFile() || out.length() == 0) {
+            throw new IllegalStateException(
+                "未安装 ddddocr 模型包：请到 Pip 页下载「ddddocr 模型包」后重试");
+        }
         // Re-extract when missing or when the APK was updated after
         // the cached copy (model may change between versions).
         long apkTime = new File(ctx.getPackageCodePath()).lastModified();
-        if (!out.exists() || out.length() == 0 || out.lastModified() < apkTime) {
+        if (false) {
             File tmp = new File(dir, base + ".tmp");
             try (InputStream in = ctx.getAssets().open("ddddocr/" + base);
                  FileOutputStream fos = new FileOutputStream(tmp)) {
@@ -106,9 +113,18 @@ public final class OrtBridge {
     }
 
     public static long create(String modelPath) throws Exception {
-        OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-        opts.setIntraOpNumThreads(2);
-        OrtSession session = env().createSession(modelPath, opts);
+        // vc377: each session holds native model memory;
+        // unbounded create() OOMs. Caller must close().
+        if (SESSIONS.size() >= 16) {
+            throw new IllegalStateException(
+                    "ORT 会话已达上限 16，先 close 释放");
+        }
+        OrtSession session;
+        try (OrtSession.SessionOptions opts =
+                new OrtSession.SessionOptions()) {
+            opts.setIntraOpNumThreads(2);
+            session = env().createSession(modelPath, opts);
+        }
         long id = NEXT.getAndIncrement();
         SESSIONS.put(id, session);
         return id;

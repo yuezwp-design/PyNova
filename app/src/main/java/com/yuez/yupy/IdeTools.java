@@ -244,6 +244,14 @@ public final class IdeTools {
     public static void searchReplace(Context ctx, File root, String pattern,
                                      String replacement, boolean regex,
                                      boolean apply, Callback cb) {
+        // vc364: refuse catastrophic-backtracking shapes up
+        // front instead of burning the 120s runner timeout.
+        if (regex && pattern != null && RegexGuard.risky(pattern)) {
+            deliver(cb, errorJson("risky_regex",
+                    "正则有灾难性回溯风险（量词套量词/分支或"
+                            + "相邻重叠量词），已拒绝执行，请简化"));
+            return;
+        }
         JSONObject args = new JSONObject();
         put(args, "root", root == null ? "" : root.getAbsolutePath());
         put(args, "pattern", pattern == null ? "" : pattern);
@@ -276,6 +284,28 @@ public final class IdeTools {
      * extras and environment markers are all honoured there.
      * Result: {ok, installed[], failed[{line,error}], notes[]}.
      */
+    /** Expand -r nested requirements (depth/cycle capped). vc376. */
+    private static void collectReqLines(File req,
+            java.util.List<String> out, int depth,
+            java.util.Set<String> seen, JSONArray notes)
+            throws Exception {
+        if (depth > 8 || !seen.add(req.getCanonicalPath())) return;
+        for (String t : PipCore.requirementLines(Io.read(req, 1024L * 1024)) /*vc380*/) {
+            if (t.startsWith("-r ")
+                    || t.startsWith("--requirement ")) {
+                String rel = t.substring(t.indexOf(' ') + 1).trim();
+                File nested = new File(req.getParentFile(), rel);
+                if (!nested.isFile()) {
+                    notes.put("找不到嵌套的 " + rel + "，已跳过");
+                    continue;
+                }
+                collectReqLines(nested, out, depth + 1, seen, notes);
+            } else {
+                out.add(t);
+            }
+        }
+    }
+
     public static void requirementsInstall(Context ctx, File projectDir,
                                            Callback cb) {
         final Context app = ctx.getApplicationContext();
@@ -292,11 +322,13 @@ public final class IdeTools {
                     return;
                 }
                 PipCore pip = new PipCore(app);
-                for (String raw : Io.read(req).split("\n")) {
-                    String line = raw.trim();
-                    if (line.isEmpty() || line.startsWith("#")) continue;
-                    int hash = line.indexOf(" #");
-                    if (hash > 0) line = line.substring(0, hash).trim();
+                // vc376: shared parser + nested -r expansion
+                // (continuations/--hash/tab comments and nested
+                // files were silently skipped on this path).
+                java.util.List<String> reqLines = new java.util.ArrayList<>();
+                collectReqLines(req, reqLines, 0,
+                        new java.util.HashSet<>(), notes);
+                for (String line : reqLines) {
                     if (line.startsWith("-")) {
                         notes.put("跳过不支持的行：" + line);
                         continue;
@@ -850,6 +882,12 @@ public final class IdeTools {
                 showError(a, "查看差异失败", o);
                 return;
             }
+            if (o.optBoolean("no_repo")) {
+                Ui.showInfoDialog(a, "Git 差异",
+                        "还没有 Git 仓库。查看差异不会自动建仓；"
+                                + "点「提交全部改动」时才会初始化。");
+                return;
+            }
             String diff = o.optString("diff");
             StringBuilder sb = new StringBuilder();
             if (diff.isEmpty()) {
@@ -874,6 +912,12 @@ public final class IdeTools {
             JSONObject o = parse(json);
             if (!o.optBoolean("ok")) {
                 showError(a, "读取历史失败", o);
+                return;
+            }
+            if (o.optBoolean("no_repo")) {
+                Ui.showInfoDialog(a, "提交历史",
+                        "还没有 Git 仓库。查看历史不会自动建仓；"
+                                + "点「提交全部改动」时才会初始化。");
                 return;
             }
             JSONArray arr = o.optJSONArray("commits");
@@ -1044,6 +1088,12 @@ public final class IdeTools {
                                 .append(" 处，")
                                 .append(o.optInt("totalFiles"))
                                 .append(" 个文件：\n");
+                        if (o.optInt("skipped") > 0) {
+                            sb.append("（另有 ")
+                                    .append(o.optInt("skipped"))
+                                    .append(" 个文件被跳过：链接/二进制/"
+                                            + "非 UTF-8/过大）\n");
+                        }
                         JSONArray files = o.optJSONArray("files");
                         if (files != null) {
                             // Cap the build at the truncate()
@@ -1193,14 +1243,14 @@ public final class IdeTools {
             TextView t = Ui.text(a, rows.get(i)[0], 15, Ui.TEXT, false);
             t.setSingleLine(true);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            t.setContentDescription(rows.get(i)[0]);
+            t.setContentDescription(I18n.t(a, rows.get(i)[0]));
             rowCol.addView(t);
             if (rows.get(i).length > 1 && !rows.get(i)[1].isEmpty()) {
                 TextView s = Ui.text(a, rows.get(i)[1], 12, Ui.MUTED,
                         false);
                 s.setSingleLine(true);
                 s.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                s.setContentDescription(rows.get(i)[1]);
+                s.setContentDescription(I18n.t(a, rows.get(i)[1]));
                 rowCol.addView(s);
             }
             rowCol.setOnClickListener(v -> {

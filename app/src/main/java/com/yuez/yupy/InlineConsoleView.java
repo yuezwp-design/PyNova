@@ -9,6 +9,7 @@ import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.text.style.UnderlineSpan;
+import android.text.style.StrikethroughSpan;
 import android.text.style.URLSpan;
 import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
@@ -82,6 +83,11 @@ public class InlineConsoleView extends EditText {
     private boolean ansiBold;
     private boolean ansiDim;
     private boolean ansiUnderline;
+    // vc375: italic / strikethrough / reverse SGR state.
+    private boolean ansiItalic375;
+    private boolean ansiStrike375;
+    private boolean ansiReverse375;
+    private int savedCursor375 = -1;
     private boolean lightTheme;
 
     public InlineConsoleView(Context c) {
@@ -92,7 +98,7 @@ public class InlineConsoleView extends EditText {
         handleTolPx = Ui.dp(c, 40);
         dragLiftPx = Ui.dp(c, 18);
         tapSlopPx = Ui.dp(c, 12);
-        setGravity(android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
         setLayoutDirection(android.view.View.LAYOUT_DIRECTION_LTR);
         setTextDirection(android.view.View.TEXT_DIRECTION_LTR);
         setTypeface(Typeface.MONOSPACE);
@@ -157,7 +163,7 @@ public class InlineConsoleView extends EditText {
         lightTheme = luminance(bg) > 0.5;
         setBackgroundColor(bg);
         setTextColor(fg);
-        setHighlightColor(lightTheme ? 0x4DA18B4E : 0x59C9B37E);
+        setHighlightColor(lightTheme ? 0x8CA18B4E : 0x8CC9B37E);
         setHintTextColor(fg);
         inputColor = fg; // 输入回显用默认前景色
         setTextSize(fontSizeSp);
@@ -275,7 +281,19 @@ public class InlineConsoleView extends EditText {
         boolean cursorInInput = getSelectionStart() >= inputStart && !selectMode;
         internal = true;
         applyTerminalStream(s);
-        if (ansiPending.length() > 4096) ansiPending = "";
+        // vc375: 4096 cap dropped a split OSC52 clipboard
+        // (up to 140k base64) / DCS payload mid-sequence and
+        // printed the rest as garbage. Allow string sequences
+        // up to 256k; plain CSI stays tightly capped.
+        if (ansiPending.length() > 262144
+                || (ansiPending.length() > 4096
+                        && !ansiPending.startsWith("\u001B]")
+                        && !ansiPending.startsWith("\u001BP")
+                        && !ansiPending.startsWith("\u001B_")
+                        && !ansiPending.startsWith("\u001BX")
+                        && !ansiPending.startsWith("\u001B^"))) {
+            ansiPending = "";
+        }
         trimHistory();
         internal = false;
         if (cursorInInput) setSelection(getText().length());
@@ -330,7 +348,48 @@ public class InlineConsoleView extends EditText {
                     handleOsc(s.substring(i + 2, cut));
                     i = cut;
                     continue;
+                } else if (next == 'P' || next == '_'
+                        || next == 'X' || next == '^') {
+                    // vc375: DCS/APC/PM/SOS string sequences
+                    // (sixel, kitty graphics, tmux passthrough)
+                    // printed their payload as text garbage.
+                    // Swallow through ST (ESC \\) or BEL.
+                    int end2 = s.indexOf("\u001B\\", i + 2);
+                    int endB = s.indexOf(0x07, i + 2);
+                    int cut = end2 >= 0 && (endB < 0 || end2 < endB)
+                            ? end2 + 2
+                            : endB >= 0 ? endB + 1 : -1;
+                    if (cut < 0) { ansiPending = s.substring(i); return; }
+                    i = cut;
+                    continue;
+                } else if (next >= 0x20 && next <= 0x2F) {
+                    // vc375: intermediate sequences like ESC ( B
+                    // (charset, ncurses) left the final byte
+                    // printed. Consume intermediates + final.
+                    int j = i + 1;
+                    while (j < s.length() && s.charAt(j) >= 0x20
+                            && s.charAt(j) <= 0x2F) j++;
+                    if (j >= s.length()) {
+                        ansiPending = s.substring(i);
+                        return;
+                    }
+                    i = j + 1;
+                    continue;
                 } else {
+                    // vc375: single-char ESC functions.
+                    if (next == 'M') moveLines(-1);
+                    else if (next == 'D') moveLines(1);
+                    else if (next == 'E') {
+                        moveLines(1);
+                        carriageReturn();
+                    } else if (next == '7') {
+                        savedCursor375 = outputCursor;
+                    } else if (next == '8') {
+                        outputCursor = savedCursor375;
+                    } else if (next == 'c') {
+                        resetAnsi();
+                        osc8Url = null;
+                    }
                     i += 2;
                     continue;
                 }
@@ -394,7 +453,8 @@ public class InlineConsoleView extends EditText {
         // Editable.insert takes the CharSequence directly.
         // The tab scan replaces writeRun's indexOf check.
         if (outputCursor < 0 && ansiFg == -1 && ansiBg == -1
-                && !ansiBold && !ansiUnderline
+                && !ansiBold && !ansiUnderline && !ansiItalic375
+                && !ansiStrike375 && !ansiReverse375
                 && osc8Url == null) {
             boolean hasTab = false;
             for (int i = 0; i < run.length(); i++) {
@@ -443,7 +503,8 @@ public class InlineConsoleView extends EditText {
         // lands verbatim at the old inputStart in order.
         if (outputCursor < 0 && s.indexOf('\t') < 0
                 && ansiFg == -1 && ansiBg == -1
-                && !ansiBold && !ansiUnderline
+                && !ansiBold && !ansiUnderline && !ansiItalic375
+                && !ansiStrike375 && !ansiReverse375
                 && osc8Url == null) {
             e.insert(inputStart, s);
             inputStart += s.length();
@@ -526,6 +587,7 @@ public class InlineConsoleView extends EditText {
         for (Object span : e.getSpans(start, end, Object.class)) {
             if (span instanceof ForegroundColorSpan || span instanceof BackgroundColorSpan
                     || span instanceof StyleSpan || span instanceof UnderlineSpan
+                    || span instanceof StrikethroughSpan
                     || span instanceof URLSpan) {
                 // Only drop spans fully inside the overwritten range; the
                 // current-input echo spans live after inputStart anyway.
@@ -539,7 +601,17 @@ public class InlineConsoleView extends EditText {
     private void applyAnsiSpans(int start, int end) {
         if (end <= start) return;
         Editable e = getText();
-        if (ansiFg != -1) {
+        if (ansiReverse375) {
+            // vc375: SGR 7 -- swap fg/bg, defaults included.
+            int fg = ansiBg != -1 ? ansiBg
+                    : (lightTheme ? 0xFFFFFFFF : 0xFF14181F);
+            int bg = ansiFg != -1 ? ansiFg
+                    : (lightTheme ? 0xFF1B2430 : 0xFFE8EDF4);
+            e.setSpan(new ForegroundColorSpan(fg), start, end,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            e.setSpan(new BackgroundColorSpan(bg), start, end,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        } else if (ansiFg != -1) {
             // Paired fg/bg: adapt only when no explicit bg, else the
             // pair was chosen together and adapting fg alone can
             // collapse it into the bg. Dim is computed here, never
@@ -549,7 +621,7 @@ public class InlineConsoleView extends EditText {
             e.setSpan(new ForegroundColorSpan(fg), start, end,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        if (ansiBg != -1) {
+        if (ansiBg != -1 && !ansiReverse375) {
             e.setSpan(new BackgroundColorSpan(ansiBg), start, end,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
@@ -559,6 +631,14 @@ public class InlineConsoleView extends EditText {
         }
         if (ansiUnderline) {
             e.setSpan(new UnderlineSpan(), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if (ansiItalic375) {
+            e.setSpan(new StyleSpan(android.graphics.Typeface.ITALIC),
+                    start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if (ansiStrike375) {
+            e.setSpan(new StrikethroughSpan(), start, end,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         if (osc8Url != null && (osc8Url.startsWith("https://")
                 || osc8Url.startsWith("http://")
@@ -640,8 +720,73 @@ public class InlineConsoleView extends EditText {
         return v == CSI_BAD ? 0 : v;
     }
 
+    /** vc375: private-marker CSI (ESC [ > 4;2 m, ESC [ ? 25 l)
+     *  must be ignored whole -- parsing its params applied
+     *  the trailing 2 as SGR dim. */
+    static boolean isPrivateCsi375(String s, int from, int to) {
+        if (from >= to) return false;
+        char c = s.charAt(from);
+        return c == '<' || c == '=' || c == '>' || c == '?';
+    }
+
+    /** vc375: colon-form SGR (ITU T.416) expanded to the
+     *  semicolon form applySgr understands:
+     *  38:2::r:g:b -> 38,2,r,g,b; 38:5:n -> 38,5,n;
+     *  4:3 -> 4; 58:... (underline colour) dropped. */
+    static int[] expandSgr375(String params) {
+        java.util.List<Integer> out = new java.util.ArrayList<>();
+        for (String group : params.split(";", -1)) {
+            if (group.isEmpty()) { out.add(0); continue; }
+            if (group.indexOf(':') < 0) {
+                out.add(parseCsiToken(group, 0, group.length()));
+                continue;
+            }
+            String[] parts = group.split(":", -1);
+            int head = parseCsiToken(parts[0], 0, parts[0].length());
+            if (head == 58) continue;
+            if ((head == 38 || head == 48) && parts.length >= 3) {
+                int mode = parseCsiToken(parts[1], 0,
+                        parts[1].length());
+                out.add(head);
+                out.add(mode);
+                if (mode == 5) {
+                    out.add(parseCsiToken(parts[2], 0,
+                            parts[2].length()));
+                } else if (mode == 2) {
+                    // 38:2::r:g:b has an empty colour-space id;
+                    // 38:2:r:g:b does not.
+                    int base = parts.length >= 6 ? 3 : 2;
+                    for (int k = 0; k < 3; k++) {
+                        int idx = base + k;
+                        out.add(idx < parts.length
+                                ? parseCsiToken(parts[idx], 0,
+                                        parts[idx].length())
+                                : 0);
+                    }
+                }
+            } else {
+                out.add(head);
+            }
+        }
+        int[] r = new int[out.size()];
+        for (int i = 0; i < r.length; i++) r[i] = out.get(i);
+        return r;
+    }
+
     private void handleCsi(String params, int from, int to,
             char cmd) {
+        if (isPrivateCsi375(params, from, to)) return;
+        if (cmd == 'm' && params.indexOf(':', from) >= 0
+                && params.indexOf(':', from) < to) {
+            int[] codes = expandSgr375(params.substring(from, to));
+            if (codes.length > csiParams.length) {
+                csiParams = java.util.Arrays.copyOf(csiParams,
+                        codes.length);
+            }
+            System.arraycopy(codes, 0, csiParams, 0, codes.length);
+            applySgr(codes.length);
+            return;
+        }
         int partCount = parseCsiParams(params, from, to);
         switch (cmd) {
             case 'm':
@@ -680,14 +825,34 @@ public class InlineConsoleView extends EditText {
             }
             case 'A': moveLines(-Math.max(1, csiParam(partCount, 0))); break;
             case 'B': moveLines(Math.max(1, csiParam(partCount, 0))); break;
-            case 'C': outputCursor = Math.min(inputStart, cursor() + Math.max(1, csiParam(partCount, 0))); break;
-            case 'D': outputCursor = Math.max(0, cursor() - Math.max(1, csiParam(partCount, 0))); break;
+            // vc366: C/D/G used to clamp only to the whole
+            // output, so CSI D/G could park the cursor on a
+            // previous line and the next write overwrote
+            // history a real terminal would never touch.
+            case 'C': {
+                Editable e = getText();
+                int at = cursor();
+                int lineEnd = at;
+                while (lineEnd < inputStart && e.charAt(lineEnd) != '\n') lineEnd++;
+                outputCursor = Math.min(lineEnd, at + Math.max(1, csiParam(partCount, 0)));
+                break;
+            }
+            case 'D': {
+                Editable e = getText();
+                int at = cursor();
+                int lineStart = at;
+                while (lineStart > 0 && e.charAt(lineStart - 1) != '\n') lineStart--;
+                outputCursor = Math.max(lineStart, at - Math.max(1, csiParam(partCount, 0)));
+                break;
+            }
             case 'G': {
                 Editable e = getText();
                 int at = cursor();
                 int lineStart = at;
                 while (lineStart > 0 && e.charAt(lineStart - 1) != '\n') lineStart--;
-                outputCursor = Math.min(inputStart, lineStart + Math.max(0, csiParam(partCount, 0) - 1));
+                int lineEnd = at;
+                while (lineEnd < inputStart && e.charAt(lineEnd) != '\n') lineEnd++;
+                outputCursor = Math.min(lineEnd, lineStart + Math.max(0, csiParam(partCount, 0) - 1));
                 break;
             }
             case 'H':
@@ -733,9 +898,15 @@ public class InlineConsoleView extends EditText {
             if (code == 0) resetAnsi();
             else if (code == 1) ansiBold = true;
             else if (code == 2) ansiDim = true;
+            else if (code == 3) ansiItalic375 = true;
             else if (code == 4) ansiUnderline = true;
+            else if (code == 7) ansiReverse375 = true;
+            else if (code == 9) ansiStrike375 = true;
             else if (code == 22) { ansiBold = false; ansiDim = false; }
+            else if (code == 23) ansiItalic375 = false;
             else if (code == 24) ansiUnderline = false;
+            else if (code == 27) ansiReverse375 = false;
+            else if (code == 29) ansiStrike375 = false;
             else if (code >= 30 && code <= 37) ansiFg = PALETTE[code - 30];
             else if (code == 39) ansiFg = -1;
             else if (code >= 40 && code <= 47) ansiBg = PALETTE[code - 40];
@@ -765,6 +936,9 @@ public class InlineConsoleView extends EditText {
         ansiBold = false;
         ansiDim = false;
         ansiUnderline = false;
+        ansiItalic375 = false;
+        ansiStrike375 = false;
+        ansiReverse375 = false;
     }
 
     private static int clamp255(int v) { return Math.max(0, Math.min(255, v)); }
@@ -856,8 +1030,21 @@ public class InlineConsoleView extends EditText {
     /** Bottom keys bar: move cursor inside the current input line. */
     public void moveInputCursor(int delta) {
         exitSelectMode();
+        int len374 = getText().length();
         int at = Math.max(inputStart,
-                Math.min(getText().length(), getSelectionStart() + delta));
+                Math.min(len374, getSelectionStart() + delta));
+        // vc374: step over a whole surrogate pair.
+        if (delta < 0 && at > inputStart && at < len374
+                && Character.isLowSurrogate(getText().charAt(at))
+                && Character.isHighSurrogate(
+                        getText().charAt(at - 1))) {
+            at--;
+        } else if (delta > 0 && at > inputStart && at < len374
+                && Character.isLowSurrogate(getText().charAt(at))
+                && Character.isHighSurrogate(
+                        getText().charAt(at - 1))) {
+            at++;
+        }
         setSelection(at);
         focusAndShowKeyboard();
     }
@@ -894,7 +1081,9 @@ public class InlineConsoleView extends EditText {
         int b = Math.max(a, Math.min(getSelectionEnd(), getText().length()));
         if (b <= a) return;
         String text = getText().subSequence(a, b).toString();
-        if (text.length() > 100000) {
+        // vc374: silent truncation claimed a full copy.
+        boolean cut374 = text.length() > 100000;
+        if (cut374) {
             text = text.substring(text.length() - 100000);
         }
         if (!Ui.copyToClipboard(getContext(), "PyNova 输出", text)) {
@@ -906,7 +1095,8 @@ public class InlineConsoleView extends EditText {
         dragHandle = 0;
         try { setSelection(getText().length()); } catch (Exception ignored) {}
         invalidate();
-        Ui.toast(getContext(), "已复制选中文字");
+        Ui.toast(getContext(), cut374
+                ? "选中过长，已复制最后 10 万字" : "已复制选中文字");
     }
 
     public void copyAll() {
@@ -924,6 +1114,14 @@ public class InlineConsoleView extends EditText {
     public void clearOutput() {
         pendingOutput.setLength(0);
         pendingHead = 0;
+        // vc374: dropped-count marker / half ANSI sequence /
+        // colour + link state survived the clear and leaked
+        // into the next output.
+        droppedOutputChars = 0;
+        ansiPending = "";
+        osc8Url = null;
+        outputCursor = -1;
+        resetAnsi();
         String cur = getCurrentInput();
         internal = true;
         setText("");

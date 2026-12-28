@@ -417,7 +417,9 @@ public final class McpClient {
                 JSONObject result = rpc("tools/list", params);
                 JSONArray listed = result == null ? null : result.optJSONArray("tools");
                 if (listed != null) {
-                    for (int i = 0; i < listed.length(); i++) {
+                    for (int i = 0; i < listed.length()
+                            && tools.length() < 500; i++) {
+                        // vc386: cap total tools across pages.
                         JSONObject tool = listed.optJSONObject(i);
                         if (tool == null) continue;
                         String original = tool.optString("name", "");

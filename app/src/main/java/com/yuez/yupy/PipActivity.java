@@ -2,6 +2,8 @@ package com.yuez.yupy;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
+import java.io.File;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -63,7 +65,7 @@ public class PipActivity extends Activity {
             {"matplotlib", "数据绘图 · 原生包已预置"},
             {"flask", "Web 框架 · 已预置，可直接 import"},
             {"markupsafe", "模板转义 · 原生包已预置"},
-            {"ddddocr", "验证码识别 · 已内置，可直接 import"},
+            {"ddddocr", "验证码识别 · 代码已内置，模型包需下载"},
     };
 
     // The other 27 of the 36 prebuilt packages (PipCore.BUILTIN,
@@ -156,6 +158,7 @@ public class PipActivity extends Activity {
     private final Map<String, String> latestMap = new HashMap<>();
     private boolean checkingUpdates;
     private boolean builtinExpanded;
+    private boolean altExpanded = true;
     private boolean builtinAllExpanded;
     private boolean githubExpanded;
     // P2-107: 组合页分段，0=GitHub 库包 1=组合方案，只展开一段。
@@ -310,7 +313,7 @@ public class PipActivity extends Activity {
                 Ui.dp(this, Ui.PAGE_PAD), Ui.dp(this, 4));
         statusRow.setVisibility(View.GONE);
         Ui.addRipple(statusRow, 8);
-        statusRow.setContentDescription("状态，点按看全文");
+        statusRow.setContentDescription(I18n.t(this, "状态，点按看全文"));
         statusRow.setClickable(true);
         statusRow.setOnClickListener(v -> {
             CharSequence full = status.getContentDescription();
@@ -480,7 +483,7 @@ public class PipActivity extends Activity {
         // no full-text path; wrap to two lines instead.
         sectionTitle.setMaxLines(2);
         sectionTitle.setEllipsize(TextUtils.TruncateAt.END);
-        sectionTitle.setContentDescription(title);
+        sectionTitle.setContentDescription(I18n.t(this, title));
         row.addView(sectionTitle, Ui.lp(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (count >= 0) {
@@ -630,7 +633,7 @@ public class PipActivity extends Activity {
         row.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
         row.setMinimumHeight(Ui.dp(this, 52));
         LinearLayout texts = Ui.col(this);
-        TextView title = Ui.rawText(this, name, 14, Ui.TEXT, true);
+        TextView title = Ui.rawText(this, I18n.t(this, name), 14, Ui.TEXT, true);
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(title);
@@ -670,7 +673,7 @@ public class PipActivity extends Activity {
                 Ui.dp(this, 2), Ui.dp(this, 6));
         if (statusOnly) {
             btn.setClickable(false);
-            btn.setContentDescription("状态：" + actionLabel);
+            btn.setContentDescription(I18n.t(this, "状态：") + I18n.t(this, actionLabel));
         } else {
             Ui.addRipple(btn, 0);
             btn.setClickable(true);
@@ -695,10 +698,10 @@ public class PipActivity extends Activity {
         // (status explanations may still show).
         Ui.addRipple(row, 0);
         row.setClickable(true);
-        row.setContentDescription(name
+        row.setContentDescription(I18n.t(this, name)
                 + (subtitle == null || subtitle.isEmpty()
-                        ? "" : "，" + subtitle)
-                + "，" + actionLabel);
+                        ? "" : I18n.sep(this) + I18n.t(this, subtitle))
+                + I18n.sep(this) + I18n.t(this, actionLabel));
         row.setOnClickListener(v -> {
             if (onAction == null) return;
             if (!statusOnly && busyBlock()) return;
@@ -747,24 +750,36 @@ public class PipActivity extends Activity {
 
     private View emptyState(int iconRes, String title, String subtitle,
                             String actionLabel, Runnable action) {
-        LinearLayout row = Ui.row(this);
+        // vc357: centred column like Ui.emptyState; the old
+        // left-aligned row hugged the left edge with the rest
+        // of the page blank (Pip 搜索空状态).
+        LinearLayout row = Ui.col(this);
+        row.setGravity(Gravity.CENTER_HORIZONTAL);
         row.setBackground(null);
         row.setElevation(0);
-        row.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 28),
+                Ui.dp(this, 16), Ui.dp(this, 28));
         // iconRes used to be silently ignored (audit P3-131).
         if (iconRes != 0) {
             ImageView icon = new ImageView(this);
             icon.setImageResource(iconRes);
             icon.setColorFilter(Ui.MUTED);
+            icon.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             int ip = Ui.dp(this, 6);
             icon.setPadding(ip, ip, ip, ip);
             row.addView(icon, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
-            row.addView(Ui.spacer(this, 8, 1));
         }
         LinearLayout texts = Ui.col(this);
-        texts.addView(Ui.text(this, title, 14, Ui.TEXT, true));
+        texts.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView titleView = Ui.text(this, title, 15, Ui.TEXT, true);
+        titleView.setGravity(Gravity.CENTER);
+        texts.addView(titleView, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView sub = Ui.text(this, subtitle, 12, Ui.MUTED, false);
+            sub.setGravity(Gravity.CENTER);
             sub.setLineSpacing(0, 1.35f);
             LinearLayout.LayoutParams sp = Ui.lp(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -772,9 +787,12 @@ public class PipActivity extends Activity {
             sp.topMargin = Ui.dp(this, 4);
             texts.addView(sub, sp);
         }
-        row.addView(texts, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams textsP = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        textsP.topMargin = Ui.dp(this, 10);
+        row.addView(texts, textsP);
         if (actionLabel != null && action != null) {
-            row.addView(Ui.spacer(this, 8, 1));
             TextView btn = flatButton(actionLabel);
             btn.setOnClickListener(v -> action.run());
             actionViews.add(btn);
@@ -819,7 +837,7 @@ public class PipActivity extends Activity {
         Ui.addRipple(row, Ui.R_SELECT);
         row.setClickable(true);
         Ui.pressable(row);
-        row.setContentDescription("切换装包源，当前" + core.sourceName());
+        row.setContentDescription(I18n.t(this, "切换装包源，当前" + core.sourceName()));
         row.setOnClickListener(v -> {
             List<Ui.MenuItem> items = new ArrayList<>();
             for (String[] src : PipCore.SOURCES) {
@@ -905,7 +923,8 @@ public class PipActivity extends Activity {
         Ui.addRipple(row, Ui.R_SELECT);
         row.setClickable(true);
         Ui.pressable(row);
-        row.setContentDescription(title + (expanded ? "，收起" : "，展开"));
+        row.setContentDescription(I18n.t(this, title) + I18n.sep(this)
+                + I18n.t(this, expanded ? "收起" : "展开"));
         row.setOnClickListener(v -> toggle.run());
         LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -926,20 +945,31 @@ public class PipActivity extends Activity {
         ckp.topMargin = Ui.dp(this, 6);
         list.addView(headRow, ckp);
         // P2-102: 复制清单/检测更新不再挤标题行，独占页首操作行。
+        // vc355: real outlined buttons sharing the row; the
+        // old bare text actions huddled at the left with no
+        // affordance and half the row empty.
         LinearLayout libActions = Ui.row(this);
         libActions.setGravity(Gravity.CENTER_VERTICAL);
-        TextView copyReq = Ui.textBtn(this, "复制清单",
-                "复制自己安装的包为 requirements 清单");
+        LinearLayout.LayoutParams lap = Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lap.topMargin = Ui.dp(this, 8);
+        lap.bottomMargin = Ui.dp(this, 4);
+        TextView copyReq = Ui.button(this, "复制清单", false);
+        copyReq.setContentDescription(I18n.t(this, 
+                "复制自己安装的包为 requirements 清单"));
         copyReq.setOnClickListener(v -> copyRequirements());
         actionViews.add(copyReq);
-        libActions.addView(copyReq);
-        libActions.addView(Ui.spacer(this, 16, 1));
-        TextView check = Ui.textBtn(this,
-                checkingUpdates ? "检测中…" : "检测更新", "检测已安装包更新");
+        libActions.addView(copyReq, Ui.lp(0, Ui.dp(this, 44), 1));
+        TextView check = Ui.button(this,
+                checkingUpdates ? "检测中…" : "检测更新", false);
+        check.setContentDescription(I18n.t(this, "检测已安装包更新"));
         check.setOnClickListener(v -> checkUpdates());
         actionViews.add(check);
-        libActions.addView(check);
-        list.addView(libActions);
+        LinearLayout.LayoutParams ckBtnP = Ui.lp(0, Ui.dp(this, 44), 1);
+        ckBtnP.leftMargin = Ui.dp(this, 8);
+        libActions.addView(check, ckBtnP);
+        list.addView(libActions, lap);
         Map<String, String> installed = installedMap();
         List<String[]> userRows = new ArrayList<>();
         for (String[] row : installedRows()) {
@@ -988,7 +1018,7 @@ public class PipActivity extends Activity {
             if (userRows.size() > shownRows) {
                 TextView more = flatButton("显示更多（已显示 "
                         + shownRows + " / " + userRows.size() + "）");
-                more.setContentDescription("显示更多已安装的库");
+                more.setContentDescription(I18n.t(this, "显示更多已安装的库"));
                 more.setOnClickListener(v -> {
                     installedShownLimit += PACK_PAGE;
                     render(false);
@@ -1025,6 +1055,25 @@ public class PipActivity extends Activity {
         }
         list.addView(builtin);
         }
+        list.addView(collapseHeader("平替/内置桥接",
+                AltLibDocs.ENTRIES.length,
+                altExpanded, () -> {
+                    altExpanded = !altExpanded;
+                    render(false);
+                }));
+        if (altExpanded) {
+            LinearLayout alt = group();
+            for (AltLibDocs.Entry entry : AltLibDocs.ENTRIES) {
+                addRow(alt, pkgRow(entry.name,
+                        entry.tag + " · " + entry.subtitle,
+                        "介绍", ACT_INSTALL,
+                        () -> showAltLibDetail(entry), null));
+            }
+            list.addView(alt);
+            list.addView(note("平替/桥接库随 App 内置，不用下载"
+                    + "（ddddocr 模型包除外）；与下方 GitHub 库包"
+                    + "不是同一类条目。点「介绍」看用途/API/示例/限制。"));
+        }
         list.addView(collapseHeader("全部内置（含依赖）",
                 BUILTIN_ROWS.length + BUILTIN_DEP_ROWS.length,
                 builtinAllExpanded, () -> {
@@ -1060,6 +1109,53 @@ public class PipActivity extends Activity {
                     + " 个可禁用/恢复，依赖包只读展示）。"));
         }
         list.addView(note("禁用后 import 会失败，可随时恢复，不回收空间。"));
+    }
+
+    private void showAltLibDetail(AltLibDocs.Entry entry) {
+        String full = entry.name + "（" + entry.tag + "）\n\n"
+                + entry.detail
+                + "\n\n—— 示例代码 ——\n" + entry.example;
+        TextView text = Ui.rawText(this, full, 13, Ui.TEXT, false);
+        text.setTextIsSelectable(true);
+        text.setLineSpacing(0, 1.35f);
+        android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        scroll.addView(text);
+        scroll.setLayoutParams(Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.min(Ui.dp(this, 520),
+                        (int) (Ui.windowHeightPx(this) * 0.65f))));
+        Ui.showDialog(this, entry.name, null, scroll,
+                new String[]{"关闭", "复制介绍", "示例填入编辑器"}, null,
+                new Ui.DialogButton[]{null,
+                        () -> Ui.notice(this, Ui.copyToClipboard(
+                                this, entry.name + " 介绍", full)
+                                ? "已复制介绍" : "复制失败，内容太长"),
+                        () -> fillExampleToEditor(entry)});
+    }
+
+    private void fillExampleToEditor(AltLibDocs.Entry entry) {
+        try {
+            File dir = new File(new Prefs(this).projectsDir(),
+                    "平替示例");
+            dir.mkdirs();
+            String content = "# " + entry.name + " 示例（"
+                    + entry.tag + "）\n" + entry.example;
+            File file = new File(dir, entry.name + "_示例.py");
+            // vc373: re-tapping 介绍->示例填入 silently
+            // overwrote the user's edits to the example file.
+            if (file.isFile() && !content.equals(
+                    Io.read(file))) {
+                file = DirectoryActivity.uniqueChild(dir,
+                        entry.name + "_示例.py");
+            }
+            if (!file.isFile()) Io.write(file, content);
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.putExtra("path", file.getAbsolutePath());
+            startActivity(intent);
+        } catch (Exception e) {
+            Ui.notice(this, "填入失败：" + e.getMessage());
+        }
     }
 
     private void copyRequirements() {
@@ -1160,9 +1256,12 @@ public class PipActivity extends Activity {
         ImageView searchIcon = new ImageView(this);
         searchIcon.setImageResource(R.drawable.ic_search);
         searchIcon.setColorFilter(Ui.FAINT);
+        searchIcon.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         field.addView(searchIcon, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
         searchInput = new EditText(this);
-        searchInput.setHint("输入包名，如 flask");
+        searchInput.setHint(I18n.t(this, "输入包名，如 flask"));
+        searchInput.setContentDescription(I18n.t(this, "搜索要安装的包"));
         searchInput.setText(searchText);
         if (!searchText.isEmpty()) searchInput.setSelection(searchText.length());
         searchInput.setSingleLine(true);
@@ -1452,7 +1551,7 @@ public class PipActivity extends Activity {
         // P2-104: 主按钮实心整行（Ui.button primary），不再是纯文字行。
         TextView installBtn = Ui.button(this, "安装", true);
         installBtn.setMinHeight(Ui.dp(this, 48));
-        installBtn.setContentDescription("安装输入的库");
+        installBtn.setContentDescription(I18n.t(this, "安装输入的库"));
         installBtn.setOnClickListener(v -> submitInstall());
         actionViews.add(installBtn);
         // Pinned to the page bottom (see installBar in buildUi)
@@ -1486,12 +1585,8 @@ public class PipActivity extends Activity {
             header.addView(Ui.text(this, "安装日志", 13, Ui.TEXT, true));
             View flex = new View(this);
             header.addView(flex, Ui.lp(0, 1, 1));
-            TextView copyLog = Ui.textBtn(this, "复制", "复制安装日志");
-            copyLog.setOnClickListener(v -> Ui.notice(this,
-                    Ui.copyToClipboard(this, "pip-log",
-                            TextUtils.join("\n", logLines))
-                            ? "已复制安装日志"
-                            : "复制失败，剪贴板不可用"));
+            TextView copyLog = Ui.textBtn(this, "复制脱敏日志", "复制脱敏日志");
+            copyLog.setOnClickListener(v -> copyPipRedactedLog("安装日志", ""));
             header.addView(copyLog);
             TextView clear = Ui.textBtn(this, "清空", "清空安装日志");
             clear.setOnClickListener(v -> {
@@ -2102,7 +2197,7 @@ public class PipActivity extends Activity {
                 resultRow.addView(Ui.text(this, rb.toString(), 12, Ui.MUTED, false),
                         Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                 TextView clearAll = Ui.text(this, "清空筛选", 13, Ui.BLUE_DARK, true);
-                clearAll.setContentDescription("清空筛选");
+                clearAll.setContentDescription(I18n.t(this, "清空筛选"));
                 // Landscape16: ~32dp tall and 4dp from the
                 // row end; meet the 44dp touch floor.
                 clearAll.setGravity(Gravity.CENTER);
@@ -2209,7 +2304,7 @@ public class PipActivity extends Activity {
             if (shown.size() > limit) {
                 TextView more = flatButton("显示更多（已显示 " + limit
                         + " / " + shown.size() + "）");
-                more.setContentDescription("显示更多库包");
+                more.setContentDescription(I18n.t(this, "显示更多库包"));
                 more.setOnClickListener(v -> {
                     packShownLimit += PACK_PAGE;
                     updatePackResults();
@@ -2219,7 +2314,7 @@ public class PipActivity extends Activity {
             }
             if (githubExpanded || filtering) {
                 packResultsBox.addView(note(
-                        "ddddocr 已内置（import ddddocr 直接用）；scipy / opencv 走上方库包。"));
+                        "ddddocr 代码已内置，模型包在上方库包下载后可用；scipy / opencv 同样走上方库包。"));
             }
             applyBusy();
         } finally {
@@ -2245,8 +2340,9 @@ public class PipActivity extends Activity {
             final int seg = i;
             TextView segView = Ui.chip(this, segLabels[i],
                     packSegment == i);
-            segView.setContentDescription(segLabels[i]
-                    + (packSegment == i ? "，当前" : ""));
+            segView.setContentDescription(I18n.t(this, segLabels[i])
+                    + (packSegment == i
+                            ? I18n.sep(this) + I18n.t(this, "当前") : ""));
             segView.setOnClickListener(v -> {
                 if (packSegment == seg) return;
                 if (busyBlock()) return;
@@ -2276,11 +2372,13 @@ public class PipActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_search);
         icon.setColorFilter(Ui.FAINT);
+        icon.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         field.addView(icon, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
         packFilterInput = new EditText(this);
-        packFilterInput.setHint("搜索 " + PipCore.GITHUB_PACKS.length
-                + " 个库包，如 pandas、加密");
-        packFilterInput.setContentDescription("搜索库包");
+        packFilterInput.setHint(I18n.t(this, "搜索 "
+                + PipCore.GITHUB_PACKS.length + " 个库包，如 pandas、加密"));
+        packFilterInput.setContentDescription(I18n.t(this, "搜索库包"));
         packFilterInput.setText(packFilter);
         packFilterInput.setSelection(packFilter.length());
         packFilterInput.setSingleLine(true);
@@ -2321,7 +2419,7 @@ public class PipActivity extends Activity {
             }
         });
         TextView clear = Ui.text(this, "清空", 13, Ui.BLUE_DARK, true);
-        clear.setContentDescription("清空搜索");
+        clear.setContentDescription(I18n.t(this, "清空搜索"));
         // Landscape16: clear was ~38dp tall, under the 44dp
         // touch floor the search tab's icon clear meets.
         clear.setGravity(Gravity.CENTER);
@@ -2365,7 +2463,7 @@ public class PipActivity extends Activity {
                     : catCounts.getOrDefault(cat, 0);
             TextView chip = Ui.chip(this, cat + " " + n,
                     cat.equals(packCategory));
-            chip.setContentDescription("分类 " + cat + " " + n + " 个");
+            chip.setContentDescription(I18n.t(this, "分类 " + cat + " " + n + " 个"));
             chip.setOnClickListener(v -> {
                 // Re-tapping the active category returns to
                 // 全部 (310): the comment above always
@@ -2554,8 +2652,10 @@ public class PipActivity extends Activity {
                 if (!failures.isEmpty()) {
                     Ui.showDialog(this, "方案安装有失败项",
                             TextUtils.join("\n", failures), null,
-                            new String[]{"知道了"}, null,
-                            new Ui.DialogButton[]{null});
+                            new String[]{"关闭", "复制脱敏日志"}, null,
+                            new Ui.DialogButton[]{null, () ->
+                                    copyPipRedactedLog("方案 " + pack[0],
+                                            TextUtils.join("\n", failures))});
                 }
             });
         });
@@ -2570,6 +2670,10 @@ public class PipActivity extends Activity {
                 "将卸载方案里自己安装的库；内置库（flask 等）随 App 预置，不受影响。",
                 null, new String[]{"取消", "卸载"}, new boolean[]{false, true},
                 new Ui.DialogButton[]{null, () -> {
+                    if (busy) {
+                        Ui.notice(this, "正在处理，稍等一下");
+                        return;
+                    }
                     setBusy(true, "正在卸载方案 " + pack[0] + "…");
                     exec.execute(() -> {
                         for (int i = 2; i < pack.length; i++) {
@@ -2687,8 +2791,10 @@ public class PipActivity extends Activity {
                     if (isFinishing() || isDestroyed()) return;
                     Ui.showDialog(this, "库包安装失败",
                             PipCore.friendlyError(e), null,
-                            new String[]{"知道了"}, null,
-                            new Ui.DialogButton[]{null});
+                            new String[]{"关闭", "复制脱敏日志"}, null,
+                            new Ui.DialogButton[]{null, () ->
+                                    copyPipRedactedLog(pack[1],
+                                            PipCore.friendlyError(e))});
                 });
             }
             ui.post(this::refreshAfterChange);
@@ -2712,6 +2818,10 @@ public class PipActivity extends Activity {
                 "将删除这个库包下载到本机的文件，之后 import 会找不到它。",
                 null, new String[]{"取消", "卸载"}, new boolean[]{false, true},
                 new Ui.DialogButton[]{null, () -> {
+                    if (busy) {
+                        Ui.notice(this, "正在处理，稍等一下");
+                        return;
+                    }
                     setBusy(true, "正在卸载库包 " + pack[1] + "…");
                     exec.execute(() -> {
                         boolean removed = core.uninstallGithubPack(pack[0]);
@@ -2804,8 +2914,10 @@ public class PipActivity extends Activity {
                             : msg;
                     if (core.useMirror() && !nativePkg) {
                         Ui.showDialog(this, "安装失败", body, null,
-                                new String[]{"关闭", "切官方源重试"}, null,
-                                new Ui.DialogButton[]{null, () -> {
+                                new String[]{"关闭", "复制脱敏日志", "切官方源重试"}, null,
+                                new Ui.DialogButton[]{null,
+                                        () -> copyPipRedactedLog(name, msg),
+                                        () -> {
                                     core.setUseMirror(false);
                                     Ui.notice(this, "已切换到官方源，正在重试");
                                     render(false);
@@ -2813,7 +2925,9 @@ public class PipActivity extends Activity {
                                 }});
                     } else {
                         Ui.showDialog(this, "安装失败", body, null,
-                                new String[]{"知道了"}, null, new Ui.DialogButton[]{null});
+                                new String[]{"关闭", "复制脱敏日志"}, null,
+                                new Ui.DialogButton[]{null,
+                                        () -> copyPipRedactedLog(name, msg)});
                     }
                 });
             }
@@ -2973,6 +3087,19 @@ public class PipActivity extends Activity {
         if (!busy) return false;
         Ui.notice(this, "正在处理，完成后再操作；可到「安装」页看日志");
         return true;
+    }
+
+    /** vc392: copy install log with keys/paths masked. */
+    private void copyPipRedactedLog(String name, String msg) {
+        StringBuilder sb = new StringBuilder();
+        for (String line : logLines) sb.append(line).append('\n');
+        if (msg != null && !msg.isEmpty()) {
+            sb.append("失败：").append(msg).append('\n');
+        }
+        String report = ConsoleMenu.redactedReport(
+                "Pip 安装 " + name, null, sb.toString());
+        boolean ok = Ui.copyToClipboard(this, "PyNova 脱敏日志", report);
+        Ui.notice(this, ok ? "已复制脱敏日志" : "复制失败，日志太长");
     }
 
     private void appendLog(String line) {

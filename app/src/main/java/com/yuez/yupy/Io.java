@@ -30,11 +30,18 @@ public final class Io {
         return text.startsWith("\uFEFF") ? text.substring(1) : text;
     }
 
+    /** Default whole-file text read cap (vc390): every caller
+     *  parses the result as text/JSON in memory, so an unbounded
+     *  read of a hostile or corrupted multi-hundred-MB file
+     *  (outline/import analysis, Pip RECORD, packaging config)
+     *  OOM-killed the app instead of failing cleanly. Callers
+     *  needing a tighter bound pass maxBytes explicitly; the
+     *  64MB default stays above every legitimate config,
+     *  metadata and source file the app reads whole. */
+    public static final long MAX_READ_BYTES = 64L * 1024 * 1024;
+
     public static String read(File f) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            return stripBom(new String(readAll(in),
-                    StandardCharsets.UTF_8));
-        }
+        return read(f, MAX_READ_BYTES);
     }
 
     public static String read(File f, long maxBytes) throws IOException {
@@ -177,7 +184,18 @@ public final class Io {
             long t = Math.round(bytes * 10.0 / 1024.0);
             return (t / 10) + "." + (t % 10) + " KB";
         }
-        long t = Math.round(bytes * 10.0 / (1024.0 * 1024.0));
-        return (t / 10) + "." + (t % 10) + " MB";
+        if (bytes < 1024L * 1024 * 1024) {
+            long t = Math.round(bytes * 10.0 / (1024.0 * 1024.0));
+            return (t / 10) + "." + (t % 10) + " MB";
+        }
+        // GB/TB: large files used to read "2048.0 MB".
+        if (bytes < 1024L * 1024 * 1024 * 1024) {
+            long t = Math.round(
+                    bytes * 10.0 / (1024.0 * 1024.0 * 1024.0));
+            return (t / 10) + "." + (t % 10) + " GB";
+        }
+        long t = Math.round(
+                bytes * 10.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0));
+        return (t / 10) + "." + (t % 10) + " TB";
     }
 }
