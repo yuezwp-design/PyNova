@@ -179,6 +179,8 @@ def goto_definition(code, line, col, path=""):
         if key not in seen:
             seen.add(key)
             out.append(item)
+            if len(out) >= 100:  # vc383
+                break
     return _ok(definitions=out, items=out, count=len(out))
 
 
@@ -427,9 +429,15 @@ def git_commit(repo, message):
     # (covers modifications and deletions, ignored or not).
     worktree = []
     for dirpath, dirnames, filenames in os.walk(r.path):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
+        # vc376: skip symlinks (a link to outside the repo would
+        # commit the target's content as a regular file).
+        dirnames[:] = [d for d in dirnames if d != ".git"
+                       and not os.path.islink(
+                           os.path.join(dirpath, d))]
         for name in filenames:
-            worktree.append(os.path.join(dirpath, name))
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                worktree.append(full)
     if worktree:
         porcelain.add(r.path, paths=worktree)
     try:
@@ -515,6 +523,12 @@ def git_diff(repo):
         if old == new:
             continue
         chunks.append("diff --git a/%s b/%s\n" % (p, p))
+        # vc380: whole-file read + splitlines of a huge changed
+        # file OOMed before the diff cap ever applied.
+        if len(old) > 2 * 1024 * 1024 or len(new) > 2 * 1024 * 1024:
+            chunks.append("File too large to diff (%d -> %d bytes)\n"
+                          % (len(old), len(new)))
+            continue
         if b"\x00" in old[:8192] or b"\x00" in new[:8192]:
             chunks.append("Binary files differ\n")
             continue
@@ -543,7 +557,7 @@ def git_log(repo, limit=50):
     branch, head = _head_info(r)
     commits = []
     if head:
-        walker = r.get_walker(max_entries=max(1, int(limit)))
+        walker = r.get_walker(max_entries=min(500, max(1, int(limit))))  # vc380
         for entry in walker:
             c = entry.commit
             commits.append({
@@ -615,9 +629,15 @@ def git_rollback(repo, commit):
     except Exception:
         index_paths = []
     removed = []
+    repo_root = os.path.realpath(r.path)
     for p in index_paths:
         if p not in target_paths:
-            full = os.path.join(r.path, p)
+            # vc383: a crafted index entry like ../x must never
+            # delete outside the repo during rollback.
+            full = os.path.realpath(os.path.join(r.path, p))
+            if full != repo_root and not full.startswith(
+                    repo_root + os.sep):
+                continue
             try:
                 if os.path.isfile(full) or os.path.islink(full):
                     os.remove(full)
@@ -650,6 +670,102 @@ def git_rollback(repo, commit):
 # ---------------------------------------------------------------------------
 
 @_guard
+
+def _regex_risky(pat):
+    """vc387: catastrophic-backtracking shape check (mirrors the
+    editor RegexGuard families). Python re has no timeout, so a
+    pattern like (a+)+$ on a long line hung project search."""
+    stack = [[False, False, None, False]]  # quant, alt, last atom, last unbounded
+    i, n = 0, len(pat)
+    def quant_at(j):
+        if j >= n:
+            return None
+        c = pat[j]
+        if c in "+*":
+            end, unb = j + 1, True
+        elif c == "?":
+            end, unb = j + 1, False
+        elif c == "{":
+            m = re.match(r"\{(\d+)(,(\d*))?\}", pat[j:])
+            if not m:
+                return None
+            end = j + m.end()
+            unb = m.group(2) is not None and (
+                m.group(3) == "" or int(m.group(3)) >= 10)
+        else:
+            return None
+        poss = end < n and pat[end] == "+"
+        if end < n and pat[end] in "+?":
+            end += 1
+        return end, unb and not poss
+    while i < n:
+        c = pat[i]
+        if c == "(":
+            stack.append([False, False, None, False])
+            i += 1
+            if i < n and pat[i] == "?":
+                i += 1
+                while i < n and pat[i] not in ":)>":
+                    i += 1
+                if i < n and pat[i] in ":>":
+                    i += 1
+            continue
+        if c == ")":
+            if len(stack) <= 1:
+                i += 1
+                continue
+            done = stack.pop()
+            i += 1
+            q = quant_at(i)
+            if q and (done[0] or done[1]):
+                return True
+            parent = stack[-1]
+            if q:
+                parent[0] = True
+                i = q[0]
+            parent[2], parent[3] = None, bool(q and q[1])
+            continue
+        if c == "|":
+            stack[-1][1] = True
+            stack[-1][3] = False
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            atom = pat[i:i + 2]
+            i += 2
+            if atom in ("\\b", "\\B", "\\A", "\\z"):
+                stack[-1][3] = False
+                continue
+        elif c == "[":
+            j = i + 1
+            if j < n and pat[j] == "^":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 2 if pat[j] == "\\" else 1
+            atom = pat[i:j + 1]
+            i = min(j + 1, n)
+        elif c in "+*?":
+            i += 1
+            continue
+        else:
+            atom = c
+            i += 1
+        q = quant_at(i)
+        unb = bool(q and q[1])
+        frame = stack[-1]
+        if q:
+            frame[0] = True
+            i = q[0]
+        if unb and frame[3] and frame[2] == atom:
+            return True
+        # [0-9] is \d spelled out
+        if unb and frame[3] and {frame[2], atom} == {"[0-9]", "\\d"}:
+            return True
+        frame[2], frame[3] = atom, unb
+    return False
+
 def search_replace(root, pattern, replacement, regex=False, apply=False,
                    backup_root=""):
     """Preview (apply=False) or perform (apply=True) a search/replace
@@ -666,6 +782,11 @@ def search_replace(root, pattern, replacement, regex=False, apply=False,
         return _err("not_found", "项目目录不存在：%s" % root,
                     files=[], totalMatches=0, totalFiles=0)
     if regex:
+        if _regex_risky(pattern):
+            return _err("risky_regex",
+                        "这个正则可能导致回溯爆炸（如 (a+)+、.*.*），"
+                        "已拒绝执行，请改写后再试",
+                        files=[], totalMatches=0, totalFiles=0)
         try:
             rx = re.compile(pattern)
         except re.error as e:
@@ -685,27 +806,56 @@ def search_replace(root, pattern, replacement, regex=False, apply=False,
     files = []
     errors = []
     total_matches = 0
+    total_files = 0
+    skipped = 0
     preview_budget = 200
     backup_root = _s(backup_root) if apply else ""
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        # vc376: never descend symlinked dirs or read/write
+        # symlinked files -- a link inside the project pointing
+        # outside used to leak the outside file into the preview
+        # and get rewritten by apply.
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _SKIP_DIRS
+            and not os.path.islink(os.path.join(dirpath, d)))
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                skipped += 1
+                continue
+            real = os.path.realpath(full)
+            if real != root_real and not real.startswith(
+                    root_real + os.sep):
+                skipped += 1
+                continue
             try:
                 if os.path.getsize(full) > 2 * 1024 * 1024:
+                    skipped += 1
                     continue
                 with open(full, "rb") as fh:
                     raw = fh.read()
             except OSError:
+                skipped += 1
                 continue
             if b"\x00" in raw[:8192]:
+                skipped += 1
                 continue  # binary
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
+                skipped += 1
                 continue
-            matches = list(rx.finditer(text))
-            if not matches:
+            # vc381: count without storing every match (pattern
+            # "a" in a 2MB file built ~2M match objects); keep
+            # only the first few for preview.
+            matches = []
+            match_count = 0
+            for _m in rx.finditer(text):
+                match_count += 1
+                if len(matches) < 5:
+                    matches.append(_m)
+            if not match_count:
                 continue
             rel = os.path.relpath(full, root)
             preview = []
@@ -737,15 +887,38 @@ def search_replace(root, pattern, replacement, regex=False, apply=False,
                                        "error": "backup_failed: %s" % e})
                         continue
                 new_text = rx.sub(_repl, text)
-                with open(full, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(new_text)
-            files.append({"path": rel, "count": len(matches),
-                          "preview": preview})
-            total_matches += len(matches)
+                # vc376: atomic replace (temp + rename, mode kept)
+                # so a crash mid-write cannot truncate the file;
+                # per-file errors are reported, not fatal to the
+                # files already replaced.
+                try:
+                    tmp = full + ".pynova-tmp"
+                    with open(tmp, "w", encoding="utf-8",
+                              newline="") as fh:
+                        fh.write(new_text)
+                    try:
+                        os.chmod(tmp, os.stat(full).st_mode)
+                    except OSError:
+                        pass
+                    os.replace(tmp, full)
+                except OSError as e:
+                    errors.append({"path": rel,
+                                   "error": "write_failed: %s" % e})
+                    try:
+                        os.remove(full + ".pynova-tmp")
+                    except OSError:
+                        pass
+                    continue
+            # vc381: cap listed files; totals stay exact.
+            if len(files) < 1000:
+                files.append({"path": rel, "count": match_count,
+                              "preview": preview})
+            total_files += 1
+            total_matches += match_count
     return _ok(root=root, applied=bool(apply), regex=bool(regex),
-               files=files, totalFiles=len(files),
+               files=files, totalFiles=total_files,
                totalMatches=total_matches, errors=errors,
-               backupDir=backup_root)
+               skipped=skipped, backupDir=backup_root)
 
 
 # ---------------------------------------------------------------------------

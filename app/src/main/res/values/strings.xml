@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PyNova</string>
+    <string name="auto_service_desc">让 PyNova 脚本用 pynova_auto 自动点击、滑动、输入（pyautogui 平替）。不开启则脚本调用会明确报错。</string>
 </resources>

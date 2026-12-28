@@ -22,6 +22,17 @@ _closed = threading.Event()
 # appended by GuiActivity through _touch(). Plain list: appends
 # from the Java callback thread, pops from the game loop thread.
 _touch_queue = []
+_generation = None
+
+
+def _open_gui(json_text):
+    global _generation
+    _closed.clear()
+    try:
+        _generation = _bridge.openGui(json_text)
+    except Exception:
+        _generation = None
+    return _generation
 
 
 def _set_bridge(bridge):
@@ -97,8 +108,7 @@ class Window:
         if _bridge is None:
             raise RuntimeError("pynova_gui 只能在 PyNova 运行环境里用")
         _current = self
-        _closed.clear()
-        _bridge.openGui(_state_json())
+        _open_gui(_state_json())
         _closed.wait()
         _current = None
 
@@ -128,7 +138,10 @@ def _event(bid, value=""):
         w.callbacks[bid]()
 
 
-def _closed_window():
+def _closed_window(gen=None):
+    # Ignore stale destroys from a previous window (337).
+    if gen and _generation and int(gen) != int(_generation):
+        return
     _closed.set()
 
 

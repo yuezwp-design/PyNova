@@ -1855,6 +1855,14 @@ class Repl:
         self._block = []
         self._block_no = 0
 
+    def reset(self):
+        # Ctrl-C at the prompt: drop any half-typed block,
+        # keep the session and its variables.
+        self._console.resetbuffer()
+        self._more = False
+        self._block = []
+        return False
+
     def push(self, line):
         line = str(line)
         if not self._more:
@@ -1872,9 +1880,17 @@ class Repl:
             if e.code is not None and not isinstance(e.code, int):
                 _write_stderr(str(e.code) + "\n")
             more = False
+            # InteractiveConsole.push only resets its buffer on
+            # the normal path; a SystemExit (exit()/quit())
+            # leaves the line buffered, so the NEXT command was
+            # compiled together with it and died with
+            # "multiple statements found while compiling a
+            # single statement".
+            self._console.resetbuffer()
         except BaseException:
             _print_exception(*sys.exc_info())
             more = False
+            self._console.resetbuffer()
         self._more = bool(more)
         _flush_outputs()
         return self._more
@@ -1919,7 +1935,9 @@ def _parse_breakpoints(value, main_path, work_dir=None):
     else:
         entries = _to_str_list(value)
     main_abs = os.path.abspath(str(main_path))
-    for entry in entries:
+    # vc378: cap entries; a pasted 1..100000 list parsed and
+    # stored every line for no benefit.
+    for entry in entries[:1000]:
         text = str(entry).strip()
         if not text:
             continue
@@ -1943,7 +1961,21 @@ def _parse_breakpoints(value, main_path, work_dir=None):
 
 
 def _safe_repr(value, limit=160):
+    # vc376: repr() of a huge list/dict/str built the whole
+    # string before truncation (pause panel could OOM on the
+    # very variable being inspected). Summarise big containers
+    # by length + a bounded head instead.
     try:
+        if isinstance(value, (list, tuple, set, frozenset, dict)) \
+                and len(value) > 20:
+            head = repr(list(value)[:5]) if not isinstance(
+                value, dict) else repr(
+                dict(list(value.items())[:5]))
+            text = "%s(len=%d) %s..." % (
+                type(value).__name__, len(value), head[:100])
+            return text[:limit]
+        if isinstance(value, (str, bytes)) and len(value) > limit:
+            return repr(value[:limit]) + "...(len=%d)" % len(value)
         text = repr(value)
     except Exception:
         text = "<%s object>" % type(value).__name__
@@ -1956,7 +1988,10 @@ def _safe_repr(value, limit=160):
 def _summarize_vars(mapping, skip_names=(), limit=60):
     items = []
     try:
-        names = sorted(mapping.keys(), key=lambda n: str(n))
+        # vc378: only `limit` rows are shown; sorting 100k
+        # globals on every pause was pure latency.
+        names = sorted(list(mapping.keys())[:2000],
+                       key=lambda n: str(n))
     except Exception:
         return items
     for name in names:

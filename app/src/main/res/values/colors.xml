@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Desktop script widget (vc357): colours were hard-coded
+         light in the layout/drawables, so the widget stayed a
+         white slab on dark launchers. Night variants live in
+         values-night/colors.xml. -->
+    <color name="widget_bg">#F7F7F5</color>
+    <color name="widget_border">#E3E0D8</color>
+    <color name="widget_text">#24262B</color>
+    <color name="widget_sub">#7A7C74</color>
+    <color name="widget_accent">#A18B4E</color>
+    <color name="widget_run_text">#FFFFFF</color>
+</resources>
