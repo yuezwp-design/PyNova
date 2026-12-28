@@ -28,6 +28,10 @@ public class RunnerService extends Service {
     /** Set by bridge.closeGui() (tkinter destroy()); GuiActivity
      *  polls and finishes itself. */
     public static volatile boolean guiCloseRequested = false;
+    // Batch337: window generation so a stale onDestroy from the
+    // previous GUI/game window cannot close the next one
+    // (sequential game -> kivy in one script exited instantly).
+    public static volatile int guiGeneration = 0;
     public static final int MSG_RUN = 1;
     public static final int MSG_REPL_START = 2;
     public static final int MSG_REPL_LINE = 3;
@@ -37,6 +41,8 @@ public class RunnerService extends Service {
     public static final int MSG_DEBUG_RUN = 6;
     /** Bundle "command": continue / step / next / return / stop. */
     public static final int MSG_DEBUG_CMD = 7;
+    /** Ctrl-C at REPL prompt: drop half-typed block, keep session. */
+    public static final int MSG_REPL_RESET = 8;
 
     public static final int MSG_OUTPUT = 101;
     public static final int MSG_INPUT_REQUEST = 102;
@@ -46,8 +52,29 @@ public class RunnerService extends Service {
     public static final int MSG_DEBUG_PAUSE = 105;
 
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
+    // vc376: both queues were unbounded -- a stuck program (never
+    // reading stdin) plus type-ahead / AI-fed input, or repeated
+    // debug step taps while paused, grew them without limit in
+    // the :run process. Bounded offer drops the oldest line and
+    // reports how many were dropped; EOF is never dropped.
+    static final int INPUT_QUEUE_CAP = 512;
+    static final int DEBUG_QUEUE_CAP = 64;
     private final BlockingQueue<String> inputQueue = new LinkedBlockingQueue<>();
     private final BlockingQueue<String> debugQueue = new LinkedBlockingQueue<>();
+
+    /** Offer keeping at most cap entries; returns dropped count.
+     *  The EOF sentinel evicts older input instead of being lost:
+     *  losing it would hang input() forever instead of EOFError. */
+    static int offerBounded(BlockingQueue<String> q, String item,
+                            int cap) {
+        int dropped = 0;
+        while (q.size() >= cap) {
+            if (q.poll() == null) break;
+            dropped++;
+        }
+        q.offer(item);
+        return dropped;
+    }
     private volatile boolean debugPaused;
     private volatile Messenger client;
     // Owner of the run currently executing on exec (single thread).
@@ -156,14 +183,17 @@ public class RunnerService extends Service {
          *  State travels through this static holder: polling the
          *  Python module from GuiActivity returned an empty item
          *  list on real devices (blank window, Yue screenshot). */
-        public void openGui(String json) {
+        public int openGui(String json) {
             guiCloseRequested = false;
+            int gen = ++guiGeneration;
             guiStateJson = json == null ? "" : json;
             android.content.Intent intent = new android.content.Intent(
                     RunnerService.this, GuiActivity.class);
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.putExtra("gui_state", guiStateJson);
+            intent.putExtra("gui_gen", gen);
             startActivity(intent);
+            return gen;
         }
 
         public void updateGui(String json) {
@@ -284,7 +314,8 @@ public class RunnerService extends Service {
                 case MSG_DEBUG_CMD: {
                     String command = data.getString("command", "continue");
                     if (debugPaused) {
-                        debugQueue.offer(command);
+                        offerBounded(debugQueue, command,
+                                DEBUG_QUEUE_CAP);
                     } else if ("stop".equals(command)
                             && (sender == null
                                     || sameClient(sender, activeClient))) {
@@ -351,8 +382,25 @@ public class RunnerService extends Service {
                             send(MSG_OUTPUT, b -> b.putString("text", "错误: " + t + "\n"));
                         }
                         final boolean m = more;
+                        // Bridge output is coalesced for 30ms; the
+                        // prompt must not overtake it, or it lands
+                        // before the result (">>> 42" on one line).
+                        flushOutputBuffer();
                         send(MSG_OUTPUT, b -> b.putString("text", m ? "... " : ">>> "));
                         send(MSG_REPL_MORE, b -> b.putBoolean("more", m));
+                    });
+                    break;
+                }
+                case MSG_REPL_RESET: {
+                    final Messenger owner = sender;
+                    exec.execute(() -> {
+                        if (owner != null && replClient != null
+                                && !sameClient(owner, replClient)) return;
+                        try {
+                            if (repl != null) repl.callAttr("reset");
+                        } catch (Throwable ignored) {}
+                        send(MSG_REPL_MORE,
+                                b -> b.putBoolean("more", false));
                     });
                     break;
                 }
@@ -364,8 +412,16 @@ public class RunnerService extends Service {
                             || sameClient(sender, activeClient)
                             || (activeClient == null
                                     && sameClient(sender, replClient))) {
-                        inputQueue.offer(data.getBoolean("eof", false)
-                                ? "\u0000EOF" : data.getString("text", ""));
+                        int droppedIn = offerBounded(inputQueue,
+                                data.getBoolean("eof", false)
+                                        ? "\u0000EOF"
+                                        : data.getString("text", ""),
+                                INPUT_QUEUE_CAP);
+                        if (droppedIn > 0) {
+                            send(MSG_OUTPUT, b -> b.putString("text",
+                                    "[输入过多，已丢弃最早的 "
+                                            + droppedIn + " 行]\n"));
+                        }
                     }
                     break;
                 case MSG_STOP:

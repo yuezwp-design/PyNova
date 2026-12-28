@@ -146,7 +146,7 @@ public class SymbolBarActivity extends Activity {
                 new android.widget.ImageView(this);
         handle.setImageResource(R.drawable.ic_drag);
         handle.setColorFilter(Ui.FAINT);
-        handle.setContentDescription("拖动排序");
+        handle.setContentDescription(I18n.t(this, "拖动排序"));
         int hp = Ui.dp(this, 10);
         handle.setPadding(hp, hp, hp, hp);
         row.addView(handle, Ui.lp(Ui.dp(this, 44),
@@ -226,6 +226,9 @@ public class SymbolBarActivity extends Activity {
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL: {
+                        if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                            v.performClick();
+                        }
                         float dy = e.getRawY() - startY;
                         row.setAlpha(1f);
                         row.setElevation(0);
@@ -314,10 +317,10 @@ public class SymbolBarActivity extends Activity {
         pick.setClickable(true);
         Ui.addRipple(pick, 12);
         Runnable refresh = () -> {
-            type.setText(label + "："
+            type.setText(I18n.t(this, label + "："
                     + ("insert".equals(typeHolder[0]) ? "插入文本"
                     : "action".equals(typeHolder[0]) ? "功能" : "无")
-                    + "（点切换）");
+                    + "（点切换）"));
             insert.setVisibility("insert".equals(typeHolder[0])
                     ? View.VISIBLE : View.GONE);
             pick.setVisibility("action".equals(typeHolder[0])

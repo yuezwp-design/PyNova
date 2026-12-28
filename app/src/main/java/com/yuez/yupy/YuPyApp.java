@@ -279,8 +279,25 @@ public class YuPyApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // WebView data dir is locked per directory: main process
+        // (built-in browser) and :run process (pynova_browser)
+        // must not share it, or whichever opens second crashes.
+        // Must run before any WebView is created in this process.
+        if (Build.VERSION.SDK_INT >= 28) {
+            String proc = Application.getProcessName();
+            if (proc != null && !proc.equals(getPackageName())) {
+                String suffix = proc.substring(
+                        Math.min(proc.length(), getPackageName().length()))
+                        .replaceAll("[^A-Za-z0-9_]", "_");
+                if (suffix.isEmpty()) suffix = "_sub";
+                try {
+                    android.webkit.WebView.setDataDirectorySuffix(suffix);
+                } catch (Throwable ignored) {}
+            }
+        }
         CrashLog.install(this);
         OrtBridge.init(this);
+        BrowserBridge.init(this);
         // Python only starts in the :run process, so user code can be
         // hard-stopped by killing that process without touching the editor.
         if (isRunProcess()) {
@@ -297,12 +314,27 @@ public class YuPyApp extends Application {
                 TempFiles.dir(this);
             } catch (Exception ignored) {
             }
+            // vc367: process death mid Pip install left staging
+            // trees in cache forever; sweep stale ones here.
+            PipCore.sweepStaleStaging(this);
         }, "yupy-temp-cleanup").start();
         // Non-Chinese dictionary warm-up after the first frame
         // has had a chance to draw (perf audit P2-11); Chinese
         // UI returns immediately inside preload.
         new Handler(Looper.getMainLooper()).postDelayed(
                 () -> I18n.preload(this), 1500);
+        // vc362: after an overwrite install the launcher
+        // re-inflates widgets from the initial layout
+        // ("选择脚本") and no APPWIDGET_UPDATE arrives, so a
+        // bound widget looked unbound until reconfigured.
+        // Re-render every placed widget on app start;
+        // updateAllWidgets existed but was never called.
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                ScriptWidgetProvider.updateAllWidgets(this);
+            } catch (Exception ignored) {
+            }
+        }, 800);
         registerActivityLifecycleCallbacks(
                 new ActivityLifecycleCallbacks() {
                     @Override

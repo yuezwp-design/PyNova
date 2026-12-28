@@ -118,25 +118,57 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams subP = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         subP.topMargin = Ui.dp(this, 2);
-        // Always added, hidden in compact height: split-screen
-        // drags change height without an orientation flip, so
-        // the old baked add/skip kept the subtitle in a short
-        // pane (or missing in a tall one) until recreate.
-        settingsSubtitle.setVisibility(Ui.isCompactHeight(this)
-                ? android.view.View.GONE
-                : android.view.View.VISIBLE);
         titles.addView(settingsSubtitle, subP);
+        // Compact height (phone landscape): the subtitle used
+        // to vanish and the wide top bar was one short title
+        // over a blank strip (vc359 landscape audit). Keep it,
+        // on the title's line instead of under it, so the bar
+        // stays 44dp and the category context stays visible.
+        // Re-derived on layout: split-screen drags change
+        // height without an orientation flip.
+        Runnable titlesLayout360 = () -> {
+            boolean compact360 = Ui.isCompactHeight(this);
+            int want360 = compact360
+                    ? LinearLayout.HORIZONTAL
+                    : LinearLayout.VERTICAL;
+            if (titles.getOrientation() != want360) {
+                titles.setOrientation(want360);
+                // Title must wrap in the horizontal tier or it
+                // measures full-width and squeezes the subtitle
+                // to zero (vc360 first device shot).
+                LinearLayout.LayoutParams tp360 =
+                        (LinearLayout.LayoutParams)
+                                settingsTitle.getLayoutParams();
+                if (tp360 == null) {
+                    tp360 = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                }
+                tp360.width = compact360
+                        ? ViewGroup.LayoutParams.WRAP_CONTENT
+                        : ViewGroup.LayoutParams.MATCH_PARENT;
+                settingsTitle.setLayoutParams(tp360);
+                LinearLayout.LayoutParams sp360 =
+                        (LinearLayout.LayoutParams)
+                                settingsSubtitle.getLayoutParams();
+                if (compact360) {
+                    sp360.width = 0;
+                    sp360.weight = 1;
+                    sp360.topMargin = 0;
+                    sp360.setMarginStart(Ui.dp(this, 10));
+                } else {
+                    sp360.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    sp360.weight = 0;
+                    sp360.topMargin = Ui.dp(this, 2);
+                    sp360.setMarginStart(0);
+                }
+                settingsSubtitle.setLayoutParams(sp360);
+            }
+        };
+        titlesLayout360.run();
         bar.addOnLayoutChangeListener(
                 (sv293, sl293, st293, sr293, sb293,
-                        sol293, sot293, sor293, sob293) -> {
-                    int subVis293 = Ui.isCompactHeight(this)
-                            ? android.view.View.GONE
-                            : android.view.View.VISIBLE;
-                    if (settingsSubtitle.getVisibility()
-                            != subVis293) {
-                        settingsSubtitle.setVisibility(subVis293);
-                    }
-                });
+                        sol293, sot293, sor293, sob293) ->
+                        titlesLayout360.run());
         // Full title/subtitle always in content descriptions,
         // however often the text changes (ellipsis + tap = full).
         android.text.TextWatcher descSync = new android.text.TextWatcher() {
@@ -390,7 +422,7 @@ public class SettingsActivity extends Activity {
         // Each style area opens its own page with real previews.
         list.addView(section("主题", true));
         LinearLayout themeGroup = group();
-        themeGroup.addView(chipRow(R.drawable.ic_eye, "整体主题", "",
+        themeGroup.addView(chipRow(R.drawable.ic_layout, "整体主题", "",
                 new String[]{"跟随系统", "浅色", "深色"},
                 "system".equals(prefs.themeMode()) ? 0
                         : "light".equals(prefs.themeMode()) ? 1 : 2,
@@ -435,10 +467,10 @@ public class SettingsActivity extends Activity {
         // users about what turning it off does.
         landGroup.addView(switchRow(R.drawable.ic_layout_row, "横屏 / 宽屏布局",
                 "开启后横屏显示，宽屏（≥600dp）启用分栏",
-                prefs.landscapeVersion(), v -> { prefs.setLandscapeVersion(v); Ui.recreateForTheme(this); }));
+                prefs.landscapeVersion(), v -> { prefs.setLandscapeVersion(v); YuPyApp.applyOrientation(this); }));
         landGroup.addView(insetDivider());
         landGroup.addView(switchRow(R.drawable.ic_lock, "禁止自动旋转", "",
-                prefs.lockRotation(), v -> { prefs.setLockRotation(v); Ui.recreateForTheme(this); }));
+                prefs.lockRotation(), v -> { prefs.setLockRotation(v); YuPyApp.applyOrientation(this); }));
         list.addView(landGroup);
         list.addView(section("编辑器主题", false));
         LinearLayout themeRow = Ui.row(this);
@@ -479,7 +511,7 @@ public class SettingsActivity extends Activity {
         card.setBackground(selected
                 ? Ui.bgStrokeWidth(Ui.CARD, Ui.BLUE_DARK, Ui.R_CARD, 2f, this)
                 : Ui.bgStrokeWidth(Ui.CARD, Ui.panelBorder(), Ui.R_CARD, 1.5f, this));
-        card.setContentDescription(title + (selected ? "，当前" : ""));
+        card.setContentDescription(I18n.t(this, title + (selected ? "，当前" : "")));
         LinearLayout head = Ui.row(this);
         TextView t = Ui.text(this, title, 15, Ui.TEXT, true);
         head.addView(t, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -784,7 +816,7 @@ public class SettingsActivity extends Activity {
         search.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
                 Ui.dp(this, 12), Ui.dp(this, 10));
         search.setMinHeight(Ui.dp(this, 44));
-        search.setContentDescription("搜索字体");
+        search.setContentDescription(I18n.t(this, "搜索字体"));
         TextView clear = Ui.text(this, "清除", 13, Ui.BLUE_DARK, true);
         clear.setGravity(Gravity.CENTER);
         clear.setMinHeight(Ui.dp(this, 44));
@@ -1013,10 +1045,9 @@ public class SettingsActivity extends Activity {
                     themeMock(c, Ui.luminance(c[0]) < 0.18,
                             parseHex(o.optString("keyword"), 0),
                             parseHex(o.optString("string"), 0),
-                            parseHex(o.optString("number"), 0)), () -> {
-                        prefs.setActiveCustomTheme(name);
-                        Ui.recreateForTheme(this);
-                    }, anchor -> showCustomThemeActions(
+                            parseHex(o.optString("number"), 0)),
+                    () -> enableCustomTheme(themeObj, name),
+                    anchor -> showCustomThemeActions(
                             anchor, themeObj, name, selected)));
         }
         LinearLayout actions = group();
@@ -1039,6 +1070,22 @@ public class SettingsActivity extends Activity {
                     }));
         }
         list.addView(actions);
+    }
+
+    /** vc358: enabling a custom theme also moves the shell
+     *  mode to the theme's polarity, so it takes effect at
+     *  once instead of being held back by the polarity guard
+     *  in Ui.setPalette (dark custom + 浅色 shell). */
+    private void syncThemeModeToCustom(org.json.JSONObject o) {
+        int bg = parseHex(o.optString("bg"), Ui.BG);
+        prefs.setThemeMode(Ui.luminance(bg) < 0.18
+                ? "dark" : "light");
+    }
+    private void enableCustomTheme(org.json.JSONObject o,
+                                   String name) {
+        prefs.setActiveCustomTheme(name);
+        syncThemeModeToCustom(o);
+        Ui.recreateForTheme(this);
     }
 
     private int parseHex(String hex, int fallback) {
@@ -1155,6 +1202,9 @@ public class SettingsActivity extends Activity {
         analysisGroup.addView(switchRow(R.drawable.ic_code, "显示重构建议", "函数太长、参数太多",
                 prefs.analysis(Analyzer.REFACTOR), v -> prefs.setAnalysis(Analyzer.REFACTOR, v)));
         analysisGroup.addView(insetDivider());
+        analysisGroup.addView(switchRow(R.drawable.ic_text, "行太长提示", "默认关闭",
+                prefs.lineTooLong(), v -> prefs.setLineTooLong(v)));
+        analysisGroup.addView(insetDivider());
         analysisGroup.addView(seekRow(R.drawable.ic_text, "最大行长", "代码分析参数，超过提示",
                 60, 160, prefs.maxLineLength(), v -> prefs.setMaxLineLength(v)));
         // Disabled issue messages (from the editor detail dialog):
@@ -1203,6 +1253,12 @@ public class SettingsActivity extends Activity {
         list.addView(analysisGroup);
     }
 
+    /** vc376: a directory "exists" too -- it passed validation
+     *  and the terminal then died with a raw exec error. */
+    static boolean isUsableShell(java.io.File f) {
+        return f != null && f.isFile() && f.canExecute();
+    }
+
     private String pipSourceName() {
         for (String[] src : PipCore.SOURCES) {
             if (src[0].equals(prefs.pipSource())) return src[1];
@@ -1237,8 +1293,13 @@ public class SettingsActivity extends Activity {
         sysGroup.addView(valueRow(R.drawable.ic_code, "解释器名称", "解释器页显示的名字",
                 prefs.interpreterName(), v -> Ui.showInputDialog(this, "解释器名称",
                         "如 PyNova Python " + BuildConfig.PY_VERSION, prefs.interpreterName(), "保存",
-                        value -> value.trim().isEmpty() ? "解释器名称不能为空" : null, value -> {
-                            if (!value.trim().isEmpty()) {
+                        value -> value.trim().isEmpty()
+                                ? "解释器名称不能为空"
+                                : value.trim().length() > 40
+                                        ? "解释器名称最多 40 字" : null,
+                        value -> {
+                            if (!value.trim().isEmpty()
+                                    && value.trim().length() <= 40) {
                                 prefs.setInterpreterName(value.trim());
                                 recreate();
                             }
@@ -1252,13 +1313,15 @@ public class SettingsActivity extends Activity {
                         "/system/bin/sh", prefs.shellPath(), "保存", value -> {
                             String path = value.trim();
                             if (path.isEmpty()) path = "/system/bin/sh";
-                            return new java.io.File(path).exists() ? null
-                                    : "这个路径不存在，没有保存";
+                            return isUsableShell(
+                                    new java.io.File(path)) ? null
+                                    : "这个路径不是可执行的 shell 文件，没有保存";
                         }, value -> {
                             String path = value.trim();
                             if (path.isEmpty()) path = "/system/bin/sh";
-                            if (!new java.io.File(path).exists()) {
-                                Ui.notice(this, "这个路径不存在，没有保存");
+                            if (!isUsableShell(new java.io.File(path))) {
+                                Ui.notice(this,
+                                        "这个路径不是可执行的 shell 文件，没有保存");
                                 return;
                             }
                             prefs.setShellPath(path);
@@ -1528,6 +1591,12 @@ public class SettingsActivity extends Activity {
         Ui.showMenu(this, anchor, weight ? "字重" : "行高", items, false);
     }
     private void importFont() {
+        // vc373: pendingFontScope was in-memory only; process
+        // death in the picker reset it to "both" and a
+        // code-only font suddenly applied to the UI too.
+        getSharedPreferences("yupy", MODE_PRIVATE).edit()
+                .putString("pending_font_scope", pendingFontScope)
+                .apply();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -1537,7 +1606,11 @@ public class SettingsActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != 4107 || resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        final String scope = pendingFontScope;
+        final String scope = getSharedPreferences("yupy",
+                MODE_PRIVATE).getString("pending_font_scope",
+                        pendingFontScope);
+        getSharedPreferences("yupy", MODE_PRIVATE).edit()
+                .remove("pending_font_scope").apply();
         exec.execute(() -> {
             java.io.File tmp = null;
             try {
@@ -1632,10 +1705,8 @@ public class SettingsActivity extends Activity {
         java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
         items.add(new Ui.MenuItem(R.drawable.ic_check,
                 activeTheme ? "正在使用" : "启用",
-                activeTheme ? "当前" : null, () -> {
-            prefs.setActiveCustomTheme(name);
-            Ui.recreateForTheme(this);
-        }));
+                activeTheme ? "当前" : null,
+                () -> enableCustomTheme(o, name)));
         items.add(new Ui.MenuItem(R.drawable.ic_edit, "编辑",
                 null, () -> designTheme(o)));
         items.add(new Ui.MenuItem(R.drawable.ic_share, "分享",
@@ -1697,9 +1768,23 @@ public class SettingsActivity extends Activity {
                 }, value -> {
                     try {
                         if (value.length() > 65536) throw new Exception("too large");
-                        org.json.JSONObject o = new org.json.JSONObject(value.trim());
-                        if (!validCustomTheme(o)) throw new Exception("bad theme");
-                        if (o.optString("name").isEmpty()) o.put("name", "导入主题");
+                        org.json.JSONObject raw = new org.json.JSONObject(value.trim());
+                        if (!validCustomTheme(raw)) throw new Exception("bad theme");
+                        // vc373: store only whitelisted fields;
+                        // unknown nested fields used to persist
+                        // verbatim and could push a later
+                        // style-pack backup past its size cap.
+                        org.json.JSONObject o = new org.json.JSONObject();
+                        o.put("name", raw.optString("name").trim()
+                                .isEmpty() ? "导入主题"
+                                : raw.optString("name").trim());
+                        for (String k : new String[]{"bg", "card",
+                                "text", "accent", "keyword",
+                                "string", "number"}) {
+                            if (raw.opt(k) instanceof String) {
+                                o.put(k, raw.optString(k).trim());
+                            }
+                        }
                         org.json.JSONArray cur = customArray();
                         org.json.JSONArray next = new org.json.JSONArray();
                         for (int i = 0; i < cur.length(); i++) {
@@ -1708,8 +1793,7 @@ public class SettingsActivity extends Activity {
                         }
                         next.put(o);
                         prefs.setCustomThemes(next.toString());
-                        prefs.setActiveCustomTheme(o.optString("name"));
-                        Ui.recreateForTheme(this);
+                        enableCustomTheme(o, o.optString("name"));
                     } catch (Exception e) { Ui.notice(this, "主题 JSON 格式不对"); }
                 })));
         if (!prefs.activeCustomTheme().isEmpty()) {
@@ -1787,7 +1871,7 @@ public class SettingsActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             if (i > 0) {
                 View swatch = new View(this);
-                swatch.setContentDescription(labels[i] + "颜色预览");
+                swatch.setContentDescription(I18n.t(this, labels[i] + "颜色预览"));
                 Runnable paint = () -> {
                     String v = input.getText().toString().trim();
                     int color = isHexColor(v)
@@ -1914,6 +1998,7 @@ public class SettingsActivity extends Activity {
             next.put(draft);
             prefs.setCustomThemes(next.toString());
             prefs.setActiveCustomTheme(draft.optString("name"));
+            syncThemeModeToCustom(draft);
             Ui.notice(this, "主题已保存并启用");
             Ui.recreateForTheme(this);
         } catch (Exception e) { Ui.notice(this, "主题保存失败"); }
@@ -2016,8 +2101,8 @@ public class SettingsActivity extends Activity {
                         : Ui.bg(Ui.TRACK, 8, this));
                 chips[i].setTextColor(selected
                         ? Ui.contrastText(Ui.BLUE) : Ui.TEXT);
-                chips[i].setContentDescription(chipLabels[i]
-                        + (selected ? "（当前）" : ""));
+                chips[i].setContentDescription(I18n.t(this, chipLabels[i]
+                        + (selected ? "（当前）" : "")));
             }
         };
         for (int i = 0; i < chips.length; i++) {
@@ -2210,7 +2295,14 @@ public class SettingsActivity extends Activity {
                     || editorTheme == null || landscape == null
                     || lockRot == null) return false;
             if (!oneOf(editorTheme, "follow", "light", "dark")) return false;
-            if (!oneOf(language, "system","zh","en","ja","ko","es","fr","de","ru","ar","pt","hi","id","vi","th","tr","it","nl","pl","uk","fa","ur")) return false;
+            // vc341: whitelist derived from I18n.LANGUAGES --
+            // the hand-copied list missed zh-TW, so a pack
+            // exported under 繁體中文 could never be imported.
+            boolean langOk = false;
+            for (String[] l : I18n.LANGUAGES) {
+                if (l[0].equals(language)) langOk = true;
+            }
+            if (!langOk) return false;
             boolean styleOk = false;
             for (String[] st : Ui.STYLES) if (st[0].equals(style)) styleOk = true;
             if (!styleOk) return false;
@@ -2248,6 +2340,11 @@ public class SettingsActivity extends Activity {
             String active = strictString(o, "activeCustomTheme",
                     themes == null ? prefs.activeCustomTheme() : "");
             if (active == null) return false;
+            // vc365 batch5: theme names are stored trimmed;
+            // an active name with stray spaces (exported from
+            // a hand-edited pack) never matched and the whole
+            // pack was refused on re-import.
+            active = active.trim();
             if (themes != null) {
                 if (themes.length() > 64) return false;
                 java.util.Set<String> names = new java.util.HashSet<>();
@@ -2262,7 +2359,11 @@ public class SettingsActivity extends Activity {
                     org.json.JSONObject c = new org.json.JSONObject();
                     c.put("name", nm);
                     for (String k : new String[]{"bg","card","text","accent","keyword","string","number"}) {
-                        if (t.opt(k) instanceof String) c.put(k, t.optString(k));
+                        // vc365 batch5: validColor trims before
+                        // checking, so " #112233 " passed but was
+                        // stored untrimmed and never parsed.
+                        if (t.opt(k) instanceof String)
+                            c.put(k, t.optString(k).trim());
                     }
                     clean.put(c);
                 }
@@ -2289,7 +2390,10 @@ public class SettingsActivity extends Activity {
                             .append("vertical".equals(buttons)
                                     ? "纵排" : "横排")
                             .append("\n字重：").append(weight)
-                            .append(" · 行高：").append(line)
+                            .append(" · 行高：")
+                            .append(String.format(
+                                    java.util.Locale.ROOT,
+                                    "%.2f", line))
                             .append("\n编辑器主题：")
                             .append("follow".equals(editorTheme)
                                     ? "跟随" : "light".equals(editorTheme)
@@ -2309,8 +2413,15 @@ public class SettingsActivity extends Activity {
                             .append(lockRot ? "开" : "关");
                     if (o.has("customFontIncluded")
                             && !o.optBoolean("customFontIncluded", true)) {
-                        summary.append("\n注意：包内不含自定义字体文件，"
-                                + "字体将回退默认");
+                        // vc373: with a custom font already on
+                        // this device it stays in use; only a
+                        // device without one falls back.
+                        summary.append(prefs.customFontPath()
+                                .isEmpty()
+                                ? "\n注意：包内不含自定义字体文件，"
+                                        + "字体将回退默认"
+                                : "\n注意：包内不含自定义字体文件，"
+                                        + "将继续使用本机已导入的字体");
                     }
                 }
                 return true;
@@ -2482,11 +2593,12 @@ public class SettingsActivity extends Activity {
                             v.setMaxWidth(wantL21);
                         }
                     });
-            v.setContentDescription(value + "，长按看全文");
+            v.setContentDescription(I18n.t(this, value + "，长按看全文"));
             // Landscape19: the long-press target was only as
             // tall as the (possibly one-line) value text.
             v.setMinHeight(Ui.dp(this, 44));
-            v.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            v.setGravity(android.view.Gravity.CENTER_VERTICAL
+                    | android.view.Gravity.END);
             v.setOnLongClickListener(x -> {
                 Ui.showInfoDialog(this, label, value);
                 return true;
@@ -2521,8 +2633,16 @@ public class SettingsActivity extends Activity {
         TextView labelView = Ui.text(this, label, 14, Ui.TEXT, false);
         labelView.setMaxLines(2);
         labelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        labelView.setContentDescription(label);
-        texts.addView(labelView);
+        labelView.setContentDescription(I18n.t(this, label));
+        // vc341 RTL: wrap-width label/sub inside the weighted
+        // column left-aligned against the value at the row
+        // end (Arabic appearance page: "Theme" overlapped
+        // the theme name). Full column width + START gravity
+        // mirrors correctly in RTL and is unchanged in LTR.
+        labelView.setGravity(android.view.Gravity.START);
+        texts.addView(labelView, Ui.lp(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         final TextView[] subRefL19 = new TextView[1];
         if (sub != null && !sub.isEmpty()) {
             TextView s = Ui.text(this, sub, 12, Ui.MUTED, false);
@@ -2533,7 +2653,8 @@ public class SettingsActivity extends Activity {
             // Keep one line there, two elsewhere.
             s.setMaxLines(Ui.isCompactHeight(this) ? 1 : 2);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            s.setContentDescription(sub);
+            s.setContentDescription(I18n.t(this, sub));
+            s.setGravity(android.view.Gravity.START);
             LinearLayout.LayoutParams p = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             p.topMargin = Ui.dp(this, 2);

@@ -34,8 +34,6 @@ final class Snippets {
             {"列表", "列表推导式", "[x for x in $0]\n"},
             {"列表", "dict.get", "data.get('$0', '')\n"},
             {"文件", "with 写文件", "with open('$0', 'w', encoding='utf-8') as f:\n    f.write(text)\n"},
-            {"文件", "读文件", "with open('$0', encoding='utf-8') as f:\n    text = f.read()\n"},
-            {"文件", "写文件", "with open('$0', 'w', encoding='utf-8') as f:\n    f.write(text)\n"},
             {"字符", "find 查找位置", "text.find('$0')\n"},
             {"字符", "split", "parts = text.split('$0')\n"},
             {"字符", "join", "text = '$0'.join(parts)\n"},

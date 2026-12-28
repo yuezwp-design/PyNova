@@ -69,10 +69,10 @@ public class SnippetsActivity extends Activity {
     private String searchScope = "全局";
     // Lowercase search index for the builtins, built once:
     // visible() used to toLowerCase title+code+category of all
-    // 311 snippets on every search keystroke.
+    // 300 snippets on every search keystroke.
     private static String[][] builtinLower;
     // Cached builtin row arrays {cat,title,code,key}: visible()
-    // rebuilt all 311 (plus a key concat each) on every refresh
+    // rebuilt all 300 (plus a key concat each) on every refresh
     // and search keystroke. Rows never mutate item arrays;
     // overridden builtins still get a fresh array below.
     private static String[][] builtinItems;
@@ -315,7 +315,7 @@ public class SnippetsActivity extends Activity {
         // beside the input; tapping it now focuses search.
         searchIcon.setClickable(true);
         Ui.addRipple(searchIcon, 999);
-        searchIcon.setContentDescription("搜索");
+        searchIcon.setContentDescription(I18n.t(this, "搜索"));
         searchIcon.setOnClickListener(vIcon16 -> {
             search.requestFocus();
             android.view.inputmethod.InputMethodManager imm16 =
@@ -340,7 +340,7 @@ public class SnippetsActivity extends Activity {
         scopeBtn.setMinHeight(Ui.dp(this, 44));
         scopeBtn.setMinWidth(Ui.dp(this, 44));
         scopeBtn.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
-        scopeBtn.setContentDescription("搜索范围");
+        scopeBtn.setContentDescription(I18n.t(this, "搜索范围"));
         scopeBtn.setClickable(true);
         Ui.addRipple(scopeBtn, 6);
         scopeBtn.setOnClickListener(v -> {
@@ -410,6 +410,10 @@ public class SnippetsActivity extends Activity {
         buildChips();
 
         ScrollView scroll = new ScrollView(this);
+        // vc355: bottom/top fade so a half-cut last row reads
+        // as "more below", not as a clipped card edge.
+        scroll.setVerticalFadingEdgeEnabled(true);
+        scroll.setFadingEdgeLength(Ui.dp(this, 28));
         scroll.setOnScrollChangeListener(
                 (v, x, y, ox, oy) -> maybeBuildMore());
         listScroll = scroll;
@@ -706,7 +710,7 @@ public class SnippetsActivity extends Activity {
         manageBar.setVisibility(manageMode ? View.VISIBLE : View.GONE);
         if (!manageMode) return;
         int n = selectedKeys.size();
-        manageCount.setText("已选 " + n + " 条");
+        manageCount.setText(I18n.t(this, "已选 " + n + " 条"));
         boolean any = n > 0;
         for (TextView b : new TextView[]{manageShare, manageDelete}) {
             b.setEnabled(any);
@@ -746,9 +750,9 @@ public class SnippetsActivity extends Activity {
         // "N / 共 M 条", unfiltered just the total; the title-side
         // total is hidden to stop saying the same number twice.
         if (totalView != null) totalView.setVisibility(View.GONE);
-        countView.setText(items.size() == total
+        countView.setText(I18n.t(this, items.size() == total
                 ? "共 " + total + " 条"
-                : items.size() + " / 共 " + total + " 条");
+                : items.size() + " / 共 " + total + " 条"));
         list.removeAllViews();
         if (items.isEmpty()) {
             list.addView(Ui.emptyState(this, R.drawable.ic_book, "没有找到代码",
@@ -848,8 +852,8 @@ public class SnippetsActivity extends Activity {
         preview.setSingleLine(!previewFull);
         if (previewFull) preview.setMaxLines(6);
         preview.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        preview.setContentDescription(previewFull && !manageMode
-                ? "点按看全文：" + firstLine : firstLine);
+        preview.setContentDescription(I18n.t(this, previewFull && !manageMode
+                ? "点按看全文：" + firstLine : firstLine));
         if (previewFull && !manageMode) {
             // Audit P2-115: full preview still ellipsizes at 6
             // lines and the only way to the full text was the
@@ -904,7 +908,7 @@ public class SnippetsActivity extends Activity {
             saveState();
             star.setImageResource(nowFav
                     ? R.drawable.ic_star_filled : R.drawable.ic_star);
-            star.setContentDescription(nowFav ? "取消收藏" : "收藏置顶");
+            star.setContentDescription(I18n.t(this, nowFav ? "取消收藏" : "收藏置顶"));
             // Sorting applies on next open/search; say so instead
             // of looking like nothing happened (274, audit P2-120).
             // Landscape18: no Toast anywhere; same in-app
@@ -916,12 +920,12 @@ public class SnippetsActivity extends Activity {
         // Landscape22: in manage mode the checkbox state
         // was visual only; the row description now
         // carries 已选/未选 and updates on toggle below.
-        row.setContentDescription(item[0] + "，" + item[1]
+        row.setContentDescription(I18n.t(this, item[0] + "，" + item[1]
                 + (manageMode && item.length <= 3
                         ? (selectedKeys.contains(
                                 customKey(item))
                                 ? "，已选" : "，未选")
-                        : ""));
+                        : "")));
         Ui.addRipple(row, 0);
         row.setClickable(true);
         row.setMinimumHeight(Ui.dp(this, 48));
@@ -948,9 +952,9 @@ public class SnippetsActivity extends Activity {
                             ? R.drawable.ic_checkbox
                             : R.drawable.ic_square);
                 }
-                v.setContentDescription(item[0] + "，"
+                v.setContentDescription(I18n.t(this, item[0] + "，"
                         + item[1]
-                        + (nowSelected ? "，已选" : "，未选"));
+                        + (nowSelected ? "，已选" : "，未选")));
                 updateManageBar();
                 return;
             }
@@ -1107,6 +1111,11 @@ public class SnippetsActivity extends Activity {
                     int added = 0;
                     try {
                         String text = value.trim();
+                        // vc373: collect then insert as one block;
+                        // add(0) per item reversed the paste, so
+                        // export->import flipped the library order.
+                        java.util.List<String[]> imported =
+                                new ArrayList<>();
                         if (text.startsWith("[")) {
                             JSONArray arr = new JSONArray(text);
                             for (int i = 0; i < arr.length(); i++) {
@@ -1115,9 +1124,8 @@ public class SnippetsActivity extends Activity {
                                 String title = o.optString("title").trim();
                                 String code = o.optString("code");
                                 if (title.isEmpty() || code.trim().isEmpty()) continue;
-                                custom.add(0, new String[]{"我的", title,
+                                imported.add(new String[]{"我的", title,
                                         code.endsWith("\n") ? code : code + "\n"});
-                                added++;
                             }
                         } else {
                             for (String part : text.split("(?m)^---\\s*$")) {
@@ -1126,11 +1134,17 @@ public class SnippetsActivity extends Activity {
                                 String first = code.split("\n")[0].trim();
                                 String title = first.length() > 24
                                         ? first.substring(0, 24) : first;
-                                custom.add(0, new String[]{"我的", title,
+                                if (title.length() == 24
+                                        && Character.isHighSurrogate(
+                                                title.charAt(23))) {
+                                    title = title.substring(0, 23);
+                                }
+                                imported.add(new String[]{"我的", title,
                                         code + "\n"});
-                                added++;
                             }
                         }
+                        custom.addAll(0, imported);
+                        added = imported.size();
                     } catch (Exception e) {
                         Ui.notice(this, "导入格式不对，未添加");
                         return;
@@ -1348,14 +1362,28 @@ public class SnippetsActivity extends Activity {
 
     private CharSequence highlighted(String text) {
         String q = hlQuery;
-        if (q.isEmpty()) return text;
-        String lower = text.toLowerCase(java.util.Locale.ROOT);
-        String needle = hlNeedle;
-        int i = lower.indexOf(needle);
-        if (i < 0) return text;
-        android.text.SpannableString sp = new android.text.SpannableString(text);
-        // Highlight every match, not just the first (audit P3-136).
-        while (i >= 0) {
+        if (q.isEmpty() || q.length() > text.length()) return text;
+        // vc373: indexOf on toLowerCase() text breaks when
+        // lowercasing changes length (İ -> i̇): offsets pointed
+        // past the original and setSpan crashed the page.
+        // Scan the original with regionMatches instead.
+        android.text.SpannableString sp = null;
+        int from = 0;
+        while (from + q.length() <= text.length()) {
+            int i = -1;
+            for (int at = from; at + q.length() <= text.length();
+                    at++) {
+                if (text.regionMatches(true, at, q, 0,
+                        q.length())) {
+                    i = at;
+                    break;
+                }
+            }
+            if (i < 0) break;
+            if (sp == null) {
+                sp = new android.text.SpannableString(text);
+            }
+            // Highlight every match, not just the first (P3-136).
             sp.setSpan(new android.text.style.BackgroundColorSpan(0x55A18B4E),
                     i, i + q.length(),
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -1363,9 +1391,9 @@ public class SnippetsActivity extends Activity {
                     android.graphics.Typeface.BOLD),
                     i, i + q.length(),
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            i = lower.indexOf(needle, i + Math.max(1, q.length()));
+            from = i + Math.max(1, q.length());
         }
-        return sp;
+        return sp == null ? text : sp;
     }
 
     private File customFile() {
@@ -1378,8 +1406,15 @@ public class SnippetsActivity extends Activity {
             if (!f.exists()) return;
             JSONArray arr = new JSONArray(Io.read(f));
             for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                custom.add(new String[]{"我的", o.optString("title"), o.optString("code")});
+                // vc373: getJSONObject threw on one bad element
+                // and every entry after it vanished (then the
+                // next save made the loss permanent).
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String title = o.optString("title");
+                String code = o.optString("code");
+                if (title.isEmpty() && code.isEmpty()) continue;
+                custom.add(new String[]{"我的", title, code});
             }
         } catch (Exception ignored) {
         }

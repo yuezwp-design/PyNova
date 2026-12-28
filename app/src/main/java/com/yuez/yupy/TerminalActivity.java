@@ -247,6 +247,15 @@ public class TerminalActivity extends Activity {
         @Override public void onStop() { interrupt(); }
         @Override public void onControlKey(String key) { handleControlKey(key); }
         @Override public void onFnKey(String key) { handleFnKey(key); }
+        @Override public boolean hasRedactedLog() { return true; }
+        @Override public void onCopyRedactedLog() {
+            String report = ConsoleMenu.redactedReport(
+                    "终端", null, termOutput.toString());
+            boolean ok = Ui.copyToClipboard(
+                    TerminalActivity.this, "PyNova 脱敏日志", report);
+            Ui.notice(TerminalActivity.this,
+                    ok ? "已复制脱敏日志" : "复制失败，日志太长");
+        }
         @Override public java.util.List<Ui.MenuItem> extraOverflowItems() {
             java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
             java.util.List<Ui.MenuItem> quick = new java.util.ArrayList<>();
@@ -468,27 +477,44 @@ public class TerminalActivity extends Activity {
         });
     }
 
-    private static List<String> splitArgs(String cmd) {
+    // vc372 batch3: shell-like splitting. An empty quoted
+    // argument (python a.py "" x) used to vanish, shifting
+    // every later argv; backslash escapes (a\ b, \" inside
+    // double quotes) were kept literally and split the arg.
+    static List<String> splitArgs(String cmd) {
         List<String> out = new ArrayList<>();
         StringBuilder cur = new StringBuilder();
         char quote = 0;
+        boolean started = false;
         for (int i = 0; i < cmd.length(); i++) {
             char c = cmd.charAt(i);
-            if (quote != 0) {
-                if (c == quote) quote = 0;
+            if (quote == '\'') {
+                if (c == '\'') quote = 0;
                 else cur.append(c);
+            } else if (quote == '"') {
+                if (c == '"') quote = 0;
+                else if (c == '\\' && i + 1 < cmd.length()
+                        && "\"$`\\\n".indexOf(cmd.charAt(i + 1)) >= 0) {
+                    cur.append(cmd.charAt(++i));
+                } else cur.append(c);
             } else if (c == '"' || c == '\'') {
                 quote = c;
+                started = true;
+            } else if (c == '\\' && i + 1 < cmd.length()) {
+                cur.append(cmd.charAt(++i));
+                started = true;
             } else if (Character.isWhitespace(c)) {
-                if (cur.length() > 0) {
+                if (started) {
                     out.add(cur.toString());
                     cur.setLength(0);
+                    started = false;
                 }
             } else {
                 cur.append(c);
+                started = true;
             }
         }
-        if (cur.length() > 0) out.add(cur.toString());
+        if (started) out.add(cur.toString());
         return out;
     }
 
@@ -602,13 +628,8 @@ public class TerminalActivity extends Activity {
     private void collectRequirements(File req, List<String> names,
             int depth, java.util.Set<String> seen) throws Exception {
         if (depth > 8 || !seen.add(req.getCanonicalPath())) return;
-        String joined = Io.read(req).replace("\\\r\n", " ")
-                .replace("\\\n", " ");
-        for (String line : joined.split("\n")) {
-            String t = line.trim();
-            int hash = t.indexOf(" #");
-            if (hash >= 0) t = t.substring(0, hash).trim();
-            if (t.isEmpty() || t.startsWith("#")) continue;
+        // vc376: shared parser (continuations/comments/--hash)
+        for (String t : PipCore.requirementLines(Io.read(req, 1024L * 1024)) /*vc380*/) {
             if (t.startsWith("-r ") || t.startsWith("--requirement ")) {
                 String rel = t.substring(t.indexOf(' ') + 1).trim();
                 File nested = new File(req.getParentFile(), rel);
@@ -620,15 +641,13 @@ public class TerminalActivity extends Activity {
                 continue;
             }
             if (t.startsWith("-")) {
-                throw new Exception("requirements 里暂不支持选项行：" + t);
+                // vc376: an option line (--index-url etc.) used to
+                // abort the whole install; skip it visibly instead
+                // (source is chosen in Pip settings).
+                printLine("跳过不支持的选项行：" + t);
+                continue;
             }
-            // Pattern needs the literal "--hash="; without it
-            // replaceAll is identity and t is already trimmed,
-            // so skip the per-line regex compile (302).
-            if (t.contains("--hash=")) {
-                t = t.replaceAll("\\s+--hash=\\S+", "").trim();
-            }
-            if (!t.isEmpty()) names.add(t);
+            names.add(t);
         }
     }
 
@@ -674,6 +693,7 @@ public class TerminalActivity extends Activity {
                 pipBusy = true;
                 List<String> names = new ArrayList<>();
                 boolean upgrade = false;
+                boolean sawReq384 = false;
                 String reqError = null;
                 for (int i = 2; i < args.size(); i++) {
                     String a = args.get(i);
@@ -689,6 +709,7 @@ public class TerminalActivity extends Activity {
                             reqError = "找不到 " + args.get(i);
                             break;
                         }
+                        sawReq384 = true;
                         try {
                             collectRequirements(req, names, 0,
                                     new java.util.HashSet<>());
@@ -707,8 +728,17 @@ public class TerminalActivity extends Activity {
                 }
                 if (reqError != null || names.isEmpty()) {
                     pipBusy = false;
-                    failLine(reqError != null ? reqError
-                            : "用法：pip install 包名 / -r requirements.txt", 2);
+                    if (reqError == null && sawReq384) {
+                        // vc384: a requirements file with only
+                        // option/comment lines is not a usage
+                        // error; nothing to install, exit 0.
+                        lastExit = 0;
+                        printLine("requirements 里没有要安装的包"
+                                + "（选项行已跳过）");
+                    } else {
+                        failLine(reqError != null ? reqError
+                                : "用法：pip install 包名 / -r requirements.txt", 2);
+                    }
                     prompt();
                     break;
                 }
@@ -748,15 +778,41 @@ public class TerminalActivity extends Activity {
                 break;
             }
             case "uninstall": {
-                if (args.size() < 3) {
-                    failLine("用法：pip uninstall 包名", 2);
-                } else if (PipCore.BUILTIN.contains(PipCore.normalize(args.get(2)))) {
-                    failLine(args.get(2) + " 是内置包，不能卸载", 1);
-                } else if (core.uninstall(args.get(2))) {
-                    lastExit = 0;
-                    printLine("已卸载 " + args.get(2));
+                // vc372: -y/--yes accepted, several packages
+                // uninstalled in one command (only the first
+                // used to go, the rest silently ignored, and
+                // "-y" itself was reported as not installed).
+                List<String> targets = new ArrayList<>();
+                String badOpt = null;
+                for (int i = 2; i < args.size(); i++) {
+                    String a = args.get(i);
+                    if (a.equals("-y") || a.equals("--yes")) continue;
+                    if (a.startsWith("-")) { badOpt = a; break; }
+                    targets.add(a);
+                }
+                if (badOpt != null) {
+                    failLine("暂不支持 pip 参数 " + badOpt
+                            + "（支持 -y/--yes）", 2);
+                } else if (targets.isEmpty()) {
+                    failLine("用法：pip uninstall [-y] 包名…", 2);
                 } else {
-                    failLine("没有装过 " + args.get(2), 1);
+                    boolean allOk = true;
+                    for (String target : targets) {
+                        if (PipCore.BUILTIN.contains(
+                                PipCore.normalize(target))) {
+                            allOk = false;
+                            printLine("错误（stderr）：" + target
+                                    + " 是内置包，不能卸载");
+                        } else if (core.uninstall(target)) {
+                            printLine("已卸载 " + target);
+                        } else {
+                            allOk = false;
+                            printLine("错误（stderr）：没有装过 "
+                                    + target);
+                        }
+                    }
+                    lastExit = allOk ? 0 : 1;
+                    if (!allOk) printLine("[退出码 1]");
                 }
                 prompt();
                 break;
@@ -996,7 +1052,12 @@ public class TerminalActivity extends Activity {
             termAppend(promptText());
             return;
         }
-        if (history.isEmpty() || !history.get(history.size() - 1).equals(cmd)) {
+        // vc364: a pasted mega-command (base64 blob, heredoc)
+        // used to enter history whole and be rewritten to disk
+        // on every later command; >4000 chars stays out.
+        if (cmd.length() <= 4000
+                && (history.isEmpty()
+                        || !history.get(history.size() - 1).equals(cmd))) {
             history.add(cmd);
             while (history.size() > 500) history.remove(0);
             historyDirty300 = true;
@@ -1205,9 +1266,31 @@ public class TerminalActivity extends Activity {
         try {
             File f = historyFile();
             if (!f.isFile()) return;
-            for (String line : Io.read(f).split("\n")) {
+            // vc364: cap the load at the last 2MB. The file is
+            // append-mostly history; an unbounded read of a
+            // bloated file (old builds stored mega-commands)
+            // stalled terminal open. Recent entries are at the
+            // tail, so keep those and drop the partial first
+            // line of the tail window.
+            String text;
+            long len = f.length();
+            if (len <= 2L * 1024 * 1024) {
+                text = Io.read(f);
+            } else {
+                byte[] buf = new byte[2 * 1024 * 1024];
+                try (java.io.RandomAccessFile raf =
+                        new java.io.RandomAccessFile(f, "r")) {
+                    raf.seek(len - buf.length);
+                    raf.readFully(buf);
+                }
+                text = new String(buf,
+                        java.nio.charset.StandardCharsets.UTF_8);
+                int nl = text.indexOf('\n');
+                if (nl >= 0) text = text.substring(nl + 1);
+            }
+            for (String line : text.split("\n")) {
                 String cmd = line.trim();
-                if (cmd.isEmpty()) continue;
+                if (cmd.isEmpty() || cmd.length() > 4000) continue;
                 if (!history.isEmpty()
                         && history.get(history.size() - 1).equals(cmd)) {
                     continue;
@@ -1227,6 +1310,7 @@ public class TerminalActivity extends Activity {
             int from = Math.max(0, history.size() - 500);
             for (int i = from; i < history.size(); i++) {
                 String h = history.get(i);
+                if (h.length() > 4000) continue;
                 // replace() allocated per entry even though
                 // stored commands are single-line (300).
                 sb.append(h.indexOf('\n') < 0 ? h

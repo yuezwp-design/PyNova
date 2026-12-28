@@ -4,8 +4,6 @@ import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
 
-import org.json.JSONObject;
-
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -15,8 +13,11 @@ final class UpdateCheck {
     private static final String LATEST_API =
             "https://api.github.com/repos/yuezwp-design/PyNova/releases/latest";
     private static final String RELEASES_URL =
-            "https://github.com/yuezwp-design/PyNova/releases/latest";
-    private static boolean startupChecked;
+            UpdateParse.RELEASES_URL;
+    /** Day the startup check was actually issued ("" = never).
+     *  Offline or dismissed launches do not consume it, and a
+     *  long-lived process re-checks on a later day (vc368). */
+    private static String startupCheckedDay = "";
 
     interface Callback {
         void onResult(String latest, String url, boolean failed);
@@ -43,16 +44,13 @@ final class UpdateCheck {
                     }
                     String body = new String(Io.readAll(conn.getInputStream(), 2L * 1024 * 1024),
                             StandardCharsets.UTF_8);
-                    JSONObject o = new JSONObject(body);
-                    String tag = o.optString("tag_name", "");
-                    latest = tag.startsWith("v") ? tag.substring(1) : tag;
-                    String html = o.optString("html_url", "");
-                    if (html.startsWith(
-                            "https://github.com/yuezwp-design/PyNova/")) {
-                        url = html;
+                    String[] parsed = UpdateParse.parseLatest(body);
+                    if (parsed == null) {
+                        failed = true;
+                    } else {
+                        latest = parsed[0];
+                        url = parsed[1];
                     }
-                    if (latest.length() > 32) latest = latest.substring(0, 32);
-                    if (latest.isEmpty()) failed = true;
                 } finally {
                     conn.disconnect();
                 }
@@ -81,16 +79,20 @@ final class UpdateCheck {
                 android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }
 
-    /** Once per process, shortly after launch; silent unless newer.
-     *  No network means no check at all. The popup is optional:
-     *  closing it suppresses it for the rest of today. */
+    /** Once per day per process, shortly after launch; silent
+     *  unless newer. No network means no check at all and the
+     *  day is not consumed, so a later launch (or the same
+     *  long-lived process on a later day) can still check.
+     *  The popup is optional: closing it suppresses it for
+     *  the rest of today. */
     static void checkOnStartup(Activity activity) {
-        if (startupChecked) return;
-        startupChecked = true;
+        String day = today();
+        if (day.equals(startupCheckedDay)) return;
         android.content.SharedPreferences sp =
                 activity.getSharedPreferences("yupy_update", Activity.MODE_PRIVATE);
-        if (today().equals(sp.getString("dismissed_day", ""))) return;
+        if (day.equals(sp.getString("dismissed_day", ""))) return;
         if (!hasNetwork(activity)) return;
+        startupCheckedDay = day;
         check((latest, url, failed) -> {
             if (failed || !PipCore.isNewer(latest, BuildConfig.VERSION_NAME)) return;
             activity.runOnUiThread(() -> {

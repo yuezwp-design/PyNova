@@ -103,6 +103,12 @@ public final class WebSearch {
         conn.setInstanceFollowRedirects(true);
         try {
             int code = conn.getResponseCode();
+            // Providers are fixed https endpoints; a redirect
+            // downgrading to http would let a network attacker
+            // inject fake results into the chat context.
+            if (!"https".equalsIgnoreCase(conn.getURL().getProtocol())) {
+                throw new Exception("搜索请求被重定向到非 https 地址，已拒绝");
+            }
             if (code < 200 || code >= 300) {
                 throw new Exception("搜索请求失败（HTTP " + code + "）");
             }
@@ -132,7 +138,7 @@ public final class WebSearch {
             href = unwrapBing(href);
             String snippet = firstGroup(block, "<p[^>]*>(.*?)</p>");
             if (!title.isEmpty()) {
-                out.add(new String[]{clean(title), clean(snippet), clean(href)});
+                out.add(new String[]{clean(title), clean(snippet), cleanUrl(href)});
             }
         }
         return out;
@@ -172,7 +178,7 @@ public final class WebSearch {
                     "class=\"result__snippet\"[^>]*>(.*?)</a>");
             if (!title.isEmpty()) {
                 out.add(new String[]{clean(title), clean(snippet),
-                        clean(unwrapDuck(href))});
+                        cleanUrl(unwrapDuck(href))});
             }
         }
         return out;
@@ -205,7 +211,7 @@ public final class WebSearch {
             if (snippet.isEmpty()) snippet = firstGroup(block, "<p[^>]*>(.*?)</p>");
             if (!title.isEmpty()) {
                 if (href.startsWith("/")) href = "https://www.sogou.com" + href;
-                out.add(new String[]{clean(title), clean(snippet), clean(href)});
+                out.add(new String[]{clean(title), clean(snippet), cleanUrl(href)});
             }
         }
         return out;
@@ -214,6 +220,21 @@ public final class WebSearch {
     private static String firstGroup(String text, String regex) {
         Matcher m = Pattern.compile(regex, Pattern.DOTALL).matcher(text);
         return m.find() && m.group(1) != null ? m.group(1) : "";
+    }
+
+    /** Source links keep their full length (clean() truncates
+     *  display text at 220 chars, which broke long URLs) and
+     *  only http/https survives: a javascript:/data: href in a
+     *  results page must not reach the chat as a citable link. */
+    private static String cleanUrl(String raw) {
+        if (raw == null) return "";
+        String url = raw.replace("&amp;", "&").replace("&quot;", "\"")
+                .replace("&#39;", "'").trim();
+        String low = url.toLowerCase(java.util.Locale.ROOT);
+        if (!low.startsWith("http://") && !low.startsWith("https://")) {
+            return "";
+        }
+        return url;
     }
 
     private static String clean(String raw) {

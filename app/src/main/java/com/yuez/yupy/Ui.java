@@ -46,6 +46,24 @@ public final class Ui {
     public static final int MENU_DARK_BG = 0xFF262723;
     public static final int MENU_DARK_FG = 0xFFF2F1EC;
     public static final int MENU_DARK_MUTED = 0xFFA8A9A2;
+    // vc355: a dark menu over a dark shell must use the live
+    // palette (custom/ocean/forest... themes), not the fixed
+    // studio olive above -- that read as a brown box floating
+    // over a blue-black page. The fixed colours remain only
+    // for a dark-editor menu over a light shell.
+    static int menuBg(boolean menuDark) {
+        return !menuDark ? panelColor() : dark ? CARD : MENU_DARK_BG;
+    }
+    static int menuFg(boolean menuDark) {
+        return !menuDark ? TEXT : dark ? TEXT : MENU_DARK_FG;
+    }
+    static int menuMuted(boolean menuDark) {
+        return !menuDark ? MUTED : dark ? MUTED : MENU_DARK_MUTED;
+    }
+    static int menuBorder(boolean menuDark) {
+        return !menuDark ? panelBorder()
+                : dark ? BORDER : 0xFF55564E;
+    }
     // Minimal Studio tokens: one radius/spacing/type scale app-wide.
     public static final int PAGE_PAD = 20, ROW_H = 64, ICON = 22;
     public static int R_CARD = 14, R_INFO = 16, R_SHEET = 24, R_CTRL = 12;
@@ -206,6 +224,18 @@ public final class Ui {
             if ("mint".equals(style)) { BG=0xFFF0FAF7; TRACK=0xFFDFF3EC; BORDER=0xFFC7E7DB; }
         }
         BLUE_SOFT = TRACK;
+        // vc358: a custom theme whose polarity disagrees with the
+        // requested shell mode must not override it. Picking 浅色
+        // with a dark custom theme active used to leave the shell
+        // dark while the editor went light (the switch looked
+        // broken). The custom theme stays selected and applies
+        // again as soon as the shell mode matches its polarity;
+        // enabling a custom theme syncs theme_mode to it
+        // (SettingsActivity.enableCustomTheme).
+        if (custom != null && (luminance(opaque(parseColor(
+                custom.optString("bg"), BG))) < 0.18) != d) {
+            custom = null;
+        }
         if (custom != null) {
             // Custom themes are user/imported data: force opaque and
             // repair unreadable combinations instead of trusting hex
@@ -354,13 +384,16 @@ public final class Ui {
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 w.setNavigationBarContrastEnforced(false);
             }
+            // Inlined flag bit; ignored on API < 26.
+            @android.annotation.SuppressLint("InlinedApi")
+            int lightNav = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             int flags = w.getDecorView().getSystemUiVisibility();
             if (dark) {
                 flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                flags &= ~lightNav;
             } else {
                 flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                flags |= lightNav;
             }
             w.getDecorView().setSystemUiVisibility(flags);
             // Status bar auto-adapts: icon brightness follows the
@@ -423,6 +456,20 @@ public final class Ui {
         hs.setHorizontalFadingEdgeEnabled(true);
         hs.setFadingEdgeLength(dp(hs.getContext(), 28));
         hs.setClipToPadding(false);
+    }
+
+    /** Vertical counterpart of hFade (vc357): pages whose last
+     *  row/button sat half-cut at the bottom with no scroll hint
+     *  (packaging tab buttons, toolbox forms) read as clipped.
+     *  Fading edge + persistent thin scrollbar, same as menus. */
+    public static void vFade(android.widget.ScrollView sv) {
+        sv.setVerticalScrollBarEnabled(true);
+        sv.setScrollbarFadingEnabled(false);
+        sv.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
+        sv.setScrollBarSize(dp(sv.getContext(), 4));
+        sv.setVerticalFadingEdgeEnabled(true);
+        sv.setFadingEdgeLength(dp(sv.getContext(), 28));
+        sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
     }
 
     /** Long-menu scroll affordance (266, landscape audit P1-1):
@@ -531,10 +578,14 @@ public final class Ui {
         java.util.concurrent.ThreadPoolExecutor e =
             new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
                 java.util.concurrent.TimeUnit.MILLISECONDS,
-                new java.util.concurrent.LinkedBlockingQueue<>(),
+                // vc377: bounded queue; DiscardPolicy on an
+                // unbounded queue never fired, so a flooded
+                // settings/pip executor queued without limit.
+                new java.util.concurrent.ArrayBlockingQueue<>(64),
                 r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
         e.setRejectedExecutionHandler(
-            new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+            new java.util.concurrent.ThreadPoolExecutor
+                    .DiscardOldestPolicy());
         return e;
     }
     public static int dp(Context c, float v) {
@@ -592,7 +643,7 @@ public final class Ui {
         return blend(BORDER, TEXT, dark ? 0.45f : 0.38f);
     }
     public static GradientDrawable panelBg(float radiusDp, Context c) {
-        return bgStrokeWidth(panelColor(), panelBorder(), radiusDp, 1.5f, c);
+        return bgStrokeWidth(panelColor(), panelBorder(), radiusDp, 1f, c);
     }
 
     /**
@@ -814,7 +865,7 @@ public final class Ui {
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
                 dp(a, 40), dp(a, 4), Gravity.CENTER);
         wrap.addView(bar, bp);
-        wrap.setContentDescription("下滑或点按关闭");
+        wrap.setContentDescription(I18n.t(a, "下滑或点按关闭"));
         wrap.setClickable(true);
         wrap.setOnClickListener(v -> dismiss.run());
         final float[] downY = {0f};
@@ -1016,12 +1067,46 @@ public final class Ui {
             return bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT;
         }
     }
+    /** vc359: TEXT_ALIGNMENT_VIEW_START (vc358, for RTL list
+     *  alignment) silently overrides the horizontal half of
+     *  setGravity, so every fixed-width centred label --
+     *  initial avatars, learn chapter numbers, dialog and
+     *  Pip buttons, segmented tabs -- hugged the left edge.
+     *  Keep the RTL start alignment by default, but let an
+     *  explicit centre/end gravity win by mirroring it into
+     *  textAlignment whenever gravity is set. */
+    static final class AlignTextView extends TextView {
+        AlignTextView(Context c) { super(c); }
+        @Override public void setGravity(int gravity) {
+            super.setGravity(gravity);
+            int h = gravity & Gravity.HORIZONTAL_GRAVITY_MASK;
+            if (h == Gravity.CENTER_HORIZONTAL) {
+                setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+            } else if (h == Gravity.RIGHT
+                    || (gravity & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK)
+                            == Gravity.END) {
+                setTextAlignment(View.TEXT_ALIGNMENT_VIEW_END);
+            } else if (h != 0
+                    || (gravity
+                            & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK)
+                            != 0) {
+                setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+            }
+            // Vertical-only gravity leaves alignment untouched.
+        }
+    }
+
     public static TextView text(Context c, String s, float sp, int color, boolean bold) {
-        TextView t = new TextView(c);
+        TextView t = new AlignTextView(c);
         refreshPrefsCache(c);
         t.setTypeface(typefaceCached(c, false, bold));
         t.setLineSpacing(0, cacheLineHeight);
         t.setText(I18n.t(c, s));
+        // vc358: align to the layout start, not the paragraph
+        // direction. In RTL locales, English-fallback rows used
+        // to hug the left while Arabic rows hugged the right in
+        // the same list. Callers that centre set gravity after.
+        t.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
         t.setTextSize(sp);
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
@@ -1033,11 +1118,12 @@ public final class Ui {
      *  resume leaves it alone too. */
     public static TextView rawText(Context c, String s, float sp,
                                    int color, boolean bold) {
-        TextView t = new TextView(c);
+        TextView t = new AlignTextView(c);
         refreshPrefsCache(c);
         t.setTypeface(typefaceCached(c, false, bold));
         t.setLineSpacing(0, cacheLineHeight);
         t.setText(s == null ? "" : s);
+        t.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
         t.setTextSize(sp);
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
@@ -1891,14 +1977,14 @@ public final class Ui {
         t.setSingleLine(true);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         // Ellipsis is fine only with the full text one tap away.
-        t.setContentDescription(title);
+        t.setContentDescription(I18n.t(a, title));
         titles.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView s = text(a, subtitle, 12, MUTED, false);
             subtitleView[0] = s;
             s.setSingleLine(true);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            s.setContentDescription(subtitle);
+            s.setContentDescription(I18n.t(a, subtitle));
             LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             p.topMargin = dp(a, 2);
@@ -2036,11 +2122,14 @@ public final class Ui {
     public static TextView button(Context c, String s, boolean primary) {
         TextView b = text(c, s, 14, primary ? (contrast(0xFF000000, BLUE) >= contrast(0xFFFFFFFF, BLUE) ? 0xFF000000 : Color.WHITE) : TEXT, true);
         b.setGravity(Gravity.CENTER);
-        // Audit P2-126: key buttons must not single-line
-        // ellipsize into unreadable stubs in equal-weight rows
-        // or at large font. Two lines first; if still cut,
-        // long-press shows the full label.
-        b.setMaxLines(2);
+        // vc329: single line + autosize 14->11sp, never a
+        // two-line uneven button; long-press full label.
+        b.setMaxLines(1);
+        b.setSingleLine(true);
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            b.setAutoSizeTextTypeUniformWithConfiguration(
+                    11, 14, 1, TypedValue.COMPLEX_UNIT_SP);
+        }
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setContentDescription(s);
         bindLongPressFullText(c, b, "完整按钮文字");
@@ -2110,7 +2199,7 @@ public final class Ui {
         // Audit P2-126: a section heading is short and owns its
         // full row width; let it wrap instead of ellipsizing
         // at two lines with no way to read the rest.
-        t.setContentDescription(s);
+        t.setContentDescription(I18n.t(c, s));
         LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         p.topMargin = dp(c, 24);
@@ -2130,7 +2219,7 @@ public final class Ui {
         e.setBackground(bgStrokeWidth(TRACK, panelBorder(), Math.min(R_CTRL, 10), 1.5f, c));
         e.setMinimumHeight(dp(c, 44));
         e.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
-        e.setHighlightColor(dark ? 0x59C9B37E : 0x4DA18B4E);
+        e.setHighlightColor(dark ? 0x8CC9B37E : 0x8CA18B4E);
         // Focus ring in olive-gold, animated via background swap;
         // unfocused returns to the hairline border.
         e.setOnFocusChangeListener((v, hasFocus) -> {
@@ -2190,13 +2279,13 @@ public final class Ui {
         TextView t = text(c, title, 15, TEXT, true);
         t.setMaxLines(2);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        t.setContentDescription(title);
+        t.setContentDescription(I18n.t(c, title));
         texts.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView sub = text(c, subtitle, 13, MUTED, false);
             sub.setMaxLines(2);
             sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            sub.setContentDescription(subtitle);
+            sub.setContentDescription(I18n.t(c, subtitle));
             LinearLayout.LayoutParams sp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             sp.topMargin = dp(c, 2);
@@ -2211,7 +2300,8 @@ public final class Ui {
         // the full title + subtitle. Tap still goes to the
         // destination unchanged.
         row.setContentDescription(subtitle == null || subtitle.isEmpty()
-                ? title : title + "，" + subtitle);
+                ? I18n.t(c, title)
+                : I18n.t(c, title) + I18n.sep(c) + I18n.t(c, subtitle));
         if (longClick == null) {
             final TextView titleView = t;
             final TextView subView = texts.getChildCount() > 1
@@ -2268,6 +2358,7 @@ public final class Ui {
         }
         TextView t = text(c, title, 15, TEXT, true);
         t.setGravity(Gravity.CENTER);
+        t.setLineSpacing(0, 1.3f);
         LinearLayout.LayoutParams tp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         tp.topMargin = dp(c, 10);
@@ -2362,13 +2453,13 @@ public final class Ui {
             }
             TextView pill = text(activity,
                     longNotice ? full + "\n（点按看全文）" : full,
-                    13, MENU_DARK_FG, false);
+                    13, menuFg(true), false);
             pill.setTag(NOTICE_TAG);
             pill.setGravity(Gravity.CENTER);
             pill.setMaxLines(4);
             pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            pill.setContentDescription(longNotice
-                    ? "点按看全文：" + full : full);
+            pill.setContentDescription(I18n.t(a, longNotice
+                    ? "点按看全文：" + full : full));
             pill.setPadding(dp(activity, 16), dp(activity, 10),
                     dp(activity, 16), dp(activity, 10));
             // Landscape19: tap-to-dismiss / tap-for-full-text
@@ -2382,7 +2473,10 @@ public final class Ui {
             pill.setMaxWidth(dp(activity,
                     columnCount(activity) >= 3 ? 760
                             : twoColumn(activity) ? 640 : 560));
-            pill.setBackground(bg(MENU_DARK_BG, R_SELECT, activity));
+            // vc355: follow the live palette in dark themes
+            // (was the fixed studio olive over any theme).
+            pill.setBackground(bgStrokeWidth(menuBg(true),
+                    menuBorder(true), R_SELECT, 1f, activity));
             clipRounded(pill, R_SELECT);
             FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2486,12 +2580,11 @@ public final class Ui {
         // the global theme flag (without the palette) after any dark
         // console menu, corrupting later pages' theme state.
         final boolean menuDark = dark || Ui.dark;
-        int fg = menuDark ? MENU_DARK_FG : TEXT;
-        int muted = menuDark ? MENU_DARK_MUTED : MUTED;
+        int fg = menuFg(menuDark);
+        int muted = menuMuted(menuDark);
         LinearLayout panel = col(a);
-        panel.setBackground(menuDark
-                ? bgStrokeWidth(MENU_DARK_BG, 0xFF55564E, 12, 1.5f, a)
-                : panelBg(12, a));
+        panel.setBackground(bgStrokeWidth(menuBg(menuDark),
+                menuBorder(menuDark), 12, 1.5f, a));
         clipRounded(panel, 12);
         panel.setPadding(dp(a, 6), dp(a, 6), dp(a, 6), dp(a, 6));
         if (title != null && !title.isEmpty()) {
@@ -2666,8 +2759,15 @@ public final class Ui {
             // bar area.
             if (panelH + dp(a, 4) > spaceBelow && spaceBelow < dp(a, 132)
                     && spaceAbove > spaceBelow) {
+                // vc355: the old 104dp reserve cut the last
+                // row of bottom-anchored menus (browser 更多:
+                // 分享 half-clipped) even though the panel fit
+                // above the anchor. Flip only happens for
+                // near-bottom anchors and panelH is capped at
+                // 72% of the window, so a 16dp top margin can
+                // never reach the status bar.
                 int h = Math.min(panelH, Math.max(dp(a, 120),
-                        loc[1] - winTop - dp(a, 104)));
+                        loc[1] - winTop - dp(a, 16)));
                 popup.setHeight(h);
                 panel.setLayoutParams(new FrameLayout.LayoutParams(width,
                         Math.max(dp(a, 96), h - shadowPad * 2)));
@@ -2756,15 +2856,14 @@ public final class Ui {
         if (a == null || a.isFinishing() || a.isDestroyed()
                 || items == null || items.isEmpty()) return;
         final boolean menuDark = dark || Ui.dark;
-        int fg = menuDark ? MENU_DARK_FG : TEXT;
-        int muted = menuDark ? MENU_DARK_MUTED : MUTED;
+        int fg = menuFg(menuDark);
+        int muted = menuMuted(menuDark);
         Dialog dialog = new Dialog(a);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = col(a);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(menuDark ? MENU_DARK_BG : panelColor());
-        bg.setStroke(Math.max(1, dp(a, 1.5f)),
-                menuDark ? 0xFF55564E : panelBorder());
+        bg.setColor(menuBg(menuDark));
+        bg.setStroke(Math.max(1, dp(a, 1.5f)), menuBorder(menuDark));
         float r = dp(a, Math.min(R_SHEET, 16));
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         panel.setBackground(bg);
@@ -2797,7 +2896,7 @@ public final class Ui {
         hp.bottomMargin = dp(a, menuCompactL15 ? 0 : 2);
         View menuHandleL15 = sheetHandle(a, panel,
                 dialog::dismiss,
-                menuDark ? 0xFF34352F : BORDER,
+                menuDark ? menuBorder(menuDark) : BORDER,
                 menuCompactL15 ? 16 : 24);
         panel.addView(menuHandleL15, hp);
         final TextView[] menuTitleL15 = {null};
@@ -3006,9 +3105,9 @@ public final class Ui {
             w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
             w.setDimAmount(0.32f);
             w.setElevation(0);
-            w.setNavigationBarColor(menuDark ? MENU_DARK_BG : CARD);
+            w.setNavigationBarColor(menuBg(menuDark));
             if (android.os.Build.VERSION.SDK_INT >= 28) {
-                w.setNavigationBarDividerColor(menuDark ? MENU_DARK_BG : CARD);
+                w.setNavigationBarDividerColor(menuBg(menuDark));
             }
         }
         try {
@@ -3082,12 +3181,13 @@ public final class Ui {
             row.setBackground(ripple(c, Math.min(R_CTRL, 10), dark));
         }
         row.setClickable(item.enabled);
-        int labelColor = item.danger ? (dark ? 0xFFE08A8A : RED) : fg;
+        int labelColor = item.danger ? (dark ? 0xFFE08A8A : RED)
+                : (!item.enabled ? muted : fg);
         if (item.iconRes != 0) {
             // Bare 20dp line icon, no coloured tile behind it.
             ImageView iv = new ImageView(c);
             iv.setImageResource(item.iconRes);
-            iv.setColorFilter(item.danger ? (dark ? 0xFFE08A8A : RED) : fg);
+            iv.setColorFilter(labelColor);
             int pad = dp(c, 5);
             iv.setPadding(pad, pad, pad, pad);
             row.addView(iv, lp(dp(c, 30), dp(c, 30)));
@@ -3109,7 +3209,7 @@ public final class Ui {
         // item; key sub facts ride in the label (above), the
         // full sub stays in the content description.
         if (item.sub != null && !item.sub.isEmpty()) {
-            label.setContentDescription(item.label + "，" + item.sub);
+            label.setContentDescription(item.label + I18n.sep(c) + item.sub);
         }
         // Landscape19: paired bottom-menu cells ellipsize the
         // label at two lines; long-press reads it in full
@@ -3133,7 +3233,7 @@ public final class Ui {
             chev.setPadding(cp, cp, cp, cp);
             row.addView(chev, lp(dp(c, 26), dp(c, 26)));
         }
-        if (!item.enabled) row.setAlpha(0.45f);
+        if (!item.enabled) row.setAlpha(0.38f);
         if (item.enabled) row.setOnClickListener(v -> {
             try {
                 if (onClick != null) onClick.run();
@@ -3243,18 +3343,22 @@ public final class Ui {
             boolean dangerTitle = danger != null
                     && java.util.stream.IntStream.range(0, danger.length)
                             .anyMatch(i -> danger[i]);
-            ImageView statusIcon = new ImageView(a);
-            statusIcon.setImageResource(dangerTitle
-                    ? R.drawable.ic_warning
-                    : (title.contains("成功") || title.contains("完成")
-                            ? R.drawable.ic_check : R.drawable.ic_info));
-            statusIcon.setColorFilter(dangerTitle ? RED
-                    : (title.contains("成功") || title.contains("完成")
-                            ? GREEN : BLUE_DARK));
-            int ip = dp(a, 4);
-            statusIcon.setPadding(ip, ip, ip, ip);
-            titleRow.addView(statusIcon, lp(dp(a, 28), dp(a, 28)));
-            titleRow.addView(spacer(a, 8, 1));
+            // vc357: a generic info icon on every dialog
+            // (edit-functions, pickers, forms) was pure noise
+            // and read as a shadowed badge; only danger /
+            // success titles carry an icon now.
+            boolean successTitle = title.contains("成功")
+                    || title.contains("完成");
+            if (dangerTitle || successTitle) {
+                ImageView statusIcon = new ImageView(a);
+                statusIcon.setImageResource(dangerTitle
+                        ? R.drawable.ic_warning : R.drawable.ic_check);
+                statusIcon.setColorFilter(dangerTitle ? RED : GREEN);
+                int ip = dp(a, 4);
+                statusIcon.setPadding(ip, ip, ip, ip);
+                titleRow.addView(statusIcon, lp(dp(a, 28), dp(a, 28)));
+                titleRow.addView(spacer(a, 8, 1));
+            }
             TextView t = text(a, title, 17, TEXT, true);
             t.setMaxLines(2);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -3271,7 +3375,9 @@ public final class Ui {
         LinearLayout dialogBody = col(a);
         if (message != null && !message.isEmpty()) {
             TextView m = text(a, message, 14, MUTED, false);
-            m.setLineSpacing(0, 1.45f);
+            // vc329 (Yue screenshot): 1.45 read loose/sparse;
+            // compact 1.28 like other body text.
+            m.setLineSpacing(0, 1.28f);
             LinearLayout.LayoutParams mp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             mp.topMargin = dp(a, 8);
@@ -3287,46 +3393,42 @@ public final class Ui {
             dialogBody.addView(custom, cp);
         }
         if (dialogBody.getChildCount() > 0) {
+            // vc341 (batch6 designer dialog): the old cap ran
+            // from post()/layout callbacks AFTER first layout,
+            // so on a 360x640dp window the tall form measured
+            // full-height, the panel filled the screen and the
+            // 取消/保存主题 buttons were squeezed off the
+            // bottom with no way to reach them. Cap at measure
+            // time instead: deterministic on the first frame,
+            // and rotation re-measures with the new height.
+            // Title + buttons + padding live outside the body,
+            // hence the screenH-210dp (140 compact) budget.
             android.widget.ScrollView bodyScroll =
-                    new android.widget.ScrollView(a);
+                    new android.widget.ScrollView(a) {
+                @Override protected void onMeasure(
+                        int widthSpec, int heightSpec) {
+                    int screenH = windowHeightPx(a);
+                    int maxBodyH = Math.max(dp(a, 96), Math.min(
+                            (int) (screenH * (isCompactHeight(a)
+                                    ? 0.72f : 0.58f)),
+                            screenH - dp(a, isCompactHeight(a)
+                                    ? 140 : 210)));
+                    int mode = MeasureSpec.getMode(heightSpec);
+                    int size = MeasureSpec.getSize(heightSpec);
+                    if (mode == MeasureSpec.UNSPECIFIED
+                            || size > maxBodyH) {
+                        heightSpec = MeasureSpec.makeMeasureSpec(
+                                maxBodyH, MeasureSpec.AT_MOST);
+                    }
+                    super.onMeasure(widthSpec, heightSpec);
+                }
+            };
             bodyScroll.setVerticalScrollBarEnabled(true);
             bodyScroll.setVerticalFadingEdgeEnabled(true);
             bodyScroll.setFadingEdgeLength(dp(a, 28));
             bodyScroll.addView(dialogBody);
             panel.addView(bodyScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
-            // Total-height budget recomputed per layout (vc290
-            // landscape audit): title + buttons + padding live
-            // outside the body, so a flat 58% overflowed
-            // landscape; and a cap baked in one orientation
-            // stayed wrong after rotating with the dialog open
-            // (configChanges handled in place) -- it now also
-            // uncaps when the taller orientation returns.
-            Runnable capBody = () -> {
-                int screenH = windowHeightPx(a);
-                int maxBodyH = Math.max(dp(a, 96), Math.min(
-                        (int) (screenH * (isCompactHeight(a)
-                                ? 0.72f : 0.58f)),
-                        screenH - dp(a, isCompactHeight(a)
-                                ? 140 : 210)));
-                int contentH = dialogBody.getHeight();
-                ViewGroup.LayoutParams lp = bodyScroll.getLayoutParams();
-                if (lp == null) return;
-                if (contentH > maxBodyH
-                        && lp.height != maxBodyH) {
-                    bodyScroll.setLayoutParams(lp(
-                            ViewGroup.LayoutParams.MATCH_PARENT, maxBodyH));
-                } else if (contentH > 0 && contentH <= maxBodyH
-                        && lp.height != ViewGroup.LayoutParams
-                                .WRAP_CONTENT) {
-                    bodyScroll.setLayoutParams(lp(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT));
-                }
-            };
-            bodyScroll.post(capBody);
-            bodyScroll.addOnLayoutChangeListener(
-                    (v, l, tt, r, b, ol, ot, orr, ob) -> capBody.run());
         }
         if (labels != null && labels.length > 0) {
             // Buttons always horizontal: up to 3 per row, equal width,
@@ -3419,25 +3521,40 @@ public final class Ui {
                     final int index = i;
                     boolean isDanger = danger != null && i < danger.length
                             && danger[i];
-                    boolean primary = i == labels.length - 1;
+                    // vc357: a lone 关闭/取消/知道了 is a dismiss,
+                    // not the primary action -- it used to render
+                    // as a filled blue slab (edit-functions dialog).
+                    boolean loneDismiss = labels.length == 1
+                            && (labels[i].equals("关闭")
+                                    || labels[i].equals("取消")
+                                    || labels[i].equals("知道了")
+                                    || labels[i].equals("好"));
+                    boolean primary = i == labels.length - 1
+                            && !loneDismiss;
                     TextView b = text(a, labels[i], 14,
                             isDanger ? (primary ? Color.WHITE : RED)
                                     : (primary ? Color.WHITE : BLUE_DARK),
                             true);
                     b.setGravity(Gravity.CENTER);
-                    // Two lines allowed (P2-47): a long label
-                    // wraps inside its horizontal button instead
-                    // of forcing a vertical stack or truncating
-                    // to one line. Full label stays readable via
-                    // the content description.
-                    b.setMaxLines(2);
+                    // vc329 (Yue screenshot): buttons never wrap
+                    // to two lines (uneven heights); single line,
+                    // autosize 14->11sp to fit, fixed 44dp height
+                    // below so the row is level. Full label in
+                    // content description + long-press.
+                    b.setMaxLines(1);
+                    b.setSingleLine(true);
+                    if (android.os.Build.VERSION.SDK_INT >= 26) {
+                        b.setAutoSizeTextTypeUniformWithConfiguration(
+                                11, 14, 1,
+                                TypedValue.COMPLEX_UNIT_SP);
+                    }
                     b.setEllipsize(android.text.TextUtils.TruncateAt.END);
                     b.setContentDescription(labels[i]);
                     // Still cut at two lines: long-press reads
                     // the full label (audit P2-126).
                     bindLongPressFullText(a, b, "完整按钮文字");
                     b.setMinimumHeight(dp(a, 44));
-                    int bPad = dp(a, isNarrow(a) ? 2 : 8);
+                    int bPad = dp(a, isNarrow(a) ? 2 : 4);
                     b.setPadding(bPad, dp(a, 8), bPad, dp(a, 8));
                     // Primary filled, others flat text: clear
                     // hierarchy without card-like button stacks.
@@ -3450,6 +3567,11 @@ public final class Ui {
                     } else if (primary) {
                         b.setBackground(bg(BLUE, 8, a));
                         b.setTextColor(contrastText(BLUE));
+                        addRipple(b, 8);
+                    } else if (loneDismiss) {
+                        b.setBackground(bgStrokeWidth(TRACK,
+                                panelBorder(), 8, 1f, a));
+                        b.setTextColor(TEXT);
                         addRipple(b, 8);
                     } else {
                         b.setBackground(null);
@@ -3474,20 +3596,18 @@ public final class Ui {
                         // its input stay exactly as typed (267).
                     });
                     if (i > r) row.addView(spacer(a, 12, 1));
-                    b.setMinWidth(dp(a, 64));
+                    b.setMinWidth(dp(a, loneDismiss ? 96 : 64));
                     // Equal-width buttons in multi-button dialogs
                     // (the width math above assumes it); a lone
                     // button keeps its wrap-content size.
                     if (btnCapW297 > 0) {
-                        row.addView(b, lp(btnCapW297,
-                                ViewGroup.LayoutParams.WRAP_CONTENT));
+                        row.addView(b, lp(btnCapW297, dp(a, 44)));
                     } else if (labels.length > 1) {
-                        row.addView(b, lp(0,
-                                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                        row.addView(b, lp(0, dp(a, 44), 1));
                     } else {
                         row.addView(b, lp(
                                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT));
+                                dp(a, 44)));
                     }
                 }
             }

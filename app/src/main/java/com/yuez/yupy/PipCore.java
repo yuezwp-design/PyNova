@@ -449,8 +449,8 @@ public final class PipCore {
                 return "替代：到 Pip 页「方案」下载 lxml 库包（GitHub）；或用标准库 xml.etree.ElementTree，HTML 解析装纯 Python 的 beautifulsoup4。";
             case "ddddocr":
             case "onnxruntime":
-                return "ddddocr 与 onnxruntime 已内置在 PyNova 里（默认 OCR + beta OCR + det 检测模型、滑块匹配），"
-                        + "不用 pip 安装，直接 import ddddocr 即可识别验证码，"
+                return "ddddocr 代码已内置，模型包需在 Pip 页下载「ddddocr 模型包」（约 38MB），"
+                        + "装好后 import ddddocr 即可识别验证码，"
                         + "DdddOcr(beta=True) 也可直接用（内置的是 int8 量化版 beta 模型）。";
             case "pygame":
                 return "替代：pygame 没有 Android 轮子，装不进来（不是 PyNova 不想装）；"
@@ -555,6 +555,39 @@ public final class PipCore {
             {"tencent", "腾讯云", "https://mirrors.cloud.tencent.com/pypi/simple"},
             {"official", "官方源", "https://pypi.org/simple"},
     };
+
+    /** vc376: one shared requirements.txt line parser for the
+     *  terminal, IDE menu and AI tool (they diverged: only the
+     *  terminal joined backslash continuations / stripped
+     *  --hash, only some stripped tab comments, and the AI tool
+     *  dropped markers and version constraints entirely).
+     *  Joins continuations, strips full-line and whitespace-#
+     *  comments and --hash= options; keeps -r / option lines
+     *  for the caller to expand or report as skipped. */
+    public static java.util.List<String> requirementLines(String text) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (text == null) return out;
+        String joined = text.replace("\\\r\n", "")
+                .replace("\\\n", "");
+        for (String raw : joined.split("\n", -1)) {
+            String t = raw.trim();
+            if (t.isEmpty() || t.startsWith("#")) continue;
+            for (int i = 1; i < t.length(); i++) {
+                if (t.charAt(i) == '#'
+                        && (t.charAt(i - 1) == ' '
+                                || t.charAt(i - 1) == '\t')) {
+                    t = t.substring(0, i).trim();
+                    break;
+                }
+            }
+            if (t.contains("--hash=")) {
+                t = t.replaceAll("\\s+--hash=\\S+", "").trim();
+            }
+            t = t.replaceAll("\\s+", " ").trim();
+            if (!t.isEmpty()) out.add(t);
+        }
+        return out;
+    }
 
     /** Resolve any source id / Chinese name / alias to its id, or null. */
     public static String resolveSourceId(String v) {
@@ -724,7 +757,12 @@ public final class PipCore {
                         : cmp == 0; break;
                 case "!=": ok = !(cur[0] == maj
                         && (vp.length < 2 || cur[1] == min)); break;
-                case "~=": ok = cmp >= 0 && cur[0] == maj; break;
+                case "~=":
+                    // ~=3.11 means ==3.*, but ~=3.11.1 means
+                    // ==3.11.* -- a 3.12 runtime used to pass.
+                    ok = cmp >= 0 && cur[0] == maj
+                            && (vp.length < 3 || cur[1] == min);
+                    break;
                 default: ok = true;
             }
             if (!ok) return false;
@@ -827,10 +865,10 @@ public final class PipCore {
             switch (op) {
                 case "===": ok = v.equals(want); break;
                 case "==": ok = prefix
-                        ? (v.equals(want) || v.startsWith(want + "."))
+                        ? prefixMatch(v, want)
                         : cmp == 0; break;
                 case "!=": ok = prefix
-                        ? !(v.equals(want) || v.startsWith(want + "."))
+                        ? !prefixMatch(v, want)
                         : cmp != 0; break;
                 case ">=": ok = cmp >= 0; break;
                 case "<=": ok = cmp <= 0; break;
@@ -849,6 +887,18 @@ public final class PipCore {
             if (!ok) return false;
         }
         return true;
+    }
+
+    /** PEP 440 prefix match: ==1.0.* also matches 1.0a1 /
+     *  1.0.post1 (same release segment), ==1.* matches 1a1;
+     *  a plain startsWith(want + ".") missed those. */
+    private static boolean prefixMatch(String v, String want) {
+        if (v.equals(want) || v.startsWith(want + ".")) return true;
+        if (!v.startsWith(want) || v.length() <= want.length()) {
+            return false;
+        }
+        char next = v.charAt(want.length());
+        return !Character.isDigit(next) && next != '.';
     }
 
     /** One Requires-Dist entry, parsed. */
@@ -1312,6 +1362,11 @@ public final class PipCore {
         if (postM.find()) {
             k.post = Long.parseLong(postM.group(1));
             s = s.substring(0, postM.start());
+            // 1.0.post1.dev1 sits between 1.0 and 1.0.post1:
+            // the dev-of-final rank (0) must not stick when a
+            // post segment follows; a real pre segment below
+            // still overwrites the rank.
+            if (k.preRank == 0) k.preRank = 4;
         }
         Matcher preM = VER_PRE_P.matcher(s);
         if (preM.find()) {
@@ -1533,18 +1588,24 @@ public final class PipCore {
     /** pip install --upgrade: bypass the already-installed shortcut. */
     public List<String> installUpgrade(String name, Progress progress)
             throws Exception {
-        forceUpgrade = true;
-        try {
-            return install(name, null, progress);
-        } finally {
-            forceUpgrade = false;
-        }
+        return installInternal(name, null, progress, true);
     }
 
     /** version null/empty installs the latest pure wheel from the source. */
     public List<String> install(String name, String version, Progress progress)
             throws Exception {
+        return installInternal(name, version, progress, false);
+    }
+
+    private List<String> installInternal(String name, String version,
+            Progress progress, boolean upgrade) throws Exception {
         MUTATION_LOCK.lock();
+        // vc365 batch5: forceUpgrade was set before the lock,
+        // so a concurrent plain install on the same instance
+        // could inherit the upgrade bypass (or clear it).
+        // Set/restore it only while holding the lock.
+        boolean prevForceUpgrade = forceUpgrade;
+        forceUpgrade = upgrade;
         try {
             List<String> notes = new ArrayList<>();
             Dep top = parseDep(name == null ? "" : name);
@@ -1565,6 +1626,7 @@ public final class PipCore {
                     0, new HashSet<>(), notes, progress);
             return notes;
         } finally {
+            forceUpgrade = prevForceUpgrade;
             MUTATION_LOCK.unlock();
         }
     }
@@ -2726,6 +2788,41 @@ public final class PipCore {
         f.delete();
     }
 
+    /** vc367: install staging/backup dirs live in cache and are
+     *  removed in finally blocks, but process death mid-install
+     *  (kill, crash, reboot) left pip-stage / sdist /
+     *  pip-backup trees of up to hundreds of MB behind
+     *  forever -- nothing swept them. Called once at app start
+     *  (main process, before any install can be running);
+     *  the 30-minute age floor also protects a staging dir a
+     *  just-started install created while the sweep runs. */
+    static boolean isStaleStaging(String name, long mtime,
+                                  long now) {
+        if (name == null) return false;
+        if (!name.startsWith("pip-stage-")
+                && !name.startsWith("pip-backup-")
+                && !name.startsWith("sdist-")) {
+            return false;
+        }
+        return mtime > 0 && now - mtime > 30L * 60 * 1000;
+    }
+
+    static void sweepStaleStaging(Context ctx) {
+        try {
+            File[] kids = ctx.getCacheDir().listFiles();
+            if (kids == null) return;
+            long now = System.currentTimeMillis();
+            for (File kid : kids) {
+                if (kid.isDirectory()
+                        && isStaleStaging(kid.getName(),
+                                kid.lastModified(), now)) {
+                    deleteRecursively(kid);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
 
     // ---------- GitHub native library packs ----------
     // Optional native packs live on GitHub Releases (tag packs-v1);
@@ -2740,6 +2837,7 @@ public final class PipCore {
      *  Synced with packs/packs.json (327 packs); scipy-stack
      *  dependency/incompatibility noted in display names. */
     public static final String[][] GITHUB_PACKS = {
+            {"ddddocr-models", "ddddocr 模型包（验证码识别必需，按需下载）", "pynova-pack-ddddocr-models.zip", "37851842", "d7d0db95730868d7d517b89798e04c4a1a872b23da0a4b843fb28ee52b79be62", "import ddddocr"},
             {"pandas", "pandas 数据分析（与 scipy 栈不兼容，装栈改用 pandas 3）", "pynova-pack-pandas.zip", "10824073", "77f6be415f7687b3d54a3c27015838bc1eb874ea7a327075a91c137441f39298", "import pandas"},
             {"lxml", "lxml XML/HTML 解析", "pynova-pack-lxml.zip", "2392377", "e4b69808c6e037278ca63d61af99ef6261100246e8087636dc8abb92f431a1e1", "import lxml"},
             {"cryptography", "cryptography 加密", "pynova-pack-cryptography.zip", "1379432", "4b0e3f97d723e43014fc9b294640e504d6c8a6a1bd28e3224497f965b7cccf74", "import cryptography"},
@@ -3494,8 +3592,11 @@ public final class PipCore {
         long declaredSize = -1;
         try { declaredSize = Long.parseLong(pack[3]); }
         catch (Exception ignored) {}
+        // vc375: cap at the declared size exactly (was
+        // +1MB slack); sha256 below is the real gate, this
+        // just stops an oversize stream early.
         long downloadCap = declaredSize > 0
-                ? declaredSize + 1024 * 1024 : MAX_DOWNLOAD_BYTES;
+                ? declaredSize : MAX_DOWNLOAD_BYTES;
         if (conn.getContentLengthLong() > downloadCap) {
             conn.disconnect();
             throw new IllegalStateException(
@@ -3547,6 +3648,11 @@ public final class PipCore {
             data = out.toByteArray();
         } finally {
             conn.disconnect();
+        }
+        if (declaredSize > 0 && data.length != declaredSize) {
+            throw new IllegalStateException(
+                    "库包大小与预期不一致（" + data.length + "/"
+                    + declaredSize + " 字节），已丢弃，请重试");
         }
         if (!sha256Hex(data).equalsIgnoreCase(pack[4])) {
             throw new IllegalStateException("库包校验失败（sha256 不一致），已丢弃，请重试");
@@ -4218,13 +4324,95 @@ public final class PipCore {
         } catch (Exception ignored) {}
     }
 
+    /** vc392: classify install failures so users can tell
+     *  network trouble from "no usable wheel" / server /
+     *  disk problems. Already-friendly Chinese messages
+     *  from the install logic pass through unchanged; the
+     *  original detail is kept in parentheses (capped). */
+    /** HTTP status in any message shape this app (or the
+     *  platform) produces: "返回 404", "下载失败，返回 404",
+     *  "下载失败 404", "HTTP 404", "status 404". A bare
+     *  number elsewhere (version, size) must not match. */
+    private static boolean httpCode(String low, String codes) {
+        return low.matches("(?s).*(?:返回|下载失败|http|status|code)"
+                + "[\\s，,:：]*(?:" + codes + ")\\b.*");
+    }
+
     public static String friendlyError(Exception e) {
-        String msg = e.getMessage();
-        if (msg == null || msg.isEmpty()) msg = e.getClass().getSimpleName();
-        if (msg.contains("Unable to resolve host") || msg.contains("Failed to connect")
-                || msg.contains("timeout") || msg.contains("timed out")) {
-            return "网络连接失败，检查网络后重试";
+        String msg = null;
+        String type = "";
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (msg == null && t.getMessage() != null
+                    && !t.getMessage().isEmpty()) {
+                msg = t.getMessage();
+            }
+            type += t.getClass().getSimpleName() + " ";
+            if (t.getCause() == t) break;
         }
-        return msg;
+        if (msg == null) msg = e.getClass().getSimpleName();
+        String low = (type + msg).toLowerCase(Locale.US);
+        String kind = null;
+        if (low.contains("unknownhost") || low.contains("unable to resolve host")
+                || low.contains("no address associated")) {
+            kind = "网络连接失败（域名解析不到），检查网络或切换装包源后重试";
+        } else if (low.contains("sockettimeout") || low.contains("timed out")
+                || low.contains("timeout")) {
+            kind = "网络超时，检查网络后重试，或切换装包源";
+        } else if (low.contains("sslhandshake") || low.contains("ssl")
+                || low.contains("certificate")
+                || low.contains("certpathvalidator")
+                || low.contains("hostname") && low.contains("not verified")
+                || low.contains("trust anchor")) {
+            kind = "安全连接失败（证书/SSL），检查系统时间与网络后重试";
+        } else if (low.contains("connectexception")
+                || low.contains("failed to connect")
+                || low.contains("connection refused")
+                || low.contains("connection reset")
+                || low.contains("broken pipe")
+                || low.contains("network is unreachable")
+                || low.contains("software caused connection abort")
+                || low.contains("connection timed out")
+                || low.contains("no route to host")) {
+            kind = "网络连接失败，检查网络后重试";
+        } else if (httpCode(low, "404|410")
+                || low.contains("404 not found")) {
+            // vc395: real messages are "PyPI 返回 429" /
+            // "GitHub 下载失败，返回 404" / "搜索返回 403",
+            // none of which matched the old "http 404" /
+            // "下载失败 404" shapes, so classification
+            // silently never fired for index/query errors.
+            kind = "装包源上找不到这个包或版本（404），确认包名/版本，或切换装包源";
+        } else if (httpCode(low, "401|403|407|429|451")) {
+            kind = "装包源拒绝或限流（403/429），稍后重试或切换装包源";
+        } else if (httpCode(low, "408")) {
+            kind = "网络超时，检查网络后重试，或切换装包源";
+        } else if (httpCode(low, "5\\d\\d")) {
+            kind = "装包源服务器出错（5xx），稍后重试或切换装包源";
+        } else if (low.contains("too many redirects")
+                || low.contains("redirect loop")
+                || low.contains("protocolexception")) {
+            kind = "装包源重定向异常，切换装包源后重试";
+        } else if (low.contains("no space") || low.contains("enospc")
+                || low.contains("quota exceeded")) {
+            kind = "存储空间不足，清理空间后重试";
+        } else if (low.contains("permission denied") || low.contains("eperm")
+                || low.contains("eacces")
+                || low.contains("read-only file system")
+                || low.contains("erofs")) {
+            kind = "没有写入权限，检查存储权限后重试";
+        } else if (low.contains("too many open files")
+                || low.contains("emfile") || low.contains("enfile")) {
+            kind = "同时打开的文件太多，关掉其他运行后重试";
+        } else if (low.contains("zipexception") || low.contains("invalid zip")
+                || low.contains("bad zip") || low.contains("crc")
+                || low.contains("eofexception")
+                || low.contains("unexpected end of")
+                || low.contains("gzip") && low.contains("corrupt")) {
+            kind = "下载的安装包已损坏，重新下载或切换装包源";
+        }
+        if (kind == null) return msg;
+        String detail = msg.length() > 120
+                ? msg.substring(0, 120) + "…" : msg;
+        return kind + "（" + detail + "）";
     }
 }

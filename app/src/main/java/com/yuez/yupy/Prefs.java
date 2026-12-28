@@ -369,7 +369,7 @@ public final class Prefs {
     /** Exact pack of every pref analysisKey() depends on, so
      *  the editor can cache its key string per keystroke. */
     public long analysisFingerprint() {
-        return ((long) maxLineLength() << 8) | analysisMask();
+        return ((long) maxLineLength() << 8) | analysisMask() | (lineTooLong() ? 32 : 0);
     }
     public void setAnalysis(String level, boolean v) {
         sp.edit().putBoolean("analysis_" + level, v).apply();
@@ -396,6 +396,9 @@ public final class Prefs {
         sp.edit().putStringSet("disabled_issue_codes", set).apply();
         cachedDisabledIssues = null;
     }
+    /** 行太长提示独立开关，默认关（存量用户也关，2026-12-23）。 */
+    public boolean lineTooLong() { return sp.getBoolean("line_too_long", false); }
+    public void setLineTooLong(boolean v) { sp.edit().putBoolean("line_too_long", v).apply(); }
     public int maxLineLength() {
         Integer cached = cachedMaxLineLength;
         if (cached != null) return cached;

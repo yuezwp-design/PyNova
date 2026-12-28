@@ -103,7 +103,13 @@ final class UndoHistory {
                              int selStart, int selEnd) {
         String[] top = stack.peek();
         if (top != null && isFull(top) && top[0].length() == text.length()
-                && top[0].equals(text)) return;
+                && top[0].equals(text)) {
+            // vc374: same text, newer cursor -- keep the
+            // newest selection for the restore.
+            top[1] = String.valueOf(selStart);
+            top[2] = String.valueOf(selEnd);
+            return;
+        }
         if (top != null) diffify(top, text);
         stack.push(snap(text, selStart, selEnd));
         cap(stack);
